@@ -17,6 +17,11 @@ services:
       - AEC_DEBUG_DIR=${AEC_DEBUG_DIR:-}
       - AEC_RENDER_DELAY_MS=${AEC_RENDER_DELAY_MS:-0}
       - HUB_ATOM_MIC_GAIN_DB=${HUB_ATOM_MIC_GAIN_DB:-}
+      # NabuVoice (aec_onboard): guadagno lato server e abbassamento mentre Jarvis parla.
+      # Con il firmware XMOS jarvis-lc il guadagno lo fa il chip: HUB_ONBOARD_GAIN_DB=0 nel .env
+      - HUB_ONBOARD_GAIN_DB=${HUB_ONBOARD_GAIN_DB:-24}
+      - HUB_ONBOARD_DUCK_DB=${HUB_ONBOARD_DUCK_DB:-0}
+      - HUB_ONBOARD_DUCK_HOLD_S=${HUB_ONBOARD_DUCK_HOLD_S:-1.2}
       # Fase 3 (wake -> Gemini Live): shadow del pre-roll e archivio clip accesi, il resto spento
       - WAKE_PREROLL_SHADOW=${WAKE_PREROLL_SHADOW:-1}
       - WAKE_CLIP_ARCHIVE=${WAKE_CLIP_ARCHIVE:-1}
