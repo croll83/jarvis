@@ -733,3 +733,147 @@ def bersaglio_nel_testo(testo: str, nome: str, soglia: float = 0.75) -> bool:
         return True
     parole = re.findall(r"\w+", testo.lower())
     return any(SequenceMatcher(None, c, p).ratio() >= soglia for c in chiave for p in parole)
+
+
+# ── Il TIPO di apparecchio nominato ────────────────────────────────────────
+# "accendi la TV in cameretta" sceglieva lo SCOPE Cameretta, e fra i domini
+# della stanza vinceva `light`: partiva il bulk sulle due luci e la TV si
+# perdeva. "accendi le lampade in cameretta" accendeva tutte le luci invece di
+# "Lampade Giorgio". La parola di tipo (tv, lampade, presa...) restringe i
+# dispositivi DELLA STANZA nominata a quelli di quel tipo.
+#
+# Diverso da quanto provato e scartato in gliner_engine._correggi_bersaglio
+# (usare il dominio del tipo per scegliere un device a prescindere): qui
+#   - luce/luci NON sono un tipo: "le luci della cucina" resta lo scope intero;
+#   - si resta dentro la stanza nominata, e si cambia bersaglio solo se nella
+#     stanza c'e' un dispositivo di quel tipo;
+#   - per i tipi che hanno un dominio tutto loro (tapparelle, clima,
+#     ventilatori) il plurale continua a volere tutti quelli della stanza.
+@dataclass(frozen=True)
+class TipoApparecchio:
+    nome: str                 # come lo si dice in una risposta ("una TV")
+    parole: str               # regex: come lo si nomina nel testo
+    radici: tuple             # come compare nel NOME di un dispositivo
+    domini: frozenset         # domini in cui puo' stare
+    domini_propri: frozenset = frozenset()  # domini che da soli dicono il tipo
+    # se nessun nome della stanza lo contiene: "nessuno" = nella stanza non c'e'
+    # (meglio dirlo che accendere altro); "invariato" = il tipo non aggiunge
+    # niente (una lampada e' una luce: si fa come prima)
+    senza_nome: str = "nessuno"
+
+
+TIPI_APPARECCHIO = (
+    TipoApparecchio("una TV", r"tv|tiv[uù]|televisor[ei]|television[ei]",
+                    ("tv", "tivu", "televisor", "television"), frozenset({"media_player"})),
+    TipoApparecchio("una lampada", r"lampad\w*|lumett[ae]|abat[\s-]?jour",
+                    ("lampad", "lumett", "abat"), frozenset({"light"}), senza_nome="invariato"),
+    TipoApparecchio("un ventilatore", r"ventilator[ei]|ventol[ae]",
+                    ("ventil", "ventol"), frozenset({"fan", "switch"}), frozenset({"fan"})),
+    TipoApparecchio("un condizionatore",
+                    r"condizionator[ei]|climatizzator[ei]|clima|aria\s+condizionata|termostat[oi]",
+                    ("condizionat", "climatizz", "clima", "termostat"),
+                    frozenset({"climate"}), frozenset({"climate"})),
+    TipoApparecchio("una presa", r"pres[ae]", ("presa", "prese", "plug"), frozenset({"switch"})),
+    TipoApparecchio("una tapparella", r"tapparell[ae]|persian[ae]|serrand[ae]|tend[ae]",
+                    ("tapparell", "persian", "serrand", "tend"),
+                    frozenset({"cover"}), frozenset({"cover"})),
+)
+_TIPO_RE = [(t, re.compile(rf"\b(?:{t.parole})\b", re.I)) for t in TIPI_APPARECCHIO]
+# luce/luci sono il nome GENERICO di cio' che c'e' in una stanza: davanti a un
+# tipo lo rendono un complemento ("la luce della tv" e' una luce, non la tv)
+_GENERICO_RE = re.compile(r"\b(?:luce|luci)\b", re.I)
+_NON_CARATTERISTICHE = {
+    "il", "lo", "la", "le", "gli", "i", "un", "una", "uno", "di", "del", "della", "dello",
+    "dei", "degli", "delle", "in", "nel", "nella", "nello", "nei", "negli", "nelle", "a",
+    "al", "alla", "allo", "ai", "agli", "alle", "da", "dal", "dalla", "e", "per", "su",
+    "accendi", "spegni", "apri", "chiudi", "alza", "abbassa", "imposta", "metti", "attiva",
+    "disattiva", "luce", "luci", "tutte", "tutti", "tutto",
+}
+
+
+def tipo_nel_testo(testo: str) -> Optional[TipoApparecchio]:
+    """Il tipo di apparecchio che il testo nomina come bersaglio, o None.
+
+    Vince la PRIMA parola di tipo nel testo ("spegni la presa della tv" e' una
+    presa); se prima viene "luce/luci", il tipo e' solo un complemento."""
+    if not testo:
+        return None
+    trovati = [(m.start(), t) for t, r in _TIPO_RE for m in [r.search(testo)] if m]
+    if not trovati:
+        return None
+    pos, tipo = min(trovati, key=lambda x: x[0])
+    g = _GENERICO_RE.search(testo)
+    if g and g.start() < pos:
+        return None
+    return tipo
+
+
+_ARTICOLO_PLURALE = {"le", "i", "gli", "tutte", "tutti", "delle", "dei", "degli", "alle", "ai", "agli"}
+
+
+def tipo_plurale(testo: str) -> bool:
+    """Il tipo e' detto al plurale ("le tapparelle", "tutte le tv"): tutti quelli
+    di quel tipo nella stanza, non uno solo."""
+    tipo = tipo_nel_testo(testo)
+    if tipo is None:
+        return False
+    if comando_collettivo(testo):
+        return True
+    m = dict(_TIPO_RE)[tipo].search(testo)
+    prima = _parole(testo[:m.start()])
+    return bool(prima) and (prima[-1] in _ARTICOLO_PLURALE
+                            or (len(prima) > 1 and prima[-2] in ("tutte", "tutti")))
+
+
+def _parole(s: str) -> List[str]:
+    return re.findall(r"\w+", (s or "").lower())
+
+
+def _ha_radice(nome: str, radici: tuple) -> bool:
+    return any(w.startswith(r) for w in _parole(nome) for r in radici)
+
+
+def apparecchi_del_tipo(testo: str, candidati, stanza: Optional[str] = None):
+    """I dispositivi di `candidati` (coppie (nome, dominio) di UNA stanza) che
+    sono del tipo nominato nel testo.
+
+    None  = il testo non nomina un tipo, o il tipo non cambia niente;
+    []    = nella stanza non c'e' nessun dispositivo di quel tipo;
+    lista = le coppie scelte (una o piu').
+    """
+    tipo = tipo_nel_testo(testo)
+    if tipo is None:
+        return None
+    visti, cand = set(), []
+    for nome, dominio in candidati:
+        if dominio in tipo.domini and (nome, dominio) not in visti:
+            visti.add((nome, dominio)); cand.append((nome, dominio))
+    per_nome = [c for c in cand if _ha_radice(c[0], tipo.radici)]
+    propri = [c for c in cand if c[1] in tipo.domini_propri]
+    if propri:
+        scelti = [c for c in cand if c in propri or c in per_nome]
+    elif per_nome:
+        scelti = per_nome
+    else:
+        return None if tipo.senza_nome == "invariato" else []
+
+    parole_testo = set(_parole(testo))
+    neutre = set(_parole(stanza)) | _NON_CARATTERISTICHE
+
+    def caratteristiche(nome):
+        return [w for w in _parole(nome)
+                if w not in neutre and not any(w.startswith(r) for r in tipo.radici)]
+
+    # 1. il testo dice QUALE: "le lampade di Giorgio", "la tapparella sinistra"
+    colpi = [(sum(1 for w in caratteristiche(c[0]) if w in parole_testo), c) for c in scelti]
+    massimo = max(n for n, _ in colpi)
+    if massimo > 0:
+        return [c for n, c in colpi if n == massimo]
+    if propri and tipo_plurale(testo):
+        return scelti          # "le tapparelle della camera": tutte, come lo scope
+    # 2. altrimenti il piu' "semplice": fra "TV Cameretta" e "TV Cameretta DLNA"
+    #    la TV e' quella senza parole in piu'; fra "Tapparella Cameretta" e
+    #    "Tapparella Bagno Cameretta" (stessa area) quella della stanza
+    estranee = [(len(caratteristiche(c[0])), c) for c in scelti]
+    minimo = min(n for n, _ in estranee)
+    return [c for n, c in estranee if n == minimo]

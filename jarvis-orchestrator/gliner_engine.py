@@ -203,6 +203,9 @@ def _correggi_bersaglio(voc: dict, testo: str, nome: str, probabilita: dict) -> 
     ovvio e invece porta il bersaglio da 83,0% a 68,3%: in queste case, quando
     l'utente dice "le luci della cucina" il bersaglio atteso e' lo SCOPE Cucina,
     non un singolo apparecchio, e forzare un device di quel dominio rompe tutto.
+    La versione stretta che serve davvero ("la TV in cameretta", "le lampade in
+    cameretta": luce/luci esclusi, solo dentro la stanza nominata) e' in
+    `_restringi_al_tipo`, che gira dopo questa funzione.
     """
     reale, tipo = voc["etichette"].get(nome, (nome, "device"))
     st = rm.stanza_nel_testo(testo, voc["scopes"])
@@ -235,6 +238,43 @@ def _correggi_bersaglio(voc: dict, testo: str, nome: str, probabilita: dict) -> 
     scelto = max(candidati, key=lambda x: x[1])[0]
     logger.debug(f"GLiNER: {reale!r} non sta in {st!r}, ripesco {voc['etichette'][scelto][0]!r}")
     return voc["etichette"][scelto]
+
+
+def _restringi_al_tipo(voc: dict, testo: str, nome: str, tipo: str):
+    """La parola di tipo restringe il bersaglio ai dispositivi di quel tipo nella stanza.
+
+    "accendi la TV in cameretta" sceglieva lo scope Cameretta e poi il dominio
+    `light`: bulk sulle due luci, la TV persa. "accendi le lampade in cameretta"
+    sceglieva tutte le luci invece di "Lampade Giorgio". La regola sta in
+    `rm.apparecchi_del_tipo` (luce/luci non sono un tipo: "le luci della
+    cameretta" resta lo scope intero).
+
+    Ritorna (nome, tipo, domini_del_tipo, deciso_dal_tipo), oppure None se nella
+    stanza non c'e' nessun dispositivo del tipo nominato: meglio passare a Qwen
+    (e al resolver, che lo dice) che accendere altro.
+    """
+    st = rm.stanza_nel_testo(testo, voc["scopes"])
+    stanza = st or (nome if tipo == "scope" and nome != "ovunque" else None)
+    if not stanza:
+        return nome, tipo, None, False
+    candidati = [(d, voc["device_dominio"].get(d)) for d, sc in voc["device_in_scope"].items()
+                 if stanza in sc]
+    scelti = rm.apparecchi_del_tipo(testo, candidati, stanza)
+    if scelti is None:
+        return nome, tipo, None, False
+    if not scelti:
+        logger.info(f"GLiNER: in {stanza!r} nessun dispositivo del tipo nominato in "
+                    f"{testo[:50]!r} — fallback su Qwen")
+        return None
+    nomi = [n for n, _ in scelti]
+    if tipo == "device" and nome in nomi:
+        return nome, tipo, None, True       # il modello ne aveva gia' scelto uno giusto
+    if len(scelti) == 1:
+        logger.info(f"GLiNER: tipo nominato, {nome!r} → il dispositivo {nomi[0]!r}")
+        return nomi[0], "device", None, True
+    domini = sorted({d for _, d in scelti})
+    logger.info(f"GLiNER: tipo nominato, {nome!r} → lo scope {stanza!r} su {domini} ({nomi})")
+    return stanza, "scope", domini, True
 
 
 def _payload_lettura(voc: dict, testo: str, context: dict, dati: dict) -> Optional[dict]:
@@ -387,6 +427,10 @@ async def route(text: str, context: dict) -> Optional[dict]:
     if not ber.get("value"):
         return None
     nome, tipo = _correggi_bersaglio(voc, text, ber["value"], ber.get("probabilities"))
+    ristretto = _restringi_al_tipo(voc, text, nome, tipo)
+    if ristretto is None:
+        return None
+    nome, tipo, domini_del_tipo, dal_tipo = ristretto
     _az = dati.get("azione") or {}
     azione = _az.get("value") or "toggle"
     # Il verbo distrutto dallo STT: "Spini la luz del box" usciva turn_on, cioe'
@@ -412,7 +456,9 @@ async def route(text: str, context: dict) -> Optional[dict]:
     if tipo == "device":
         dominio = voc["device_dominio"].get(nome) or "light"
     else:
-        domini = voc["scope_domini"].get(nome) or ["light"]
+        # il tipo nominato decide fra i domini della stanza: "la TV in cameretta"
+        # e' media_player anche se la stanza ha anche luci
+        domini = domini_del_tipo or voc["scope_domini"].get(nome) or ["light"]
         compatibili = [d for d in domini if d in validi]
         dominio = (compatibili[0] if compatibili
                    else ("light" if "light" in domini else domini[0]))
@@ -427,7 +473,11 @@ async def route(text: str, context: dict) -> Optional[dict]:
     # Bersaglio senza appoggio nel testo (vedi rm.bersaglio_nel_testo): meglio
     # passare la mano che eseguire un tiro a caso. Dietro un interruttore finche'
     # non e' misurato sul banco.
-    if config.GLINER_DEFER_ABSENT_TARGET and not rm.bersaglio_nel_testo(text, nome):
+    # (Non vale quando il bersaglio l'ha scelto la parola di tipo nella stanza
+    # nominata: "le lampade in cameretta" → "Lampade Giorgio" ha appoggio, anche
+    # se "giorgio" non e' detto.)
+    if config.GLINER_DEFER_ABSENT_TARGET and not dal_tipo \
+            and not rm.bersaglio_nel_testo(text, nome):
         logger.info(f"GLiNER: bersaglio '{nome}' assente dal testo {text[:50]!r} — fallback su Qwen")
         return None
 

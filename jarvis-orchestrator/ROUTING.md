@@ -49,6 +49,7 @@ accese in cucina?"` hanno le stesse parole e cambiano solo nel modo del verbo.
 | la stanza nominata | `stanza_nel_testo()` | rifiuta i bersagli che stanno altrove (+5,7 sul bersaglio) |
 | riferimento al turno prima | `riferimento_a_turno_precedente()` | `"ora spegnila"` → ultima azione **eseguita** |
 | verbo → azione | `azione_dal_verbo()` | solo per la coreferenza. **Non** usarla per l'azione in generale: misurata 77,0% contro 87,9% del modello |
+| il tipo di apparecchio nominato | `tipo_nel_testo()`, `apparecchi_del_tipo()`, `TIPI_APPARECCHIO` | "la TV in cameretta", "le lampade in cameretta": i dispositivi di quel tipo **dentro** la stanza nominata. luce/luci non sono un tipo. La usano `gliner_engine._restringi_al_tipo` e il resolver (`main._narrow_scope_by_device_type`), quindi vale per tutti e tre i decisori |
 
 ## Dove agisce ogni decisore
 
@@ -94,6 +95,15 @@ Non riproporle senza rimisurarle: sembrano tutte ovvie.
 - usare il **tipo di dispositivo nominato** (`"tapparella"` → cover) per
   scegliere il bersaglio: 83,0% → **68,3%**. In queste case `"le luci della
   cucina"` vuole lo *scope* Cucina, non un apparecchio.
+  La versione **stretta** invece serve ed è attiva dal 2026-11-11
+  (`apparecchi_del_tipo`): luce/luci esclusi, solo dentro la stanza nominata,
+  e per tapparelle/clima/ventilatori il plurale resta tutta la stanza. Senza,
+  `"accendi la TV in cameretta"` accendeva le due luci della Cameretta.
+  Analisi offline sul banco (43 casi con un tipo nominato, partendo dal
+  bersaglio atteso): 36 invariati; i 7 cambiati sono 4 "tv della <stanza>"
+  etichettati con lo scope che ora vanno sulla TV, e 3 tapparelle in una
+  Lavanderia che non ne ha (ora "non trovo una tapparella"). Non rimisurato
+  col modello.
 - **rinunciare** quando l'azione non ha domini compatibili nel bersaglio: 25
   ricadute su 265, e 15 erano **giuste** grazie a `normalizza_azione`
   (`"apri il cancello pedonale"` → `press` su un pulsante).
