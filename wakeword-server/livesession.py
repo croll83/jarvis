@@ -204,6 +204,10 @@ class HubLiveSession:
         self._pcm_tail = b""          # byte dispari in sospeso del PCM grezzo (uplink_pcm)
         self._pcm_bytes = 0
         self._pcm_gain = 1.0
+        self._duck_gain = 1.0          # guadagno mentre il downlink parla (set_pcm_gain_db)
+        self._duck_hold_s = 0.0
+        self._gain_now = None         # ultimo guadagno applicato, per la rampa
+        self._down_sent_at = None     # istante dell'ultimo frame downlink mandato
         self._dump = _TimelineDump() if _AEC_DEBUG_DIR else None
         self._closed = False
         logger.info(f"[{device_id}] Hub live media ready (call {call_id}, AEC {self.aec.backend_name})")
@@ -256,9 +260,12 @@ class HubLiveSession:
             out += self._level_gate.apply_db(far_db, chunk)
         await self._forward(out)
 
-    def set_pcm_gain_db(self, db: float):
-        """Guadagno fisso sul PCM dei device con l'AEC a bordo (uplink_pcm), con limitatore."""
+    def set_pcm_gain_db(self, db: float, duck_db: float | None = None, duck_hold_s: float = 0.0):
+        """Guadagno sul PCM dei device con l'AEC a bordo (uplink_pcm), con limitatore. Con duck_db,
+        mentre il downlink parla e per duck_hold_s dopo l'ultimo frame il guadagno e' duck_db."""
         self._pcm_gain = 10 ** (db / 20)
+        self._duck_gain = self._pcm_gain if duck_db is None else 10 ** (duck_db / 20)
+        self._duck_hold_s = duck_hold_s if duck_db is not None else 0.0
 
     async def uplink_pcm(self, data: bytes):
         """PCM s16le 16 kHz gia' ripulito dal device (cap "aec_onboard"): niente decodifica Opus,
@@ -276,11 +283,22 @@ class HubLiveSession:
             self._dump.add("up", data)
         await self._forward(self._apply_pcm_gain(data))
 
+    def _target_gain(self) -> float:
+        if (self._duck_hold_s and self._down_sent_at is not None
+                and time.monotonic() - self._down_sent_at < self._duck_hold_s):
+            return self._duck_gain
+        return self._pcm_gain
+
     def _apply_pcm_gain(self, data: bytes) -> bytes:
-        if self._pcm_gain == 1.0 or not data:
+        target = self._target_gain()
+        start = target if self._gain_now is None else self._gain_now
+        self._gain_now = target
+        if (start == target == 1.0) or not data:
             return data
+        x = np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32768.0
+        # Rampa lineare dentro il pezzo quando il guadagno cambia: niente click
+        x *= np.linspace(start, target, len(x), dtype=np.float32) if start != target else target
         # Limitatore morbido sopra -3 dBFS: una voce vicina non satura
-        x = np.frombuffer(data, dtype=np.int16).astype(np.float32) * (self._pcm_gain / 32768.0)
         knee = 0.708
         over = np.abs(x) > knee
         x[over] = np.sign(x[over]) * (knee + (0.98 - knee) * np.tanh((np.abs(x[over]) - knee) / (0.98 - knee)))
@@ -358,6 +376,7 @@ class HubLiveSession:
                 frame = self._down.popleft()
                 self.aec.render(frame)  # ancorata all'invio reale (vedi EchoCanceller.render)
                 await self._send_binary(self._encoder.encode(frame, OPUS_FRAME_SAMPLES))
+                self._down_sent_at = time.monotonic()
                 if self._dump is not None:
                     self._dump.add("down", frame)
                 self._due += _FRAME_S
