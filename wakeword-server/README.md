@@ -19,7 +19,9 @@ AtomS3R (LAN)                 Wakeword-Server (LXC)              Orchestrator (V
 ```
 
 **Flusso audio:**
-1. AtomS3R invia audio Opus continuo via WebSocket al wakeword-server (LAN)
+1. AtomS3R invia audio Opus continuo via WebSocket al wakeword-server (LAN); la NabuVoice con la
+   cap `pcm_wake` (welcome `wake:"server"`) manda invece PCM s16le 16 kHz continuo (canale 0
+   dell'XMOS), lo stesso formato del buffer del comando e del duplex
 2. openWakeWord rileva la wake word ("hey jarvis")
 3. Il relay apre una connessione WS on-demand all'orchestrator via Tailscale
 4. L'audio viene inoltrato in pass-through (zero decodifica)
@@ -59,6 +61,9 @@ Variabili d'ambiente (`.env` o Docker environment):
 | `LIVE_ON_WAKE` | `0` | Interruttore generale "dalla wake word (o dal tap) a Gemini Live". Serve anche `live_on_wake` nel welcome dell'orchestrator e, per le wake rilevate qui, la cap `live_wake` del firmware |
 | `LIVE_ACK_TIMEOUT_S` / `LIVE_START_TIMEOUT_S` / `LIVE_ACCEPT_TIMEOUT_S` | `1.0` / `2.5` / `7.0` | Attese di `live_wake_ack` dal device, della risposta a `live_start` e dell'accept tardivo del hub |
 | `LIVE_COMMAND_MAX_S` | `8` | Tetto del buffer del comando detto subito dopo la wake word o il tap |
+| `PCM_WAKE` | `1` | Wake word lato server per le NabuVoice con la cap `pcm_wake`: welcome `wake:"server"`, PCM in IDLE alla wake word, flusso live come l'Atom (`wake_detected{live}` -> `live_wake_ack`). `0` = kill switch: welcome `wake:"local"`, il firmware riaccende la wake word locale |
+| `PCM_WAKE_THRESHOLD` | *(vuoto)* | Soglia della wake word per i device `pcm_wake`, applicata all'hello. Vuoto = `WAKEWORD_THRESHOLD`. Il push dall'admin la sovrascrive fino alla riconnessione |
+| `WAKING_TIMEOUT_S` | `6` | Watchdog di WAKING (tutti i device): senza `audio_start` dopo `wake_detected`/`trigger_listen` il device torna IDLE. `0` = spento |
 | `LIVE_COMMAND_MIN_SPEECH_MS` / `LIVE_COMMAND_MARGIN_DB` / `LIVE_COMMAND_MIN_DBFS` / `LIVE_COMMAND_CHIRP_SKIP_MS` | `300` / `10` / `-65` / `250` | VAD a energia sul buffer: sopra la soglia di parlato l'offer al hub porta `command: true`; i ms dopo l'ack (chirp dell'Atom) non contano |
 
 ## Endpoint

@@ -1,7 +1,8 @@
 """jarvis-wakeword-server — FastAPI + WebSocket handler.
 
-Receives continuous Opus audio from voice devices (AtomS3R, NabuVoice),
-runs openWakeWord detection, and relays audio sessions to the orchestrator VPS on wake.
+Receives continuous audio from voice devices — Opus from AtomS3R, PCM s16le 16 kHz from
+NabuVoice with the "pcm_wake" cap (welcome wake:"server") — runs openWakeWord detection, and
+relays audio sessions to the orchestrator VPS on wake.
 """
 
 import asyncio
@@ -29,7 +30,7 @@ from config import (
     WAKE_CLIP_MAX_MB, WAKE_VOICE_GATE, WAKE_VOICE_GATE_TIMEOUT_S, LIVE_ON_WAKE,
     LIVE_ACK_TIMEOUT_S, LIVE_START_TIMEOUT_S, LIVE_ACCEPT_TIMEOUT_S, LIVE_COMMAND_MAX_S,
     LIVE_COMMAND_MIN_SPEECH_MS, LIVE_COMMAND_MARGIN_DB, LIVE_COMMAND_MIN_DBFS,
-    LIVE_COMMAND_CHIRP_SKIP_MS,
+    LIVE_COMMAND_CHIRP_SKIP_MS, PCM_WAKE, PCM_WAKE_THRESHOLD, WAKING_TIMEOUT_S,
 )
 from wakeword import DeviceWakeWordEngine
 from multiroom import MultiroomCooldown
@@ -101,6 +102,12 @@ class DeviceConnection:
         # Fine sessione hub di un device con PCM in uplink: fino a qui i frame binari fuori
         # sessione sono PCM ancora in volo, non Opus da decodificare per la wake word
         self.pcm_tail_until: float = 0.0
+        # Device "pcm_wake" (NabuVoice in modalita' wake del server): stream PCM in tutti gli
+        # stati; un byte dispari resta qui finche' non arriva il successivo (campioni allineati)
+        self.pcm_rx_tail: bytes = b""
+        # Watchdog di WAKING: epoca dell'ultimo ingresso in WAKING e il suo timer
+        self.waking_epoch: int = 0
+        self.waking_timer: Optional[asyncio.Task] = None
         self.live_session: bool = False  # True during live session
         self.tts_prepare_token = None    # avviso asincrono in corso (prepare_tts)
         self._ws_write_lock = asyncio.Lock()  # Serializza write verso device
@@ -164,6 +171,9 @@ class DeviceConnection:
 
     def close(self):
         self.closed = True
+        if self.waking_timer is not None and not self.waking_timer.done():
+            self.waking_timer.cancel()
+        self.waking_timer = None
         self.wakeword.close()
 
 
@@ -275,9 +285,16 @@ async def _handle_text(conn: DeviceConnection, raw: str):
             conn.device_type = "AtomS3R"
         logger.info(f"[{conn.device_id}] Hello (fw={conn.firmware_version}, type={conn.device_type}"
                     f"{', caps=' + ','.join(sorted(conn.caps)) if conn.caps else ''})")
-        # Send welcome
-        await conn.send_json({"type": "welcome",
-                              "server_time": int(time.time())})
+        welcome = {"type": "welcome", "server_time": int(time.time())}
+        if "pcm_wake" in conn.caps:
+            # Il firmware manda PCM in IDLE solo dopo wake:"server"; "local" (kill switch
+            # PCM_WAKE=0) = riaccende la sua wake word locale. Ai device senza la cap niente
+            welcome["wake"] = "server" if PCM_WAKE else "local"
+            if PCM_WAKE and PCM_WAKE_THRESHOLD is not None:
+                conn.wakeword.set_threshold(PCM_WAKE_THRESHOLD)
+            logger.info(f"[{conn.device_id}] Wake word: {welcome['wake']} "
+                        f"(threshold {conn.wakeword.threshold})")
+        await conn.send_json(welcome)
         # Relay hello to VPS so orchestrator can push config back
         await _ensure_relay_for_hello(conn, raw)
 
@@ -342,7 +359,13 @@ async def _handle_text(conn: DeviceConnection, raw: str):
 
 
 async def _handle_binary(conn: DeviceConnection, data: bytes):
-    """Handle binary Opus frame from device."""
+    """Handle binary frame from device: Opus (Atom) or PCM s16le (aec_onboard / pcm_wake)."""
+    if _pcm_wake(conn):
+        # Stream PCM continuo in tutti gli stati: allineato ai campioni qui, una volta sola,
+        # cosi' nessun cambio di stato lo sfasa (le code dispari a valle restano vuote)
+        data = _pcm_align(conn, data)
+        if not data:
+            return
     if conn.hub_session is not None:
         # --- Sessione hub: mic sempre aperto (anche WAKING/BUSY), AEC e poi al hub ---
         if _aec_onboard(conn):
@@ -368,11 +391,15 @@ async def _handle_binary(conn: DeviceConnection, data: bytes):
 
     if conn.state == DeviceState.IDLE:
         # --- Wake word detection mode ---
-        if conn.pcm_tail_until and time.monotonic() < conn.pcm_tail_until:
-            return  # coda PCM della sessione hub appena chiusa (il device non ha ancora smesso)
-        pcm = conn.decode_opus(data)
-        if pcm is None:
-            return
+        if _pcm_wake(conn):
+            # NabuVoice "pcm_wake": canale 0 dell'XMOS, gia' PCM (niente decode, niente coda)
+            pcm = np.frombuffer(data, dtype="<i2")
+        else:
+            if conn.pcm_tail_until and time.monotonic() < conn.pcm_tail_until:
+                return  # coda PCM della sessione hub appena chiusa (il device non ha ancora smesso)
+            pcm = conn.decode_opus(data)
+            if pcm is None:
+                return
 
         # Ring del pre-roll: prima del cooldown multiroom, che ritorna presto
         conn.preroll_ring.append(pcm)
@@ -418,7 +445,7 @@ async def _on_wake_detected(conn: DeviceConnection):
     if gate or live:
         # Fase 3: prima il cancello a voce, poi il live (o il classico) in LIVE_PENDING
         pend = WakePending(_new_req_id(), "wake", device_initiated=False, preroll=preroll,
-                           score=score, live=live)
+                           score=score, live=live, pcm=_pcm_uplink(conn))
         conn.wake_pending = pend
         conn.state = DeviceState.LIVE_PENDING
         logger.info(f"[{conn.device_id}] State → LIVE_PENDING (req {pend.req_id}, "
@@ -437,7 +464,7 @@ async def _on_wake_detected(conn: DeviceConnection):
 async def _classic_wake(conn: DeviceConnection) -> bool:
     """Il turno classico di oggi: wake_detected al device e relay aperto. False se il relay
     non si apre (device di nuovo in IDLE)."""
-    conn.state = DeviceState.WAKING
+    _enter_waking(conn)
     logger.info(f"[{conn.device_id}] State → WAKING")
 
     # Notify device to play beep and prepare
@@ -566,7 +593,7 @@ async def _connect_relay(conn: DeviceConnection):
                     logger.info(f"[{conn.device_id}] State → IDLE (tts_done, live session — relay kept open)")
             elif msg_type == "trigger_listen":
                 # VPS wants multi-turn follow-up (or next live session turn)
-                conn.state = DeviceState.WAKING
+                _enter_waking(conn)
                 logger.info(f"[{conn.device_id}] State → WAKING (trigger_listen)")
 
         elif isinstance(message, bytes):
@@ -731,6 +758,74 @@ def _aec_onboard(conn: DeviceConnection) -> bool:
 # Dopo la fine di una sessione hub con PCM in uplink, per quanto si scartano i frame binari in
 # IDLE: il device smette di mandare PCM solo quando riceve il live_session_end
 _PCM_TAIL_S = 1.5
+
+
+def _pcm_wake(conn: DeviceConnection) -> bool:
+    """NabuVoice in modalita' wake del server: in IDLE manda PCM s16le 16 kHz continuo (canale 0
+    dell'XMOS) per openWakeWord, lo stesso formato del buffer del comando e del duplex. Serve
+    anche l'interruttore PCM_WAKE: spento, il device usa la sua wake locale come prima."""
+    return PCM_WAKE and "pcm_wake" in conn.caps
+
+
+def _pcm_uplink(conn: DeviceConnection) -> bool:
+    """Il device manda PCM (non Opus) nel buffer del comando e in sessione."""
+    return _aec_onboard(conn) or "pcm_wake" in conn.caps
+
+
+def _wake_mode(conn: DeviceConnection) -> str:
+    """Dove gira la wake word del device (per /api/devices): "local" solo per le NabuVoice che
+    la rilevano a bordo (senza "pcm_wake" o con PCM_WAKE spento)."""
+    return "local" if _aec_onboard(conn) and not _pcm_wake(conn) else "server"
+
+
+def _arm_pcm_tail(conn: DeviceConnection):
+    """Scarta per _PCM_TAIL_S i binari in IDLE (PCM in volo dopo una sessione o un rifiuto, che
+    il ramo Opus non deve decodificare). Con "pcm_wake" no: e' lo stream della wake word."""
+    if _pcm_wake(conn):
+        return
+    conn.pcm_tail_until = time.monotonic() + _PCM_TAIL_S
+
+
+def _pcm_align(conn: DeviceConnection, data: bytes) -> bytes:
+    """Frame PCM di lunghezza qualsiasi -> byte pari; il byte dispari resta in conn.pcm_rx_tail."""
+    if conn.pcm_rx_tail:
+        data = conn.pcm_rx_tail + bytes(data)
+    if len(data) % 2:
+        conn.pcm_rx_tail, data = bytes(data[-1:]), data[:-1]
+    else:
+        conn.pcm_rx_tail = b""
+    return data
+
+
+def _enter_waking(conn: DeviceConnection):
+    """Stato WAKING (attesa dell'audio_start del device) con il watchdog armato: se l'audio_start
+    non arriva (device in DND, attivazione ignorata, messaggio perso) dopo WAKING_TIMEOUT_S il
+    device torna in IDLE invece di restare sordo."""
+    conn.state = DeviceState.WAKING
+    conn.waking_epoch += 1
+    if conn.waking_timer is not None and not conn.waking_timer.done():
+        conn.waking_timer.cancel()
+    conn.waking_timer = None
+    if WAKING_TIMEOUT_S > 0 and not conn.closed:
+        conn.waking_timer = _spawn(_waking_timeout(conn, conn.waking_epoch))
+
+
+async def _waking_timeout(conn: DeviceConnection, epoch: int):
+    await asyncio.sleep(WAKING_TIMEOUT_S)
+    if conn.waking_timer is asyncio.current_task():
+        conn.waking_timer = None
+    if conn.closed or conn.waking_epoch != epoch or conn.state != DeviceState.WAKING:
+        return  # audio_start arrivato, o un altro ingresso in WAKING (ha il suo timer)
+    if conn.hub_session is not None or conn.hub_start_task is not None or conn.wake_pending is not None:
+        return  # la sessione live ha le sue uscite
+    logger.warning(f"[{conn.device_id}] WAKING: no audio_start in {WAKING_TIMEOUT_S:.1f}s, "
+                   f"State → IDLE")
+    conn.state = DeviceState.IDLE
+    conn.wakeword.reset()
+    if not conn.live_session:
+        # Come tts_done: nella sessione live di oggi (non hub) relay e wake muta restano
+        conn.wakeword.mute(0)
+        await conn.close_relay()
 
 
 async def _create_aec(agc: bool = True, backend: Optional[str] = None):
@@ -992,7 +1087,7 @@ async def _end_hub_session(conn: DeviceConnection, *, send_ended: bool = False,
     conn.wakeword.mute(0)
     conn.wakeword.reset()
     if _aec_onboard(conn):
-        conn.pcm_tail_until = time.monotonic() + _PCM_TAIL_S
+        _arm_pcm_tail(conn)
     if tell_device:
         await conn.send_json({"type": "live_session_end"})
     if orch_reason:
@@ -1155,8 +1250,10 @@ def _live_allowed(conn: DeviceConnection) -> bool:
 
 def _live_on_server_wake(conn: DeviceConnection) -> bool:
     """Live sulle wake rilevate qui: solo firmware con la cap "live_wake". I device con l'AEC a
-    bordo (NabuVoice) rilevano in locale e chiedono da soli con live_start."""
-    return _live_allowed(conn) and "live_wake" in conn.caps and not _aec_onboard(conn)
+    bordo (NabuVoice) rilevano in locale e chiedono da soli con live_start, tranne quelli in
+    modalita' wake del server ("pcm_wake"), che fanno come l'Atom (ack, buffer del comando PCM)."""
+    return (_live_allowed(conn) and "live_wake" in conn.caps
+            and (not _aec_onboard(conn) or _pcm_wake(conn)))
 
 
 def _read_welcome_flags(conn: DeviceConnection, msg: dict):
@@ -1285,7 +1382,7 @@ def _rest_after_pending(conn: DeviceConnection, pend: WakePending, mute_s: float
     conn.wakeword.mute(mute_s)
     conn.wakeword.reset()
     if pend.pcm:
-        conn.pcm_tail_until = time.monotonic() + _PCM_TAIL_S
+        _arm_pcm_tail(conn)
 
 
 async def _cancel_live_pending(conn: DeviceConnection, pend: WakePending):
@@ -1297,7 +1394,7 @@ async def _cancel_live_pending(conn: DeviceConnection, pend: WakePending):
     if pend.start_sent:
         await _send_orch(conn, {"type": "live_cancel", "req_id": pend.req_id}, reopen=False)
     if pend.pcm:
-        conn.pcm_tail_until = time.monotonic() + _PCM_TAIL_S
+        _arm_pcm_tail(conn)
     logger.info(f"[{conn.device_id}] LIVE_PENDING cancelled by the device (req {pend.req_id}, "
                 f"phase {pend.phase})")
 
@@ -1435,12 +1532,13 @@ async def _on_device_live_start(conn: DeviceConnection, msg: dict):
     if reason:
         if _aec_onboard(conn) and conn.hub_session is None:
             # La NabuVoice manda PCM subito dopo il live_start: in IDLE non e' Opus per la
-            # wake word, va scartato finche' il device non ha letto il rifiuto
-            conn.pcm_tail_until = time.monotonic() + _PCM_TAIL_S
+            # wake word, va scartato finche' il device non ha letto il rifiuto (con "pcm_wake"
+            # invece e' lo stesso stream della wake word e non si scarta niente)
+            _arm_pcm_tail(conn)
         await conn.send_json({"type": "live_declined", "req_id": req_id, "reason": reason})
         return
     pend = WakePending(req_id, trigger, device_initiated=True, preroll=preroll,
-                       pcm=_aec_onboard(conn))
+                       pcm=_pcm_uplink(conn))
     conn.tts_prepare_token = None
     conn.wake_pending = pend
     conn.state = DeviceState.LIVE_PENDING
@@ -1475,7 +1573,7 @@ async def _handle_live_pending_device_text(conn: DeviceConnection, msg_type: str
     if msg_type == "audio_start":
         # Tap: l'attivazione classica di oggi, l'orchestrator lo sa prima dell'audio_start
         await _cancel_live_pending(conn, pend)
-        conn.state = DeviceState.WAKING
+        _enter_waking(conn)
         return False
     if msg_type in ("audio_end", "speaker_stop"):
         # Pressione lunga / doppio tap: live_cancel e poi il comportamento di oggi
@@ -1614,7 +1712,7 @@ async def trigger_listen(device_id: str, silent: bool = True):
     except Exception as e:
         logger.warning(f"[{device_id}] trigger_listen relay open failed: {e}")
 
-    conn.state = DeviceState.WAKING
+    _enter_waking(conn)
     conn.wakeword.mute(60.0)
     await conn.send_json({"type": "trigger_listen", "silent": silent})
     logger.info(f"[{device_id}] trigger_listen relayed (silent={silent})")
@@ -1690,6 +1788,7 @@ async def list_devices():
                 "relay_connected": conn.relay.is_connected if conn.relay else False,
                 "live_on_wake": conn.live_on_wake,
                 "wake_voice_gate": conn.wake_voice_gate,
+                "wake": _wake_mode(conn),
             })
     return result
 

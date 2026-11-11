@@ -995,3 +995,33 @@ async def test_nabuvoice_over_websocket(fake_relay, hub_on, monkeypatch):
     finally:
         srv.should_exit = True
         await task
+
+
+async def test_nabuvoice_pcm_wake_over_websocket(fake_relay, monkeypatch):
+    """Endpoint WS vero, NabuVoice 1.4.0 con la cap pcm_wake: welcome wake:"server", PCM in IDLE
+    alla wake word (niente Opus), pre-roll dal PCM esatto, coda dispari ricomposta."""
+    monkeypatch.setattr(server, "PCM_WAKE", True)
+    port = free_port()
+    srv, task = await _uvicorn(port)
+    try:
+        ws = await websockets.connect(f"ws://127.0.0.1:{port}/ws/audio?device_id=nabu:02")
+        await ws.send(json.dumps({"type": "hello", "fw": "1.4.0-nabuvoice",
+                                  "caps": sorted(NABU_CAPS | {"live_wake", "pcm_wake"})}))
+        welcome = json.loads(await ws.recv())
+        assert welcome["type"] == "welcome" and welcome["wake"] == "server"
+        conn = server._connections["NABU:02"]
+        assert conn.state == server.DeviceState.IDLE
+
+        def no_opus(data):
+            raise AssertionError("pcm_wake: niente decode Opus")
+        conn.decode_opus = no_opus
+        raw = tone(440, 0.5, 16000).astype("<i2").tobytes()
+        for i in range(0, len(raw), 641):
+            await ws.send(raw[i:i + 641])
+        assert await wait_for(lambda: conn.preroll_ring.snapshot() == raw)
+        assert conn.wakeword.processed == len(range(0, len(raw), 641))
+        await ws.close()
+        assert await wait_for(lambda: "NABU:02" not in server._connections)
+    finally:
+        srv.should_exit = True
+        await task

@@ -72,6 +72,7 @@ async def atom(fake_relay, flags):
     yield c
     await server._teardown_hub(c)
     await server._end_hub_session(c, send_ended=True, reopen_relay=False)
+    c.close()  # ferma il watchdog di WAKING
 
 
 @pytest.fixture
@@ -696,3 +697,391 @@ async def test_hello_unknown_device_type_falls_back_to_firmware(fake_relay):
                                              "fw": "1.2.0-nabuvoice", "device_type": "Toaster"}))
     assert c.device_type == "NabuVoice"
     await c.close_relay()
+
+
+# --- NabuVoice con la wake word lato server (cap "pcm_wake", nabuvoice SERVER_WAKE_SPEC.md) ----
+
+NABU_PCM_CAPS = {"duplex", "pcm_uplink", "aec_onboard", "live_wake", "pcm_wake"}
+
+
+def pcm_chunks(pcm16k, size=640):
+    raw = np.asarray(pcm16k, np.int16).astype("<i2").tobytes()
+    return [raw[i:i + size] for i in range(0, len(raw), size)]
+
+
+def wake_pcm(seed=3):
+    """Stanza quieta (1 s) e poi la "wake word" (0,5 s): 1,5 s, meno del ring da 2 s."""
+    room = (np.random.default_rng(seed).standard_normal(16000) * 30).astype(np.int16)
+    return np.concatenate((room, tone(300, 0.5)))
+
+
+def _pcm_nabu(device_id, monkeypatch):
+    c = server.DeviceConnection(device_id, FakeDeviceWS())
+    c.firmware_version = "1.4.0-nabuvoice"
+    c.device_type = "NabuVoice"
+    c.caps = set(NABU_PCM_CAPS)
+    c.live_on_wake = True
+    c._fire = False
+
+    def process_audio(pcm):
+        assert pcm.dtype == np.int16
+        c.wakeword.processed += 1
+        fire, c._fire = c._fire, False
+        return fire
+    c.wakeword.process_audio = process_audio
+    c.wakeword.last_score = 0.912
+
+    def no_opus(data):
+        raise AssertionError("pcm_wake: niente decode Opus")
+    c.decode_opus = no_opus
+    return c
+
+
+@pytest.fixture
+async def nabu_pcm(fake_relay, flags, monkeypatch):
+    """NabuVoice 1.4.0 in modalita' wake del server: IDLE, relay chiuso, live abilitato."""
+    monkeypatch.setattr(server, "PCM_WAKE", True)
+
+    async def no_server_aec(*a, **k):
+        raise AssertionError("aec_onboard: niente AEC lato server")
+    monkeypatch.setattr(server, "_create_aec", no_server_aec)
+    c = _pcm_nabu("AA:BB:CC", monkeypatch)
+    yield c
+    await server._teardown_hub(c)
+    await server._end_hub_session(c, send_ended=True, reopen_relay=False)
+    c.close()
+
+
+async def detect_pcm(conn, chunks=None):
+    """Come detect, ma con lo stream PCM da 640 byte della NabuVoice."""
+    if chunks is None:
+        chunks = pcm_chunks(wake_pcm())
+    await feed(conn, chunks[:-1])
+    conn._fire = True
+    await server._handle_binary(conn, chunks[-1])
+    return chunks
+
+
+async def pcm_to_orch_wait(conn, ack="ok"):
+    chunks = await detect_pcm(conn)
+    wd = conn.ws.json[-1]
+    assert wd["type"] == "wake_detected" and wd["live"] is True and wd["req_id"]
+    assert conn.state == server.DeviceState.LIVE_PENDING
+    await server._handle_text(conn, json.dumps({"type": "live_wake_ack", "req_id": wd["req_id"],
+                                                "status": ack}))
+    return wd["req_id"], b"".join(chunks)
+
+
+async def assert_listening(conn, seconds=0.1):
+    """I frame PCM successivi arrivano al ring e alla wake word (nessuna coda scartata)."""
+    n, ring = conn.wakeword.processed, len(conn.preroll_ring)
+    await feed(conn, pcm_chunks(tone(440, seconds, amp=3000)))
+    assert conn.wakeword.processed > n
+    assert len(conn.preroll_ring) > ring or len(conn.preroll_ring) == conn.preroll_ring.capacity
+
+
+async def test_pcm_wake_hello_gets_wake_server(fake_relay, monkeypatch):
+    monkeypatch.setattr(server, "PCM_WAKE", True)
+    monkeypatch.setattr(server, "PCM_WAKE_THRESHOLD", 0.85)
+
+    async def hello(device_id, fw, caps):
+        c = server.DeviceConnection(device_id, FakeDeviceWS())
+        monkeypatch.setitem(server._connections, device_id, c)
+        await server._handle_text(c, json.dumps({"type": "hello", "fw": fw, "caps": caps}))
+        await c.close_relay()
+        return c
+
+    nabu = await hello("NABU:14", "1.4.0-nabuvoice", sorted(NABU_PCM_CAPS))
+    [welcome] = nabu.ws.json
+    assert welcome["type"] == "welcome" and welcome["wake"] == "server"
+    assert nabu.wakeword.threshold == 0.85
+    assert relay(nabu).sent[0]["type"] == "hello"  # hello all'orchestrator come prima
+    old = await hello("NABU:13", "1.3.0-nabuvoice", ["duplex", "pcm_uplink", "aec_onboard", "live_wake"])
+    atom = await hello("ATOM:01", "5.3.0-ws", ["aec_ref", "live_wake"])
+    assert "wake" not in old.ws.json[0] and "wake" not in atom.ws.json[0]
+    assert old.wakeword.threshold == 0.5 and atom.wakeword.threshold == 0.5
+    devices = {d["device_id"]: d for d in await server.list_devices()}
+    assert devices["NABU:14"]["wake"] == "server" and devices["NABU:14"]["threshold"] == 0.85
+    assert devices["NABU:13"]["wake"] == "local" and devices["ATOM:01"]["wake"] == "server"
+    # kill switch: wake locale, soglia non toccata, nessun live dalle wake del server
+    monkeypatch.setattr(server, "PCM_WAKE", False)
+    off = await hello("NABU:15", "1.4.0-nabuvoice", sorted(NABU_PCM_CAPS))
+    assert off.ws.json[0]["wake"] == "local" and off.wakeword.threshold == 0.5
+    assert server._wake_mode(off) == "local" and not server._pcm_wake(off)
+
+
+async def test_pcm_wake_idle_frames_skip_opus(nabu_pcm):
+    raw = tone(440, 1.0, amp=5000).astype("<i2").tobytes()
+    nabu_pcm.pcm_tail_until = 1e12  # anche con una coda armata (non deve succedere) si ascolta
+    # frame spezzati a 641 byte: la coda dispari aspetta il frame dopo
+    await feed(nabu_pcm, [raw[i:i + 641] for i in range(0, len(raw), 641)])
+    assert nabu_pcm.wakeword.processed == len(range(0, len(raw), 641))
+    assert nabu_pcm.pcm_rx_tail == b""
+    assert nabu_pcm.preroll_ring.snapshot() == raw
+    # un byte da solo non arriva a nessuno, poi si ricompone
+    n = nabu_pcm.wakeword.processed
+    await server._handle_binary(nabu_pcm, b"\x01")
+    assert nabu_pcm.wakeword.processed == n and nabu_pcm.pcm_rx_tail == b"\x01"
+    await server._handle_binary(nabu_pcm, b"\x02" * 639)
+    assert nabu_pcm.wakeword.processed == n + 1 and nabu_pcm.pcm_rx_tail == b""
+    assert nabu_pcm.preroll_ring.snapshot()[-640:] == b"\x01" + b"\x02" * 639
+
+
+async def test_pcm_wake_live_flow_bit_exact(nabu_pcm, live_hub):
+    chunks = await detect_pcm(nabu_pcm)
+    pend = nabu_pcm.wake_pending
+    assert pend.pcm is True and pend.trigger == "wake" and not pend.device_initiated
+    # pre-roll = coda del ring, finisce sul frame del rilevamento
+    assert pend.preroll == b"".join(chunks)
+    assert nabu_pcm.wakeword.muted_for == 60.0
+    # il comando detto subito dopo: nel buffer bit per bit, niente wake word
+    n = nabu_pcm.wakeword.processed
+    quiet = (np.random.default_rng(6).standard_normal(1600) * 30).astype(np.int16)
+    cmd = np.concatenate((quiet, tone(500, 0.8, amp=6000))).astype("<i2").tobytes()
+    early, late = cmd[:6400], cmd[6400:]
+    await feed(nabu_pcm, [early[i:i + 641] for i in range(0, len(early), 641)])
+    await server._handle_text(nabu_pcm, json.dumps({"type": "live_wake_ack", "req_id": pend.req_id,
+                                                    "status": "ok"}))
+    [ls] = sent(nabu_pcm, "live_start")
+    assert ls["req_id"] == pend.req_id and ls["trigger"] == "wake" and ls["score"] == 0.912
+    assert ls["preroll"]["codec"] == "pcm_s16le" and ls["preroll"]["rate"] == 16000
+    assert base64.b64decode(ls["preroll"]["b64"]) == b"".join(chunks)
+    await feed(nabu_pcm, [late[i:i + 640] for i in range(0, len(late), 640)])
+    assert nabu_pcm.wakeword.processed == n
+    assert bytes(pend.buffer) == cmd
+    await relay(nabu_pcm).orch(hub_live_start(pend.req_id))
+    await asyncio.wait({nabu_pcm.hub_start_task})
+    assert nabu_pcm.hub_session is not None and nabu_pcm.wake_pending is None
+    assert live_hub.offer["origin"] == "wake" and live_hub.offer["command"] is True
+    assert sent(nabu_pcm, "live_session_active") == [
+        {"type": "live_session_active", "call_id": "c0ffee02", "req_id": pend.req_id}]
+    # niente aec_ref per aec_onboard: il duplex riprende lo stesso stream
+    assert nabu_pcm.ws.json[-1] == {"type": "live_session_start", "duplex": True}
+    live = tone(700, 0.2, amp=4000).astype("<i2").tobytes()
+    await feed(nabu_pcm, [live[i:i + 641] for i in range(0, len(live), 641)])
+    assert await wait_for(lambda: len(live_hub.audio) >= len(cmd) + len(live))
+    assert bytes(live_hub.audio) == cmd + live  # prima il comando, poi il vivo, senza buchi
+    assert nabu_pcm.wakeword.muted_for == 3600 and nabu_pcm.state == server.DeviceState.BUSY
+
+
+@pytest.mark.parametrize("status", ["dnd", "busy"])
+async def test_pcm_wake_ack_dnd_or_busy_rests_and_keeps_listening(nabu_pcm, live_hub, status):
+    req, _ = await pcm_to_orch_wait(nabu_pcm, ack=status)
+    assert nabu_pcm.ws.json[-1] == {"type": "live_abort", "req_id": req}
+    assert nabu_pcm.state == server.DeviceState.IDLE and nabu_pcm.wake_pending is None
+    assert nabu_pcm.pcm_tail_until == 0.0 and sent(nabu_pcm, "live_start") == []
+    assert nabu_pcm.wakeword.muted_for == 2.0
+    await assert_listening(nabu_pcm)
+
+
+async def test_pcm_wake_no_ack_goes_classic(nabu_pcm, live_hub, monkeypatch):
+    monkeypatch.setattr(server, "LIVE_ACK_TIMEOUT_S", 0.05)
+    await detect_pcm(nabu_pcm)
+    assert await wait_for(lambda: nabu_pcm.ws.json[-1] == {"type": "wake_detected"})
+    assert nabu_pcm.state == server.DeviceState.WAKING and nabu_pcm.wakeword.muted_for == 60.0
+    assert nabu_pcm.waking_timer is not None
+    # turno classico del device: audio_start{codec:pcm}, poi i frame PCM all'orchestrator tali e quali
+    await server._handle_text(nabu_pcm, json.dumps({"type": "audio_start", "codec": "pcm"}))
+    assert nabu_pcm.state == server.DeviceState.STREAMING
+    turn = pcm_chunks(tone(500, 0.1))
+    await feed(nabu_pcm, turn)
+    assert relay(nabu_pcm).sent_bin == turn
+
+
+async def test_pcm_wake_declined_classic_and_duplicate_rest(nabu_pcm, live_hub):
+    req, _ = await pcm_to_orch_wait(nabu_pcm)
+    await relay(nabu_pcm).orch({"type": "live_declined", "req_id": req, "reason": "hub_down"})
+    assert nabu_pcm.ws.json[-1] == {"type": "wake_detected"}
+    assert nabu_pcm.state == server.DeviceState.WAKING
+    nabu_pcm.state = server.DeviceState.IDLE
+    req2, _ = await pcm_to_orch_wait(nabu_pcm)
+    await relay(nabu_pcm).orch({"type": "live_declined", "req_id": req2, "reason": "duplicate"})
+    assert nabu_pcm.ws.json[-1] == {"type": "live_abort", "req_id": req2}
+    assert nabu_pcm.state == server.DeviceState.IDLE and nabu_pcm.pcm_tail_until == 0.0
+    await assert_listening(nabu_pcm)
+
+
+@pytest.mark.parametrize("end", ["device", "hub"])
+async def test_pcm_wake_hub_end_no_tail(nabu_pcm, live_hub, end):
+    req, _ = await pcm_to_orch_wait(nabu_pcm)
+    await relay(nabu_pcm).orch(hub_live_start(req))
+    await asyncio.wait({nabu_pcm.hub_start_task})
+    assert nabu_pcm.hub_session is not None
+    if end == "device":
+        await server._handle_text(nabu_pcm, json.dumps({"type": "live_session_end", "reason": "button"}))
+    else:
+        live_hub.send_json({"type": "hangup", "call_id": "c0ffee02"})
+        assert await wait_for(lambda: nabu_pcm.hub_session is None)
+        assert nabu_pcm.ws.json[-1] == {"type": "live_session_end"}
+    assert nabu_pcm.state == server.DeviceState.IDLE and nabu_pcm.pcm_tail_until == 0.0
+    assert nabu_pcm.wakeword.muted_for == 0
+    # i frame dopo la fine (anche quelli ancora in volo) tornano subito alla wake word
+    await assert_listening(nabu_pcm)
+
+
+async def test_pcm_wake_tap_uses_pcm_and_declined_tap_has_no_tail(nabu_pcm, live_hub, monkeypatch):
+    await server._handle_text(nabu_pcm, json.dumps({"type": "live_start", "req_id": REQ, "trigger": "tap"}))
+    pend = nabu_pcm.wake_pending
+    assert pend.pcm is True and pend.trigger == "tap"
+    cmd = tone(600, 0.3, amp=5000).astype("<i2").tobytes()
+    await feed(nabu_pcm, [cmd[i:i + 641] for i in range(0, len(cmd), 641)])
+    assert bytes(pend.buffer) == cmd and nabu_pcm.wakeword.processed == 0
+    await relay(nabu_pcm).orch({"type": "live_declined", "req_id": REQ, "reason": "hub_off"})
+    assert nabu_pcm.ws.json[-1] == {"type": "live_declined", "req_id": REQ, "reason": "hub_off"}
+    assert nabu_pcm.state == server.DeviceState.IDLE and nabu_pcm.pcm_tail_until == 0.0
+    await assert_listening(nabu_pcm)
+    # live spento: rifiuto subito, e il PCM che segue va alla wake word, non scartato
+    monkeypatch.setattr(server, "LIVE_ON_WAKE", False)
+    await server._handle_text(nabu_pcm, json.dumps({"type": "live_start", "req_id": "r2", "trigger": "tap"}))
+    assert nabu_pcm.ws.json[-1] == {"type": "live_declined", "req_id": "r2", "reason": "disabled"}
+    assert nabu_pcm.pcm_tail_until == 0.0
+    await assert_listening(nabu_pcm)
+
+
+async def test_multiroom_between_atom_and_pcm_nabu(atom, monkeypatch):
+    monkeypatch.setattr(server, "PCM_WAKE", True)
+    atom.caps = {"aec_ref"}  # classico
+    nabu = _pcm_nabu("NA:BU:01", monkeypatch)
+    try:
+        await detect(atom)
+        assert atom.state == server.DeviceState.WAKING
+        chunks = pcm_chunks(wake_pcm())
+        nabu._fire = True  # scatterebbe, ma il cooldown ferma la wake word
+        await feed(nabu, chunks)
+        assert nabu.wakeword.processed == 0 and nabu.ws.json == []
+        assert nabu.preroll_ring.snapshot() == b"".join(chunks)  # il ring si riempie comunque
+        # e viceversa: wake della Nabu, l'Atom non ascolta
+        server._multiroom._last_wake_time = 0.0
+        nabu._fire = False
+        await detect_pcm(nabu)
+        assert nabu.ws.json == [{"type": "wake_detected"}]  # hub spento: classico
+        atom.state = server.DeviceState.IDLE
+        n = atom.wakeword.processed
+        await feed(atom, opus_frames(tone(300, 0.2)))
+        assert atom.wakeword.processed == n
+    finally:
+        await nabu.close_relay()
+        nabu.close()
+
+
+async def test_pcm_wake_gate_drop_is_silent(nabu_pcm, live_hub, monkeypatch):
+    monkeypatch.setattr(server, "WAKE_VOICE_GATE", "1")
+    chunks = await detect_pcm(nabu_pcm)
+    assert nabu_pcm.ws.json == []
+    assert await wait_for(lambda: FakeOrchRelay.instances and sent(nabu_pcm, "wake_preroll"))
+    [pre] = sent(nabu_pcm, "wake_preroll")
+    assert pre["gate"] is True and base64.b64decode(pre["b64"]) == b"".join(chunks)
+    await relay(nabu_pcm).orch({"type": "wake_gate", "req_id": pre["req_id"], "action": "drop"})
+    assert await wait_for(lambda: nabu_pcm.wake_pending is None)
+    assert nabu_pcm.ws.json == [] and nabu_pcm.state == server.DeviceState.IDLE
+    assert not server._multiroom.is_cooled_down("OTHER")
+    assert nabu_pcm.pcm_tail_until == 0.0
+    await assert_listening(nabu_pcm)
+
+
+async def test_pcm_wake_clip_archived_and_shadow_preroll(nabu_pcm, monkeypatch, tmp_path):
+    import wave
+    monkeypatch.setattr(server, "WAKE_CLIP_ARCHIVE", True)
+    monkeypatch.setattr(server, "WAKE_CLIP_DIR", str(tmp_path))
+    chunks = await detect_pcm(nabu_pcm)  # hub spento: classico con il pre-roll in shadow
+    assert nabu_pcm.ws.json == [{"type": "wake_detected"}]
+    [msg] = sent(nabu_pcm, "wake_preroll")
+    assert msg["gate"] is False and msg["codec"] == "pcm_s16le"
+    assert base64.b64decode(msg["b64"]) == b"".join(chunks)  # voice ID sul PCM esatto
+    assert await wait_for(lambda: [n for n in os.listdir(tmp_path) if n.endswith(".wav")])
+    [name] = [n for n in os.listdir(tmp_path) if n.endswith(".wav")]
+    assert "_AA-BB-CC_s0.912.wav" in name
+    with wave.open(os.path.join(tmp_path, name)) as w:
+        assert w.getframerate() == 16000 and w.getnchannels() == 1 and w.getsampwidth() == 2
+        assert w.readframes(w.getnframes()) == b"".join(chunks)
+
+
+async def test_pcm_wake_wake_during_pending_ignored(nabu_pcm, live_hub):
+    await detect_pcm(nabu_pcm)
+    n = nabu_pcm.wakeword.processed
+    nabu_pcm._fire = True
+    await feed(nabu_pcm, pcm_chunks(tone(300, 0.1)))
+    assert nabu_pcm.wakeword.processed == n
+    assert types(nabu_pcm.ws.json) == ["wake_detected"]
+
+
+@pytest.mark.parametrize("state", ["WAKING", "BUSY"])
+async def test_pcm_wake_binary_dropped_in_waking_and_busy(nabu_pcm, state):
+    await feed(nabu_pcm, pcm_chunks(tone(300, 0.1)))
+    nabu_pcm.state = getattr(server.DeviceState, state)
+    n, ring = nabu_pcm.wakeword.processed, nabu_pcm.preroll_ring.snapshot()
+    await feed(nabu_pcm, pcm_chunks(tone(500, 0.1)))
+    assert nabu_pcm.wakeword.processed == n and nabu_pcm.preroll_ring.snapshot() == ring
+    assert FakeOrchRelay.instances == []
+
+
+async def test_pcm_wake_disconnect_in_pending_sends_live_cancel(nabu_pcm, live_hub):
+    req, _ = await pcm_to_orch_wait(nabu_pcm)
+    await server._teardown_hub(nabu_pcm)
+    assert sent(nabu_pcm, "live_cancel") == [{"type": "live_cancel", "req_id": req}]
+    assert sent(nabu_pcm, "live_session_end") == []
+
+
+# --- watchdog di WAKING (tutti i device) ----------------------------------------
+
+async def test_waking_watchdog_returns_to_idle(atom, monkeypatch):
+    monkeypatch.setattr(server, "WAKING_TIMEOUT_S", 0.05)
+    atom.caps = {"aec_ref"}  # classico (es. Atom in DND: niente audio_start)
+    await detect(atom)
+    assert atom.state == server.DeviceState.WAKING and atom.relay is not None
+    assert await wait_for(lambda: atom.state == server.DeviceState.IDLE)
+    assert atom.wakeword.muted_for == 0 and atom.relay is None
+    # con l'audio_start in tempo il timer non fa niente
+    server._multiroom._last_wake_time = 0.0
+    await detect(atom)
+    await server._handle_text(atom, json.dumps({"type": "audio_start"}))
+    await asyncio.sleep(0.15)
+    assert atom.state == server.DeviceState.STREAMING and atom.relay is not None
+
+
+async def test_waking_watchdog_after_trigger_listen(atom, monkeypatch):
+    monkeypatch.setattr(server, "WAKING_TIMEOUT_S", 0.05)
+    # dall'orchestrator (follow-up multi-turno)
+    await server._open_relay(atom)
+    await relay(atom).orch({"type": "trigger_listen"})
+    assert atom.state == server.DeviceState.WAKING
+    assert await wait_for(lambda: atom.state == server.DeviceState.IDLE)
+    assert atom.relay is None
+    # dalla REST (enrollment)
+    monkeypatch.setitem(server._connections, atom.device_id, atom)
+    await server.trigger_listen(atom.device_id)
+    assert atom.state == server.DeviceState.WAKING and atom.wakeword.muted_for == 60.0
+    assert await wait_for(lambda: atom.state == server.DeviceState.IDLE)
+    assert atom.wakeword.muted_for == 0
+
+
+async def test_waking_watchdog_keeps_the_relay_in_a_live_session(atom, monkeypatch):
+    """Sessione live di oggi (non hub): come tts_done, relay aperto e wake muta."""
+    monkeypatch.setattr(server, "WAKING_TIMEOUT_S", 0.05)
+    await server._open_relay(atom)
+    await relay(atom).orch({"type": "live_session_start"})
+    await relay(atom).orch({"type": "trigger_listen"})
+    assert await wait_for(lambda: atom.state == server.DeviceState.IDLE)
+    assert atom.relay is not None and atom.relay.is_connected
+    assert atom.wakeword.muted_for == 3600
+
+
+async def test_waking_watchdog_rearmed_by_a_new_waking(atom, monkeypatch):
+    monkeypatch.setattr(server, "WAKING_TIMEOUT_S", 0.2)
+    await server._open_relay(atom)
+    await relay(atom).orch({"type": "trigger_listen"})
+    first = atom.waking_timer
+    await asyncio.sleep(0.12)
+    await relay(atom).orch({"type": "trigger_listen"})  # nuova epoca: il timer vecchio non conta
+    await asyncio.sleep(0)
+    assert first.cancelled() and atom.waking_timer is not first
+    await asyncio.sleep(0.12)
+    assert atom.state == server.DeviceState.WAKING
+    assert await wait_for(lambda: atom.state == server.DeviceState.IDLE)
+
+
+async def test_waking_watchdog_off(atom, monkeypatch):
+    monkeypatch.setattr(server, "WAKING_TIMEOUT_S", 0)
+    atom.caps = {"aec_ref"}
+    await detect(atom)
+    assert atom.state == server.DeviceState.WAKING and atom.waking_timer is None
