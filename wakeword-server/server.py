@@ -139,6 +139,9 @@ class DeviceConnection:
         # Apertura del relay in corso: chi arriva dopo aspetta questa invece di aprirne un'altra
         self.relay_opening: Optional[asyncio.Task] = None
         self.closed = False  # close() fatto: connessione sostituita o WS caduto
+        # Hello del device, per riaprire il relay dei device sempre connessi (pcm_wake)
+        self.hello_raw: Optional[str] = None
+        self.relay_keeper: Optional[asyncio.Task] = None
 
     def decode_opus(self, opus_data: bytes) -> Optional[np.ndarray]:
         """Decode Opus frame to int16 PCM."""
@@ -169,6 +172,7 @@ class DeviceConnection:
         if self.relay:
             await self.relay.close()
             self.relay = None
+            _keep_relay_open(self)
 
     def close(self):
         self.closed = True
@@ -296,6 +300,7 @@ async def _handle_text(conn: DeviceConnection, raw: str):
             logger.info(f"[{conn.device_id}] Wake word: {welcome['wake']} "
                         f"(threshold {conn.wakeword.threshold})")
         await conn.send_json(welcome)
+        conn.hello_raw = raw
         # Relay hello to VPS so orchestrator can push config back
         await _ensure_relay_for_hello(conn, raw)
 
@@ -497,6 +502,29 @@ async def _ensure_relay_for_hello(conn: DeviceConnection, hello_raw: str):
             # closed after an inactivity timeout (handled by VPS side).
     except Exception as e:
         logger.warning(f"[{conn.device_id}] Hello relay failed: {e}")
+
+
+RELAY_REOPEN_S = 1.0
+
+
+def _keep_relay_open(conn: DeviceConnection):
+    """NabuVoice in wake del server (pcm_wake): il WS resta aperto per lo stream, quindi niente
+    nuovo hello che riapra il relay dopo un turno o una sessione. Senza relay l'orchestrator lo
+    vede offline (dashboard) e non gli arrivano annunci, promemoria e trigger_listen: si riapre
+    col suo hello poco dopo ogni chiusura, finche' il device e' connesso."""
+    if conn.closed or "pcm_wake" not in conn.caps or not conn.hello_raw:
+        return
+    if conn.relay_keeper is not None and not conn.relay_keeper.done():
+        return
+
+    async def _reopen():
+        await asyncio.sleep(RELAY_REOPEN_S)
+        if conn.closed or (conn.relay and conn.relay.is_connected):
+            return
+        logger.info(f"[{conn.device_id}] Relay riaperto (device sempre connesso)")
+        await _ensure_relay_for_hello(conn, conn.hello_raw)
+
+    conn.relay_keeper = asyncio.ensure_future(_reopen())
 
 
 async def _open_relay(conn: DeviceConnection):
