@@ -1085,3 +1085,28 @@ async def test_waking_watchdog_off(atom, monkeypatch):
     atom.caps = {"aec_ref"}
     await detect(atom)
     assert atom.state == server.DeviceState.WAKING and atom.waking_timer is None
+
+
+async def test_pcm_wake_relay_reopens_after_it_is_closed(nabu_pcm, monkeypatch):
+    # 2026-11-12: firmware 1.4.0 keeps its WS open, so no new hello reopened the relay after a
+    # session and the orchestrator showed the Nabu offline (no announcements either)
+    monkeypatch.setattr(server, "RELAY_REOPEN_S", 0.01)
+    nabu_pcm.hello_raw = '{"type":"hello","device_id":"AA:BB:CC"}'
+    await server._open_relay(nabu_pcm)
+    n = len(FakeOrchRelay.instances)
+    await nabu_pcm.close_relay()
+    for _ in range(100):
+        if nabu_pcm.relay is not None and nabu_pcm.relay.is_connected:
+            break
+        await asyncio.sleep(0.01)
+    assert nabu_pcm.relay is not None and nabu_pcm.relay.is_connected
+    assert len(FakeOrchRelay.instances) == n + 1
+    assert nabu_pcm.relay.sent[-1] == json.loads(nabu_pcm.hello_raw)
+
+
+async def test_relay_not_reopened_for_atoms_or_closed_connections(conn, monkeypatch):
+    monkeypatch.setattr(server, "RELAY_REOPEN_S", 0.01)
+    conn.hello_raw = "{}"
+    await conn.close_relay()
+    await asyncio.sleep(0.05)
+    assert conn.relay is None
