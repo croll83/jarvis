@@ -676,3 +676,23 @@ async def test_offer_extra_does_not_override_the_offer(conn, hub_on):
     assert hub_on.offer["profile"] == "hermes-marco" and hub_on.offer["name"] == "Marco"
     assert hub_on.offer["offer_extra"]["profile"] == "hermes-ada"  # copiato com'e'
     assert hub_on.offer["identified"] is True
+
+
+# --- device_type esplicito nel hello ------------------------------------------
+
+async def test_hello_with_explicit_device_type(fake_relay):
+    c = server.DeviceConnection("6634EF40FAEB", FakeDeviceWS())
+    await server._handle_text(c, json.dumps({"type": "hello", "device_id": "6634EF40FAEB",
+                                             "fw": "0.2.0-ipadframe", "device_type": "iPad",
+                                             "caps": ["aec_ref", "live_wake"]}))
+    assert c.device_type == "iPad"
+    assert server._duplex_capable(c)
+    await c.close_relay()
+
+
+async def test_hello_unknown_device_type_falls_back_to_firmware(fake_relay):
+    c = server.DeviceConnection("AABBCCDDEEFF", FakeDeviceWS())
+    await server._handle_text(c, json.dumps({"type": "hello", "device_id": "AABBCCDDEEFF",
+                                             "fw": "1.2.0-nabuvoice", "device_type": "Toaster"}))
+    assert c.device_type == "NabuVoice"
+    await c.close_relay()

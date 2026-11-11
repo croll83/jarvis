@@ -239,6 +239,10 @@ async def ws_audio(ws: WebSocket,
         logger.info(f"[{device_id}] Cleaned up")
 
 
+# Tipi accettati da un device_type esplicito nel hello (stesso elenco dell'orchestrator)
+_KNOWN_DEVICE_TYPES = ("AtomS3R", "NabuVoice", "AndroidPhone", "AndroidWear", "iPad")
+
+
 async def _handle_text(conn: DeviceConnection, raw: str):
     """Handle JSON control message from device."""
     try:
@@ -259,9 +263,13 @@ async def _handle_text(conn: DeviceConnection, raw: str):
         conn.firmware_version = msg.get("fw", "unknown")
         caps = msg.get("caps")
         conn.caps = {str(c) for c in caps} if isinstance(caps, list) else set()
-        # Determine device type from firmware version string
+        # device_type esplicito nel hello (iPad, telefono, orologio lo mandano), come fa
+        # l'orchestrator; altrimenti euristica sulla stringa firmware
         fw_lower = conn.firmware_version.lower()
-        if "voicepe" in fw_lower or "nabuvoice" in fw_lower:
+        explicit_type = msg.get("device_type")
+        if explicit_type in _KNOWN_DEVICE_TYPES:
+            conn.device_type = explicit_type
+        elif "voicepe" in fw_lower or "nabuvoice" in fw_lower:
             conn.device_type = "NabuVoice"
         else:
             conn.device_type = "AtomS3R"
@@ -947,6 +955,13 @@ async def _run_hub_handshake(conn: DeviceConnection, msg: dict,
         mtype = m.get("type")
         if mtype == "clear":
             await session.clear()
+        elif mtype == "transcript":
+            # Testo della sessione dal hub: al device come i turni classici (transcript = chi
+            # parla, response = Gemini). Chi non lo gestisce (firmware Atom) lo ignora.
+            text = str(m.get("text") or "").strip()
+            if text:
+                kind = "transcript" if m.get("role") == "caller" else "response"
+                await conn.send_json({"type": kind, "text": text, "live": True})
         elif mtype == "hangup":
             logger.info(f"[{conn.device_id}] Hub hangup (call {call_id})")
             await _end_hub_session(conn, tell_device=True, orch_reason="hub_hangup")
