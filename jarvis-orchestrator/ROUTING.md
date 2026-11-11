@@ -103,7 +103,13 @@ Non riproporle senza rimisurarle: sembrano tutte ovvie.
   bersaglio atteso): 36 invariati; i 7 cambiati sono 4 "tv della <stanza>"
   etichettati con lo scope che ora vanno sulla TV, e 3 tapparelle in una
   Lavanderia che non ne ha (ora "non trovo una tapparella"). Non rimisurato
-  col modello.
+  col modello. Limiti (review del 2026-11-11, `TypeRuleLimits` nei test): un
+  tipo dopo un'eccezione non e' il bersaglio ("spegni tutto tranne la tv"
+  spegneva SOLO la TV); "lights" conta come "luci"; un nome di un altro dominio
+  che contiene la parola di tipo ("Lampada Allattamento" e' una scena) vince
+  solo se il testo lo nomina con una parola in piu'; un device del tipo giusto
+  scelto dal modello fuori dalla stanza ("Rehom Soggiorno", senza area) si
+  tiene.
 - **rinunciare** quando l'azione non ha domini compatibili nel bersaglio: 25
   ricadute su 265, e 15 erano **giuste** grazie a `normalizza_azione`
   (`"apri il cancello pedonale"` → `press` su un pulsante).
