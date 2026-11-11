@@ -26,6 +26,7 @@ from config import (
     OPUS_FRAME_SAMPLES, WAKEWORD_THRESHOLD, ORCHESTRATOR_URL, LOCATION_ID,
     HUB_HOST, HUB_PORT, AEC_BACKEND, HUB_VAD_START_SENSITIVITY, HUB_VAD_PREFIX_PADDING_MS,
     HUB_ATOM_MIC_GAIN_DB, HUB_AEC_REF_MODE, HUB_ONBOARD_GAIN_DB, HUB_ONBOARD_DUCK_DB, HUB_ONBOARD_DUCK_HOLD_S,
+    HUB_ONBOARD_WARMUP_S, HUB_ONBOARD_WARMUP_DB,
     WAKE_PREROLL_S, WAKE_PREROLL_SHADOW, WAKE_CLIP_ARCHIVE, WAKE_CLIP_DIR, WAKE_CLIP_MAX_FILES,
     WAKE_CLIP_MAX_MB, WAKE_VOICE_GATE, WAKE_VOICE_GATE_TIMEOUT_S, LIVE_ON_WAKE,
     LIVE_ACK_TIMEOUT_S, LIVE_START_TIMEOUT_S, LIVE_ACCEPT_TIMEOUT_S, LIVE_COMMAND_MAX_S,
@@ -1011,6 +1012,8 @@ async def _run_hub_handshake(conn: DeviceConnection, msg: dict,
         session.aec.set_aligned_gain_db(_ATOM_MIC_SCALE_DB - gain)
     if _aec_onboard(conn) and HUB_ONBOARD_GAIN_DB:
         session.set_pcm_gain_db(HUB_ONBOARD_GAIN_DB, HUB_ONBOARD_DUCK_DB, HUB_ONBOARD_DUCK_HOLD_S)
+    if _aec_onboard(conn) and HUB_ONBOARD_WARMUP_S and HUB_ONBOARD_WARMUP_DB:
+        session.set_warmup(HUB_ONBOARD_WARMUP_S, HUB_ONBOARD_WARMUP_DB, HUB_ONBOARD_DUCK_HOLD_S)
     # Accept ricevuto: da qui la sessione e' di conn e si chiude con _end_hub_session
     _hub_start_done(conn)
     command = b""
