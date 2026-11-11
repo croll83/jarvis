@@ -2939,7 +2939,8 @@ def get_entities_by_type(location_id: str, entity_type: str) -> List[dict]:
 def discover_entities_for_voice(
     location_id: str,
     target_name: str,
-    domain: str = None
+    domain: str = None,
+    visible_only: bool = False,
 ) -> List[dict]:
     """
     Cerca entity matchando target_name come stanza, zona, piano o 'tutto'.
@@ -2953,9 +2954,11 @@ def discover_entities_for_voice(
         location_id: ID della location
         target_name: Nome target (stanza, zona, piano, o "tutto"/"tutte")
         domain: Dominio opzionale per filtrare (es. "light", "cover")
+        visible_only: solo le entita' visibili (quelle comandabili a voce)
 
     Returns:
-        Lista di dict con entity_id, entity_name, room, match_type
+        Lista di dict con entity_id, entity_name, room, match_type (lo scope
+        anche con area e zone)
         Vuota se nessun match trovato.
     """
     conn = _get_conn()
@@ -2995,12 +2998,15 @@ def discover_entities_for_voice(
     if domain:
         query += " AND entity_type = ?"
         params.append(domain)
+    if visible_only:
+        query += " AND COALESCE(visible,1) = 1"
     c.execute(query, params)
     rows = c.fetchall()
     conn.close()
     if rows:
         return [{"entity_id": r["entity_id"], "entity_name": r["entity_name"],
-                 "room": r["room"], "match_type": "scope"} for r in rows]
+                 "room": r["room"], "area": r["area"], "zone": r["zone"],
+                 "match_type": "scope"} for r in rows]
     return []
 
 

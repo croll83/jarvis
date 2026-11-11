@@ -3294,6 +3294,12 @@ async def tool_voice_command(req: VoiceCommandRequest, _: None = Depends(verify_
         "needs_confirmation": capture.get("needs_confirmation"),
         "not_handled": capture.get("not_handled"),
         "blocked": capture.get("blocked"),
+        # executed: True eseguito, False NON eseguito (reason: unavailable, errore HA),
+        # None non verificabile (stato unknown) o nessuna esecuzione (chiarimento,
+        # conferma). response_text lo dice gia' a parole; questo e' per chi decide.
+        "executed": (capture.get("outcome") or {}).get("executed"),
+        "failure": (capture.get("outcome") or {}).get("reason"),
+        "offline_entity_ids": (capture.get("outcome") or {}).get("offline_entity_ids") or None,
         "in_progress": task not in done,
         "intent": context.get("_intent"),
         "location_id": location,
@@ -3302,6 +3308,7 @@ async def tool_voice_command(req: VoiceCommandRequest, _: None = Depends(verify_
     logger.info(f"voice_command {speaker_ctx.get('speaker_name')}"
                 + (f" ({req.call_id}, {room})" if req.call_id else "")
                 + f": {req.text[:60]!r} -> handled={result['handled']} "
+                f"executed={result['executed']} failure={result['failure']} "
                 f"confirm={bool(result['needs_confirmation'])} {result['elapsed_ms']}ms")
     return result
 
@@ -5113,6 +5120,60 @@ def _detect_scope_phrase(user_text: str) -> Optional[str]:
     return m.group(1) if m else None
 
 
+def _narrow_scope_by_device_type(location_id: str, scope_name: str, user_text: str) -> Optional[dict]:
+    """"<tipo> in/della <stanza>": i dispositivi di quel tipo DENTRO la stanza.
+
+    "accendi la TV in cameretta" arrivava come scope Cameretta + dominio light
+    (il router aveva scelto la stanza, e fra i suoi domini vinceva light): bulk
+    sulle luci, TV persa. "accendi le lampade in cameretta" accendeva tutte le
+    luci invece di "Lampade Giorgio". Vale per qualsiasi router (GLiNER, Jev,
+    Qwen): la regola e' `router_model.apparecchi_del_tipo`, la stessa di
+    gliner_engine. luce/luci non sono un tipo: "spegni le luci della cameretta"
+    non passa di qui e resta il bulk di sempre.
+
+    None = nessun tipo nominato (o il tipo non cambia niente): prosegue la cascata.
+    """
+    import router_model as _rm
+    from database import discover_entities_for_voice
+    tipo = _rm.tipo_nel_testo(user_text or "")
+    if tipo is None or not scope_name:
+        return None
+    disc = discover_entities_for_voice(location_id, scope_name, domain=None, visible_only=True)
+    # la query e' LIKE: "Camera" prende anche "Cameretta". Se ci sono entita'
+    # proprio di quello scope, valgono solo quelle.
+    sl = scope_name.strip().lower()
+    esatti = [e for e in disc
+              if sl in {str(e.get(k) or "").strip().lower() for k in ("room", "area", "zone")}]
+    disc = esatti or disc
+    if not disc:
+        return None
+    dom = lambda e: e["entity_id"].split(".", 1)[0]
+    scelti = _rm.apparecchi_del_tipo(user_text, [(e["entity_name"], dom(e)) for e in disc], scope_name)
+    if scelti is None:
+        return None
+    if not scelti:
+        logger.info(f"Entity resolution [tipo]: nessun dispositivo del tipo in '{scope_name}' "
+                    f"per {user_text[:60]!r}")
+        return {"mode": "clarify", "entity_ids": [], "entity_names": [],
+                "description": f"{tipo.nome} in {scope_name}", "match_type": "type_not_in_scope",
+                "clarify_message": f"In {scope_name} non trovo {tipo.nome}."}
+    chiavi = set(scelti)
+    hit = [e for e in disc if (e["entity_name"], dom(e)) in chiavi]
+    if len(hit) == 1:
+        logger.info(f"Entity resolution [tipo]: '{scope_name}' + tipo → {hit[0]['entity_id']}")
+        return {"mode": "single", "entity_ids": [hit[0]["entity_id"]],
+                "description": hit[0]["entity_name"], "match_type": "type_in_scope"}
+    names = [e["entity_name"] for e in hit]
+    if _rm.tipo_plurale(user_text) or any(dom(e) in tipo.domini_propri for e in hit):
+        logger.info(f"Entity resolution [tipo]: '{scope_name}' + tipo → {len(hit)} entità {names}")
+        return {"mode": "bulk", "entity_ids": [e["entity_id"] for e in hit],
+                "description": " e ".join(names) if len(names) <= 3 else f"{len(hit)} dispositivi in {scope_name}",
+                "match_type": "type_in_scope"}
+    logger.info(f"Entity resolution [tipo]: '{scope_name}' + tipo ambiguo → {names}")
+    return {"mode": "clarify", "entity_ids": [e["entity_id"] for e in hit], "entity_names": names,
+            "description": f"ambiguous in {scope_name}", "match_type": "ambiguous"}
+
+
 def _resolve_home_control_target(
     location_id: str, domain: str, entity_name: str,
     room_hint: str = None, user_text: str = None, target_kind: str = None
@@ -5177,12 +5238,26 @@ def _resolve_home_control_target(
     # cascata sotto cerca di ricostruire dal testo. Se la via diretta non
     # risolve (nome storpiato, entità sparita dalla mappa) si prosegue con la
     # cascata di sempre, che resta invariata.
+    # Il TIPO nominato nel testo ("la TV", "le lampade") vale piu' del dominio
+    # che il router ha messo accanto a una stanza: un dispositivo dichiarato o un
+    # nome esatto di un ALTRO dominio non si esegue ("accendi la TV in cameretta"
+    # non e' la luce "Cameretta"), e lo scope si restringe a quel tipo.
+    import router_model as _rm
+    _tipo = _rm.tipo_nel_testo(user_text or "")
+    _tipo_altrove = bool(_tipo and domain and domain not in _tipo.domini)
+
     if target_kind == "scope" and entity_name:
+        _narrowed = _narrow_scope_by_device_type(location_id, entity_name, user_text)
+        if _narrowed is not None:
+            return _narrowed
         _disc = discover_entities_for_voice(location_id, entity_name, domain=domain)
         if _disc:
             logger.info(f"Entity resolution [scope dichiarato]: '{entity_name}' → {len(_disc)} entità")
             return _make_bulk_result(_disc, f"scope:'{entity_name}'")
         logger.info(f"Entity resolution [scope dichiarato]: '{entity_name}' non risolto, proseguo")
+    elif target_kind == "device" and entity_name and _tipo_altrove:
+        logger.info(f"Entity resolution [device dichiarato]: '{entity_name}' ({domain}) non e' del "
+                    f"tipo nominato nel testo, proseguo")
     elif target_kind == "device" and entity_name:
         _eid = resolve_entity_id(location_id=location_id, friendly_name=entity_name,
                                  entity_type=domain, room=None, exact_only=True)
@@ -5197,7 +5272,7 @@ def _resolve_home_control_target(
     # piscina" veniva dirottato dalla parola-stanza "piscina" sull'unico switch
     # dell'area (il boiler). Solo match ESATTO: i parziali romperebbero i bulk
     # ("accendi le luci del salotto" non deve diventare una singola lampada).
-    if entity_name and domain:
+    if entity_name and domain and not _tipo_altrove:
         _b0 = resolve_entity_id(location_id=location_id, friendly_name=entity_name,
                                 entity_type=domain, room=None, exact_only=True)
         if _b0:
@@ -5251,6 +5326,10 @@ def _resolve_home_control_target(
                             ),
                         }
             if discovered is None:
+                _narrowed = (None if extracted.lower() in _wildcards
+                             else _narrow_scope_by_device_type(location_id, extracted, user_text))
+                if _narrowed is not None:
+                    return _narrowed
                 discovered = discover_entities_for_voice(location_id, extracted, domain=domain)
             if discovered:
                 # Se c'è un solo entity nel risultato, restituisci direttamente
@@ -6920,6 +6999,7 @@ async def process_jarvis_logic(text: str, context: dict):
 
             offline_ids: list = []
             offline_names: list = []
+            _state_unknown = False   # single: stato "unknown", comando inviato ma non verificabile
 
             if target["mode"] == "bulk" and len(target["entity_ids"]) > 1:
                 # Pre-check bulk: una sola get_states_bulk sui domini stateful.
@@ -7007,6 +7087,10 @@ async def process_jarvis_logic(text: str, context: dict):
                     if _is_offline(_st):
                         _skip_offline = True
                         offline_ids.append(entity_id)
+                    elif (_st or {}).get("state") == "unknown":
+                        # "unknown" puo' essere un transiente legittimo: il comando
+                        # parte, ma il "fatto" non lo possiamo garantire
+                        _state_unknown = True
                 if _skip_offline:
                     success, err = False, "unavailable"
                     logger.warning(
@@ -7072,6 +7156,21 @@ async def process_jarvis_logic(text: str, context: dict):
                 except Exception as _e:
                     logger.debug(f"save_last_action failed: {_e}")
 
+            # Esito per /api/tools/voice_command: il chiamante (Gemini Live) deve
+            # poter dire "non l'ho fatto" invece di "fatto" (2026-11-11: TV Cameretta
+            # unavailable, turn_on NON inviato, e Marco ha sentito "fatto").
+            if _cap is not None:
+                if not success:
+                    _executed, _reason = False, ("unavailable" if err == "unavailable" else "ha_error")
+                elif offline_ids:
+                    _executed, _reason = True, "partly_unavailable"
+                elif _state_unknown:
+                    _executed, _reason = None, "state_unknown"
+                else:
+                    _executed, _reason = True, None
+                _cap["outcome"] = {"executed": _executed, "reason": _reason,
+                                   "offline_entity_ids": list(offline_ids)}
+
             if success:
                 action_verb = {
                     "turn_on": "acceso", "turn_off": "spento", "toggle": "cambiato",
@@ -7106,17 +7205,27 @@ async def process_jarvis_logic(text: str, context: dict):
                     )
                     # niente smart_cache: la coda offline è contingente
                     log_event("HASS", log_detail + f" [{_n} offline skipped]", speaker_id, speaker_name)
+                elif _state_unknown:
+                    # comando inviato a un'entita' dallo stato sconosciuto: niente
+                    # "Fatto!" e niente cache, l'esito non e' verificabile
+                    response = (f"Ho mandato il comando a {entity_desc}, ma il suo stato è "
+                                f"sconosciuto: non posso confermare che abbia funzionato.")
+                    log_event("HASS", log_detail + " [stato unknown]", speaker_id, speaker_name)
                 else:
                     smart_cache.learn(text, response, intent)
                     log_event("HASS", log_detail, speaker_id, speaker_name)
             elif err == "unavailable":
+                # Mai una frase che si possa leggere come riuscita: chi la ripete
+                # (Gemini Live, un TTS) deve dire che NON e' stato fatto.
                 if target["mode"] == "bulk" and len(target["entity_ids"]) > 1:
-                    response = f"{entity_desc} non rispondono, sembrano offline."
+                    response = (f"Non l'ho fatto: {entity_desc} non sono raggiungibili, "
+                                f"sembrano offline. Il comando non è partito.")
                 else:
-                    response = f"{entity_desc} non risponde, sembra offline."
+                    response = (f"Non l'ho fatto: {entity_desc} non è raggiungibile, "
+                                f"sembra offline. Il comando non è partito.")
                 log_event("HARDWARE_ERROR", f"Offline {log_detail}", speaker_id, speaker_name)
             else:
-                response = f"Problema con {entity_desc}: {err}"
+                response = f"Non l'ho fatto: problema con {entity_desc}: {err}"
                 log_event("HARDWARE_ERROR", f"Fallito {log_detail}: {err}", speaker_id, speaker_name)
 
             save_chat_message("assistant", response, "JARVIS", None, "Jarvis")
