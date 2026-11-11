@@ -208,6 +208,9 @@ class HubLiveSession:
         self._duck_hold_s = 0.0
         self._gain_now = None         # ultimo guadagno applicato, per la rampa
         self._down_sent_at = None     # istante dell'ultimo frame downlink mandato
+        self._down_sent_s = 0.0       # secondi di downlink mandati nella sessione
+        self._warm_s = 0.0            # avvio: abbassamento per i primi secondi di downlink
+        self._warm_gain = 1.0
         self._dump = _TimelineDump() if _AEC_DEBUG_DIR else None
         self._closed = False
         logger.info(f"[{device_id}] Hub live media ready (call {call_id}, AEC {self.aec.backend_name})")
@@ -283,9 +286,19 @@ class HubLiveSession:
             self._dump.add("up", data)
         await self._forward(self._apply_pcm_gain(data))
 
+    def set_warmup(self, seconds: float, db: float, hold_s: float):
+        """Primi `seconds` di downlink della sessione: mentre Jarvis parla (+ hold_s) il PCM dei
+        device con l'AEC a bordo scende di `db`, finche' il loro soppressore non si aggancia."""
+        self._warm_s = max(0.0, seconds)
+        self._warm_gain = 10 ** (db / 20)
+        self._duck_hold_s = max(self._duck_hold_s, hold_s)
+
     def _target_gain(self) -> float:
-        if (self._duck_hold_s and self._down_sent_at is not None
-                and time.monotonic() - self._down_sent_at < self._duck_hold_s):
+        speaking = (self._duck_hold_s and self._down_sent_at is not None
+                    and time.monotonic() - self._down_sent_at < self._duck_hold_s)
+        if speaking and self._down_sent_s <= self._warm_s:
+            return self._pcm_gain * self._warm_gain
+        if speaking and self._duck_gain != self._pcm_gain:
             return self._duck_gain
         return self._pcm_gain
 
@@ -377,6 +390,7 @@ class HubLiveSession:
                 self.aec.render(frame)  # ancorata all'invio reale (vedi EchoCanceller.render)
                 await self._send_binary(self._encoder.encode(frame, OPUS_FRAME_SAMPLES))
                 self._down_sent_at = time.monotonic()
+                self._down_sent_s += _FRAME_S
                 if self._dump is not None:
                     self._dump.add("down", frame)
                 self._due += _FRAME_S

@@ -22,6 +22,8 @@ services:
       - HUB_ONBOARD_GAIN_DB=${HUB_ONBOARD_GAIN_DB:-24}
       - HUB_ONBOARD_DUCK_DB=${HUB_ONBOARD_DUCK_DB:-0}
       - HUB_ONBOARD_DUCK_HOLD_S=${HUB_ONBOARD_DUCK_HOLD_S:-1.2}
+      - HUB_ONBOARD_WARMUP_S=${HUB_ONBOARD_WARMUP_S:-6}
+      - HUB_ONBOARD_WARMUP_DB=${HUB_ONBOARD_WARMUP_DB:--30}
       # Fase 3 (wake -> Gemini Live): shadow del pre-roll e archivio clip accesi, il resto spento
       - WAKE_PREROLL_SHADOW=${WAKE_PREROLL_SHADOW:-1}
       - WAKE_CLIP_ARCHIVE=${WAKE_CLIP_ARCHIVE:-1}

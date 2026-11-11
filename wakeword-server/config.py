@@ -88,6 +88,13 @@ HUB_ONBOARD_GAIN_DB = float(os.getenv("HUB_ONBOARD_GAIN_DB", "24") or "0")
 # parlando forte; il tasto interrompe sempre.
 HUB_ONBOARD_DUCK_DB = float(os.getenv("HUB_ONBOARD_DUCK_DB", "0") or "0")
 HUB_ONBOARD_DUCK_HOLD_S = float(os.getenv("HUB_ONBOARD_DUCK_HOLD_S", "1.2") or "0")
+# Avvio di sessione: il soppressore d'eco del NabuVoice (XMOS jarvis-lc, AEC + Loss Control) ci
+# mette 2-6 s di parlato di Jarvis ad agganciarsi (misurato 2026-11-11: eco a -47/-13 dBFS nei
+# primi secondi, poi -70/-90) e Gemini sentiva il suo "Eccomi". Per i primi HUB_ONBOARD_WARMUP_S
+# secondi di downlink della sessione il mic scende di HUB_ONBOARD_WARMUP_DB mentre Jarvis parla
+# (+ HUB_ONBOARD_DUCK_HOLD_S); poi resta solo il chip. 0 = spento.
+HUB_ONBOARD_WARMUP_S = float(os.getenv("HUB_ONBOARD_WARMUP_S", "6") or "0")
+HUB_ONBOARD_WARMUP_DB = float(os.getenv("HUB_ONBOARD_WARMUP_DB", "-30") or "0")
 
 def _env_bool(name: str, default: str) -> bool:
     return os.getenv(name, default).strip().lower() in ("1", "true", "yes", "on")

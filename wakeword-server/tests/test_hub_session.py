@@ -408,6 +408,7 @@ async def test_onboard_aec_gain_ducks_while_the_downlink_speaks(conn, hub_on, mo
     monkeypatch.setattr(server, "HUB_ONBOARD_GAIN_DB", 24.0)
     monkeypatch.setattr(server, "HUB_ONBOARD_DUCK_DB", 0.0)
     monkeypatch.setattr(server, "HUB_ONBOARD_DUCK_HOLD_S", 0.3)
+    monkeypatch.setattr(server, "HUB_ONBOARD_WARMUP_S", 0.0)
     conn.firmware_version, conn.device_type = "1.2.0-nabuvoice", "NabuVoice"
     conn.caps = {"duplex", "pcm_uplink", "aec_onboard"}
     await start_session(conn, hub_on)
@@ -429,6 +430,33 @@ async def test_onboard_aec_gain_ducks_while_the_downlink_speaks(conn, hub_on, mo
     await asyncio.sleep(0.4)  # past the hold after the last frame
     await gain_db()  # the ramp up
     assert abs(await gain_db() - 24) < 0.5, "back to full gain after the hold"
+
+async def test_onboard_aec_mic_ducked_only_in_the_first_seconds_of_downlink(conn, hub_on, monkeypatch):
+    # 2026-11-11: the XMOS suppressor needs 2-6 s of Jarvis speech per session to lock on
+    monkeypatch.setattr(server, "HUB_ONBOARD_GAIN_DB", 0.0)
+    monkeypatch.setattr(server, "HUB_ONBOARD_WARMUP_S", 0.3)
+    monkeypatch.setattr(server, "HUB_ONBOARD_WARMUP_DB", -30.0)
+    monkeypatch.setattr(server, "HUB_ONBOARD_DUCK_HOLD_S", 0.2)
+    conn.firmware_version, conn.device_type = "1.4.0-nabuvoice", "NabuVoice"
+    conn.caps = {"duplex", "pcm_uplink", "aec_onboard"}
+    await start_session(conn, hub_on)
+    quiet = tone(440, 0.1, 16000, amp=2000)
+
+    async def gain_db():
+        n = len(hub_on.audio)
+        await server._handle_binary(conn, quiet.tobytes())
+        assert await wait_for(lambda: len(hub_on.audio) >= n + len(quiet) * 2)
+        pcm = np.frombuffer(bytes(hub_on.audio[n:]), dtype=np.int16).astype(float)
+        return 20 * np.log10(np.abs(pcm[-800:]).max() / np.abs(quiet).max())
+
+    assert abs(await gain_db()) < 0.5, "Jarvis silent: untouched"
+    hub_on.send_audio(tone(1000, 1.0, 24000).tobytes())
+    assert await wait_for(lambda: len(conn.ws.binary) >= 5)
+    await gain_db()  # ramp
+    assert await gain_db() < -25, "first seconds of Jarvis speech: ducked"
+    assert await wait_for(lambda: len(conn.ws.binary) >= 30, timeout=3)  # past 0.3 s of downlink
+    await gain_db()  # ramp
+    assert abs(await gain_db()) < 0.5, "after the warm-up the chip alone handles the echo"
 
 async def test_downlink_resampled_paced_opus(conn, hub_on):
     hub = hub_on
