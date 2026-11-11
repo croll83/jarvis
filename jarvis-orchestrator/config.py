@@ -85,7 +85,7 @@ TAILSCALE_TIMEOUT_REMOTE = float(os.getenv("TAILSCALE_TIMEOUT_REMOTE", "15.0"))
 TAILSCALE_TIMEOUT_LOCAL = float(os.getenv("TAILSCALE_TIMEOUT_LOCAL", "10.0"))
 
 # Voice device sources (canale voce) — tutti i tipi di device vocali supportati
-VOICE_SOURCES = {"AtomS3R", "NabuVoice", "VirtualMic", "AndroidPhone", "AndroidWear"}
+VOICE_SOURCES = {"AtomS3R", "NabuVoice", "VirtualMic", "AndroidPhone", "AndroidWear", "iPad"}
 
 # Device API Token (autenticazione voice device firmware)
 # Se vuoto, l'autenticazione device è disabilitata
@@ -112,7 +112,7 @@ VOICE_LIVE_HUB_PORT = int(os.getenv("VOICE_LIVE_HUB_PORT", "0") or 0)
 # Idoneita' per tipo, a prescindere da use_internal_speaker: la sessione hub suona sempre
 # sul device stesso (Atom+Echo Base, NabuVoice, telefono, orologio hanno tutti una cassa).
 VOICE_LIVE_HUB_DEVICE_TYPES = {t.strip() for t in os.getenv(
-    "VOICE_LIVE_HUB_DEVICE_TYPES", "AtomS3R,NabuVoice,AndroidPhone,AndroidWear").split(",") if t.strip()}
+    "VOICE_LIVE_HUB_DEVICE_TYPES", "AtomS3R,NabuVoice,AndroidPhone,AndroidWear,iPad").split(",") if t.strip()}
 # Opt-out per device (device_id MAC, separati da virgola): restano sul turn-loop di oggi.
 VOICE_LIVE_HUB_EXCLUDE_DEVICES = {d.strip().upper() for d in os.getenv(
     "VOICE_LIVE_HUB_EXCLUDE_DEVICES", "").split(",") if d.strip()}

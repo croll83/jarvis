@@ -476,6 +476,21 @@ async def test_clear_drops_queued_downlink_but_keeps_the_aec_reference(conn, hub
     assert conn.hub_session is session  # il barge-in non chiude la sessione
 
 
+# --- testo della sessione ----------------------------------------------------
+
+async def test_hub_transcript_goes_to_the_device(conn, hub_on):
+    hub = hub_on
+    await start_session(conn, hub)
+    hub.send_json({"type": "transcript", "call_id": "c0ffee01", "role": "caller", "text": "accendi la luce"})
+    hub.send_json({"type": "transcript", "call_id": "c0ffee01", "role": "assistant", "text": "Fatto, accesa."})
+    hub.send_json({"type": "transcript", "call_id": "c0ffee01", "role": "assistant", "text": "  "})
+    assert await wait_for(lambda: "response" in conn.ws.types())
+    texts = [m for m in conn.ws.json if m.get("type") in ("transcript", "response")]
+    assert texts == [{"type": "transcript", "text": "accendi la luce", "live": True},
+                     {"type": "response", "text": "Fatto, accesa.", "live": True}]
+    assert conn.hub_session is not None
+
+
 # --- chiusura ---------------------------------------------------------------
 
 async def test_hub_hangup(conn, hub_on):

@@ -697,7 +697,7 @@ async def ws_audio_endpoint(
                         conn.firmware_version = ctrl.get("fw", "unknown")
                         # device_type esplicito dal client (client android lo manda nel
                         # hello); fallback: euristica sulla stringa firmware
-                        _known_types = {"AtomS3R", "NabuVoice", "AndroidPhone", "AndroidWear"}
+                        _known_types = {"AtomS3R", "NabuVoice", "AndroidPhone", "AndroidWear", "iPad"}
                         _explicit_type = ctrl.get("device_type")
                         fw_lower = conn.firmware_version.lower()
                         if _explicit_type in _known_types:
