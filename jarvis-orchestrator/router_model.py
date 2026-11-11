@@ -763,9 +763,9 @@ class TipoApparecchio:
 
 
 TIPI_APPARECCHIO = (
-    TipoApparecchio("una TV", r"tv|tiv[uù]|televisor[ei]|television[ei]",
+    TipoApparecchio("una TV", r"tv|tiv[uù]|tele|televisor[ei]|television[ei]",
                     ("tv", "tivu", "televisor", "television"), frozenset({"media_player"})),
-    TipoApparecchio("una lampada", r"lampad\w*|lumett[ae]|abat[\s-]?jour",
+    TipoApparecchio("una lampada", r"lampad\w*|lumett[ae]|abat[\s-]?jour|lamps?",
                     ("lampad", "lumett", "abat"), frozenset({"light"}), senza_nome="invariato"),
     TipoApparecchio("un ventilatore", r"ventilator[ei]|ventol[ae]",
                     ("ventil", "ventol"), frozenset({"fan", "switch"}), frozenset({"fan"})),
@@ -781,7 +781,18 @@ TIPI_APPARECCHIO = (
 _TIPO_RE = [(t, re.compile(rf"\b(?:{t.parole})\b", re.I)) for t in TIPI_APPARECCHIO]
 # luce/luci sono il nome GENERICO di cio' che c'e' in una stanza: davanti a un
 # tipo lo rendono un complemento ("la luce della tv" e' una luce, non la tv)
-_GENERICO_RE = re.compile(r"\b(?:luce|luci)\b", re.I)
+# (anche in inglese: "turn on the lights near the TV" e' una luce)
+_GENERICO_RE = re.compile(r"\b(?:luce|luci|lights?)\b", re.I)
+# Un tipo nominato DOPO un'eccezione non e' il bersaglio, e' cio' che va
+# risparmiato: "spegni tutto in cameretta tranne la tv" spegneva SOLO la TV
+# (l'opposto). Senza tipo si torna al comportamento di prima.
+_ECCEZIONE_RE = re.compile(
+    r"\b(?:tranne|eccetto|salvo|fuorch[eé]|a\s+parte|meno|tenendo|tieni|lascia\w*|except|but)\b",
+    re.I)
+# Domini che si comandano: un nome di un ALTRO dominio che contiene la parola
+# di tipo ("Lampada Allattamento" e' una scena, "Sonos Piscina TV autoplay" uno
+# switch) vale solo se il testo lo nomina con una parola in piu'.
+_AZIONABILI_PER_NOME = AZIONABILI
 _NON_CARATTERISTICHE = {
     "il", "lo", "la", "le", "gli", "i", "un", "una", "uno", "di", "del", "della", "dello",
     "dei", "degli", "delle", "in", "nel", "nella", "nello", "nei", "negli", "nelle", "a",
@@ -804,6 +815,11 @@ def tipo_nel_testo(testo: str) -> Optional[TipoApparecchio]:
     pos, tipo = min(trovati, key=lambda x: x[0])
     g = _GENERICO_RE.search(testo)
     if g and g.start() < pos:
+        return None
+    # (solo se prima dell'eccezione c'e' un comando: "lascia accesa la tv" da
+    # solo e' un comando SULLA tv, "spegni tutto e lascia accesa la tv" no)
+    e = _ECCEZIONE_RE.search(testo)
+    if e and e.start() < pos and _parole(testo[:e.start()]):
         return None
     return tipo
 
@@ -844,18 +860,21 @@ def apparecchi_del_tipo(testo: str, candidati, stanza: Optional[str] = None):
     tipo = tipo_nel_testo(testo)
     if tipo is None:
         return None
-    visti, cand = set(), []
+    visti, cand, altri = set(), [], []
     for nome, dominio in candidati:
-        if dominio in tipo.domini and (nome, dominio) not in visti:
-            visti.add((nome, dominio)); cand.append((nome, dominio))
+        if (nome, dominio) in visti:
+            continue
+        visti.add((nome, dominio))
+        if dominio in tipo.domini:
+            cand.append((nome, dominio))
+        elif dominio in _AZIONABILI_PER_NOME and _ha_radice(nome, tipo.radici):
+            altri.append((nome, dominio))
     per_nome = [c for c in cand if _ha_radice(c[0], tipo.radici)]
     propri = [c for c in cand if c[1] in tipo.domini_propri]
     if propri:
         scelti = [c for c in cand if c in propri or c in per_nome]
-    elif per_nome:
-        scelti = per_nome
     else:
-        return None if tipo.senza_nome == "invariato" else []
+        scelti = per_nome
 
     parole_testo = set(_parole(testo))
     neutre = set(_parole(stanza)) | _NON_CARATTERISTICHE
@@ -864,11 +883,14 @@ def apparecchi_del_tipo(testo: str, candidati, stanza: Optional[str] = None):
         return [w for w in _parole(nome)
                 if w not in neutre and not any(w.startswith(r) for r in tipo.radici)]
 
-    # 1. il testo dice QUALE: "le lampade di Giorgio", "la tapparella sinistra"
-    colpi = [(sum(1 for w in caratteristiche(c[0]) if w in parole_testo), c) for c in scelti]
-    massimo = max(n for n, _ in colpi)
+    # 1. il testo dice QUALE: "le lampade di Giorgio", "la tapparella sinistra",
+    #    "la lampada allattamento" (una scena: gli `altri` contano solo qui)
+    colpi = [(sum(1 for w in caratteristiche(c[0]) if w in parole_testo), c) for c in scelti + altri]
+    massimo = max((n for n, _ in colpi), default=0)
     if massimo > 0:
         return [c for n, c in colpi if n == massimo]
+    if not scelti:
+        return None if tipo.senza_nome == "invariato" else []
     if propri and tipo_plurale(testo):
         return scelti          # "le tapparelle della camera": tutte, come lo scope
     # 2. altrimenti il piu' "semplice": fra "TV Cameretta" e "TV Cameretta DLNA"

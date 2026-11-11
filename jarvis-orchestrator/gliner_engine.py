@@ -262,6 +262,15 @@ def _restringi_al_tipo(voc: dict, testo: str, nome: str, tipo: str):
     scelti = rm.apparecchi_del_tipo(testo, candidati, stanza)
     if scelti is None:
         return nome, tipo, None, False
+    if not scelti and tipo == "device":
+        # Il modello ha scelto un dispositivo che E' del tipo nominato ma sta
+        # fuori dalla stanza: "imposta il termostato del soggiorno" → "Rehom
+        # Soggiorno", che in HA non ha area (Sconosciuto). Era giusto: si tiene.
+        t = rm.tipo_nel_testo(testo)
+        dom = voc["device_dominio"].get(nome)
+        if t and (dom in t.domini_propri
+                  or (dom in t.domini and rm._ha_radice(nome, t.radici))):
+            return nome, tipo, None, True
     if not scelti:
         logger.info(f"GLiNER: in {stanza!r} nessun dispositivo del tipo nominato in "
                     f"{testo[:50]!r} — fallback su Qwen")

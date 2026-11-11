@@ -5244,7 +5244,11 @@ def _resolve_home_control_target(
     # non e' la luce "Cameretta"), e lo scope si restringe a quel tipo.
     import router_model as _rm
     _tipo = _rm.tipo_nel_testo(user_text or "")
-    _tipo_altrove = bool(_tipo and domain and domain not in _tipo.domini)
+    # ...ma se la parola di tipo sta nel NOME del dispositivo ("Lampada
+    # Allattamento" e' una scena, "Sonos Piscina TV autoplay" uno switch) il
+    # testo sta nominando proprio quello.
+    _tipo_altrove = bool(_tipo and domain and domain not in _tipo.domini
+                         and not (entity_name and _rm._ha_radice(entity_name, _tipo.radici)))
 
     if target_kind == "scope" and entity_name:
         _narrowed = _narrow_scope_by_device_type(location_id, entity_name, user_text)
@@ -7000,6 +7004,7 @@ async def process_jarvis_logic(text: str, context: dict):
             offline_ids: list = []
             offline_names: list = []
             _state_unknown = False   # single: stato "unknown", comando inviato ma non verificabile
+            _bulk_partial = False    # bulk: almeno un gruppo di dominio fallito, almeno uno riuscito
 
             if target["mode"] == "bulk" and len(target["entity_ids"]) > 1:
                 # Pre-check bulk: una sola get_states_bulk sui domini stateful.
@@ -7056,6 +7061,7 @@ async def process_jarvis_logic(text: str, context: dict):
 
                 success = total_ok > 0
                 err = "; ".join(errors) if errors else None
+                _bulk_partial = bool(total_ok and total_fail)
                 if offline_ids and not domain_groups:
                     # tutte le entità offline: nessuna chiamata fatta
                     err = "unavailable"
@@ -7164,6 +7170,9 @@ async def process_jarvis_logic(text: str, context: dict):
                     _executed, _reason = False, ("unavailable" if err == "unavailable" else "ha_error")
                 elif offline_ids:
                     _executed, _reason = True, "partly_unavailable"
+                elif _bulk_partial:
+                    # bulk: un gruppo di dominio e' riuscito, un altro no
+                    _executed, _reason = True, "partly_failed"
                 elif _state_unknown:
                     _executed, _reason = None, "state_unknown"
                 else:
@@ -7205,6 +7214,10 @@ async def process_jarvis_logic(text: str, context: dict):
                     )
                     # niente smart_cache: la coda offline è contingente
                     log_event("HASS", log_detail + f" [{_n} offline skipped]", speaker_id, speaker_name)
+                elif _bulk_partial:
+                    # un dominio del bulk e' fallito: non spacciarlo per un "Fatto!" pieno
+                    response = response.rstrip(".") + f", ma non su tutto ({total_fail} non riusciti)."
+                    log_event("HASS", log_detail + f" [parziale: {err}]", speaker_id, speaker_name)
                 elif _state_unknown:
                     # comando inviato a un'entita' dallo stato sconosciuto: niente
                     # "Fatto!" e niente cache, l'esito non e' verificabile

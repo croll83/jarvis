@@ -59,6 +59,11 @@ ROWS = [
     ("Soggiorno", "light", "Divano", "light.divano", 1),
     ("Soggiorno", "light", "Sala", "light.sala", 1),
     ("Soggiorno", "media_player", "TV Soggiorno", "media_player.tv_soggiorno", 1),
+    # added by the adversarial review: a scene whose NAME holds a type word, a climate with no
+    # area in HA (Sconosciuto), the garage door
+    ("Camera", "scene", "Lampada Allattamento", "scene.camera_da_letto_allattamento", 1),
+    ("Sconosciuto", "climate", "Rehom Soggiorno", "climate.rehom_soggiorno", 1),
+    ("Box", "cover", "Porta Box Garage", "cover.smart_garage_door_garage", 1),
 ]
 
 
@@ -357,6 +362,228 @@ class VoiceCommandOutcomeTest(unittest.TestCase):
         with Fakes(TV_DEVICE, entity_ids=["media_player.tv_cameretta"]) as f:
             out = call("accendi la TV Cameretta")
         self.assertEqual(len(f.ha_calls), 1)
+        self.assertIs(out["executed"], True)
+        self.assertIsNone(out["failure"])
+
+
+
+# ── Adversarial review (2026-11-11): what the type rule must NOT change ──
+WAGMI = "wagmi"
+# (zone, area, room, domain, name, entity_id) — real rows of wagmi (Napoli), 2026-11-11
+WAGMI_ROWS = [
+    ("Piano Notte", "Camera", "Camera", "light", "Lampada", "light.camera_lampada"),
+    ("Piano Notte", "Camera", "Camera", "light", "Full Camera", "light.full_camera"),
+    ("Piano Notte", "Camera", "Camera", "light", "Soft Camera", "light.soft_camera"),
+    ("Piano Notte", "Camera", "Camera", "cover", "Tapparella Camera", "cover.tapparella_camera"),
+    ("Piano Notte", "Camera", "Camera", "climate", "Camera", "climate.setecna_dot_ofpghene_lavand_pt"),
+    ("Piano Notte", "Camera", "Camera", "media_player", "TV Camera DLNA TV Camera", "media_player.tv_camera"),
+    ("Piano Notte", "Camera", "Camera", "media_player", "TV Camera", "media_player.camera_tv_camera"),
+    ("Piano Notte", "Camera", "Camera", "media_player", "Echo Camera", "media_player.echo_camera"),
+    ("Piano Notte", "Camera", "Bagno Camera", "light", "Bagno Camera", "light.bagno_camera"),
+    ("Piano Notte", "Camera", "Bagno Camera", "cover", "Tapparella Bagno Camera", "cover.tapparella_bagno_camera"),
+    ("Piano Notte", "Camera", "Bagno Camera", "climate", "Bagno Camera", "climate.setecna_dot_ofpghene_wc_soggiorno"),
+    ("Piano Notte", "Camera", "Cabina Armadio", "climate", "Cabina Armadio", "climate.setecna_dot_ofpghene_wc_matrim"),
+    ("Piano Notte", "Cameretta", "Cameretta", "light", "Lampada Giorgio", "light.cameretta_lampada_giorgio"),
+    ("Piano Notte", "Cameretta", "Cameretta", "light", "Cameretta Grandi", "light.cameretta_grandi"),
+    ("Piano Notte", "Cameretta", "Cameretta", "media_player", "TV Cameretta", "media_player.cameretta_tv_cameretta_3"),
+    ("Piano Terra", "Depandance", "Pergotenda", "light", "Led Sinistro", "light.led_sinistro_led_sinistro"),
+    ("Piano Terra", "Depandance", "Pergotenda", "cover", "Lame Destro", "cover.lame_destro"),
+    ("Piano Terra", "Depandance", "Pergotenda", "media_player", "TV Depandance DLNA", "media_player.pergotenda_tv_depandance_dlna_2"),
+    ("Piano Terra", "Depandance", "Pergotenda", "media_player", "TV Depandance", "media_player.pergotenda_tv_depandance"),
+    ("Piano Giorno", "Zona Giorno", "Salotto", "light", "Divano", "light.divano"),
+    ("Piano Giorno", "Zona Giorno", "Salotto", "light", "Strip Led", "light.strip_led"),
+    ("Piano Giorno", "Zona Giorno", "Salotto", "media_player", "TV Salotto", "media_player.salotto_tv_salotto"),
+    ("Piano Giorno", "Zona Giorno", "Salotto", "media_player", "Tv Salotto MASS", "media_player.marco_s_2023_samsung_smart_qled_tv_w_far_field_voice"),
+    ("Piano Giorno", "Zona Giorno", "Salotto", "climate", "Salotto", "climate.setecna_dot_ofpghene_camera"),
+    ("Piano Terra", "Piscina", "Piscina", "media_player", "Sonos Piscina", "media_player.echo_piscina_4"),
+    ("Piano Terra", "Piscina", "Piscina", "switch", "Sonos Piscina TV autoplay", "switch.echo_piscina_tv_autoplay"),
+    ("Piano Terra", "Piscina", "Piscina", "light", "Piscina", "light.piscina"),
+]
+
+
+def _load_wagmi():
+    conn = database._get_conn()
+    c = conn.cursor()
+    c.execute("DELETE FROM entity_maps WHERE location_id = ?", (WAGMI,))
+    for zone, area, room, dom, name, eid in WAGMI_ROWS:
+        c.execute("INSERT INTO entity_maps (location_id, zone, area, room, entity_type, entity_name,"
+                  " entity_id, visible) VALUES (?, ?, ?, ?, ?, ?, ?, 1)",
+                  (WAGMI, zone, area, room, dom, name, eid))
+    conn.commit()
+    conn.close()
+
+
+_load_wagmi()
+
+
+class TypeRuleLimits(unittest.TestCase):
+    def test_a_type_named_as_an_exception_is_not_the_target(self):
+        # "spegni tutto ... tranne la tv" used to switch off ONLY the TV (the opposite)
+        for text in ("spegni tutto in cameretta tranne la tv", "spegni tutto in cameretta eccetto la TV",
+                     "spegni tutto e lascia accesa la tv", "spegni tutto in cameretta a parte la tv",
+                     "turn off everything in cameretta but the tv"):
+            self.assertIsNone(rm.tipo_nel_testo(text), text)
+        # alone, "lascia accesa la tv" is a command ON the TV
+        self.assertEqual(rm.tipo_nel_testo("lascia accesa la tv in cameretta").nome, "una TV")
+
+    def test_english_lights_are_generic_too(self):
+        self.assertIsNone(rm.tipo_nel_testo("turn on the lights near the TV"))
+        self.assertEqual(rm.tipo_nel_testo("turn on the TV in cameretta").nome, "una TV")
+
+    def test_tele_is_a_tv(self):
+        self.assertEqual(rm.apparecchi_del_tipo("accendi la tele in cameretta", CAMERETTA, "Cameretta"),
+                         [("TV Cameretta", "media_player")])
+        self.assertIsNone(rm.tipo_nel_testo("accendi la telecamera della cameretta"))
+
+    def test_a_type_word_inside_a_scene_name(self):
+        cands = CAMERA + [("Lampada Allattamento", "scene")]
+        self.assertEqual(rm.apparecchi_del_tipo("attiva la lampada allattamento in camera", cands, "Camera"),
+                         [("Lampada Allattamento", "scene")])
+        # without the extra word the lamp stays the light, never the scene
+        self.assertEqual(rm.apparecchi_del_tipo("accendi la lampada in camera", cands, "Camera"),
+                         [("Abat Jour Marco", "light")])
+
+    def test_another_domain_never_stands_in_for_a_missing_type(self):
+        cands = [("Sonos Piscina", "media_player"), ("Sonos Piscina TV autoplay", "switch"),
+                 ("Piscina", "light")]
+        self.assertEqual(rm.apparecchi_del_tipo("spegni la tv in piscina", cands, "Piscina"), [])
+        self.assertEqual(rm.apparecchi_del_tipo("spegni l'autoplay della tv in piscina", cands, "Piscina"),
+                         [("Sonos Piscina TV autoplay", "switch")])
+
+    def test_wagmi_names(self):
+        cam = [(n, d) for _, a, _, d, n, _ in WAGMI_ROWS if a == "Camera"]
+        pick = lambda t, c=cam, r="Camera": [n for n, _ in rm.apparecchi_del_tipo(t, c, r)]
+        # two TVs in the room: the plain name, not the DLNA renderer
+        self.assertEqual(pick("accendi la tv in camera"), ["TV Camera"])
+        # the area Camera holds three climates named after their rooms
+        self.assertEqual(pick("accendi il clima in camera"), ["Camera"])
+        self.assertEqual(pick("chiudi la tapparella della camera"), ["Tapparella Camera"])
+        self.assertEqual(sorted(pick("chiudi le tapparelle della camera")),
+                         ["Tapparella Bagno Camera", "Tapparella Camera"])
+        sal = [(n, d) for _, _, r, d, n, _ in WAGMI_ROWS if r == "Salotto"]
+        self.assertEqual(pick("accendi la tv in salotto", sal, "Salotto"), ["TV Salotto"])
+        self.assertEqual(pick("accendi la tv mass in salotto", sal, "Salotto"), ["Tv Salotto MASS"])
+        dep = [(n, d) for _, a, _, d, n, _ in WAGMI_ROWS if a == "Depandance"]
+        self.assertEqual(pick("accendi la tv in depandance", dep, "Depandance"), ["TV Depandance"])
+        # "pergotenda" holds "tenda" but is a room, not a type word
+        self.assertIsNone(rm.tipo_nel_testo("accendi le luci della pergotenda"))
+        self.assertIsNone(rm.tipo_nel_testo("accendi la pergotenda"))
+
+    def test_type_detection_is_cheap(self):
+        import time
+        t0 = time.perf_counter()
+        for _ in range(2000):
+            rm.apparecchi_del_tipo("accendi la TV in cameretta", CAMERETTA, "Cameretta")
+            rm.tipo_nel_testo("spegni le luci della cameretta")
+        self.assertLess(time.perf_counter() - t0, 1.0)
+
+
+class GlinerTypeLimits(GlinerTypeTest):
+    def test_exception_keeps_the_room(self):
+        p = self.route("spegni tutto in cameretta tranne la tv", "Cameretta", "turn_off")["payload"]
+        self.assertEqual(p.get("scope"), "Cameretta", p)
+        self.assertNotIn("device", p)
+
+    def test_right_type_outside_the_named_room_is_kept(self):
+        # "Rehom Soggiorno" has no area in HA: it is not inside Soggiorno, but it is the thermostat
+        out = self.route("imposta il termostato del soggiorno a 21", "Rehom Soggiorno", "set_temperature")
+        self.assertIsNotNone(out)
+        p = out["payload"]
+        self.assertEqual((p["domain"], p.get("device")), ("climate", "Rehom Soggiorno"), p)
+
+    def test_scene_with_type_word_in_its_name(self):
+        for chosen in ("Lampada Allattamento", "Camera"):
+            p = self.route("attiva la lampada allattamento in camera", chosen)["payload"]
+            self.assertEqual((p["domain"], p.get("device")), ("scene", "Lampada Allattamento"), (chosen, p))
+
+    def test_light_behind_the_tv_stays_a_light(self):
+        p = self.route("accendi la luce dietro la TV in cameretta", "Cameretta")["payload"]
+        self.assertEqual((p["domain"], p.get("scope")), ("light", "Cameretta"), p)
+
+    def test_garage_door_by_type(self):
+        p = self.route("apri la serranda del box", "Box", "open_cover")["payload"]
+        self.assertEqual((p["domain"], p.get("device")), ("cover", "Porta Box Garage"), p)
+
+    def test_wagmi_tv_in_camera(self):
+        async def session():
+            return _Session(_gliner_answer("Camera"))
+        gliner_engine._get_session = session
+        p = asyncio.run(gliner_engine.route("accendi la tv in camera",
+                                            {"location": WAGMI, "room": "Salotto"}))["payload"]
+        self.assertEqual((p["domain"], p.get("device")), ("media_player", "TV Camera"), p)
+
+
+class ResolverTypeLimits(unittest.TestCase):
+    def resolve(self, text, entity, domain="light", kind="scope", loc=LOC):
+        return main._resolve_home_control_target(loc, domain, entity, "Soggiorno",
+                                                 user_text=text, target_kind=kind)
+
+    def test_exception_keeps_the_room_bulk(self):
+        t = self.resolve("spegni tutto in cameretta tranne la tv", "Cameretta", domain=None)
+        self.assertEqual(t["mode"], "bulk")
+        self.assertIn("light.cameretta", t["entity_ids"])
+
+    def test_declared_scene_with_type_word_in_its_name(self):
+        for kind in ("device", None):
+            t = self.resolve("attiva la lampada allattamento", "Lampada Allattamento",
+                             domain="scene", kind=kind)
+            self.assertEqual(t["entity_ids"], ["scene.camera_da_letto_allattamento"], (kind, t))
+
+    def test_scene_through_the_room(self):
+        t = self.resolve("attiva la lampada allattamento in camera", "Camera", domain="scene")
+        self.assertEqual(t["entity_ids"], ["scene.camera_da_letto_allattamento"], t)
+
+    def test_declared_climate_outside_the_room(self):
+        t = self.resolve("imposta il termostato del soggiorno a 21", "Rehom Soggiorno",
+                         domain="climate", kind="device")
+        self.assertEqual(t["entity_ids"], ["climate.rehom_soggiorno"], t)
+
+    def test_light_behind_the_tv_stays_the_lights(self):
+        t = self.resolve("accendi la luce dietro la TV in cameretta", "Cameretta")
+        self.assertEqual(sorted(t["entity_ids"]), ["light.cameretta", "light.lampade_giorgio"], t)
+
+    def test_wagmi(self):
+        for text, scope, dom, want in (
+                ("accendi la tv in camera", "Camera", "light", ["media_player.camera_tv_camera"]),
+                ("accendi il clima in camera", "Camera", "climate", ["climate.setecna_dot_ofpghene_lavand_pt"]),
+                ("accendi il clima in bagno camera", "Bagno Camera", "light",
+                 ["climate.setecna_dot_ofpghene_wc_soggiorno"]),
+                ("accendi la tv in depandance", "Depandance", "light", ["media_player.pergotenda_tv_depandance"]),
+                ("accendi la tv in cameretta", "Cameretta", "light", ["media_player.cameretta_tv_cameretta_3"]),
+                ("chiudi le tende della pergotenda", "Pergotenda", "cover", ["cover.lame_destro"])):
+            t = self.resolve(text, scope, domain=dom, loc=WAGMI)
+            self.assertEqual(t["entity_ids"], want, (text, t))
+        t = self.resolve("chiudi le tapparelle della camera", "Camera", domain="cover", loc=WAGMI)
+        self.assertEqual(sorted(t["entity_ids"]), ["cover.tapparella_bagno_camera", "cover.tapparella_camera"])
+        t = self.resolve("spegni la tv in piscina", "Piscina", loc=WAGMI)
+        self.assertEqual((t["mode"], t["entity_ids"]), ("clarify", []), t)
+        self.assertIn("non trovo una TV", t["clarify_message"])
+
+
+class VoiceCommandPartialTest(unittest.TestCase):
+    def test_bulk_with_a_failed_domain_is_not_a_plain_done(self):
+        ids = ["light.cameretta", "media_player.tv_cameretta"]
+        payload = {"intent": "HOME_CONTROL", "confidence": 0.9,
+                   "payload": {"domain": None, "action": "turn_off", "scope": "Cameretta"}}
+        with Fakes(payload, entity_ids=ids) as f:
+            async def bulk(location, domain, service, eids, params=None):
+                for e in eids:
+                    f.ha_calls.append((domain, service, e))
+                return (domain == "light"), (None if domain == "light" else "HTTP 500")
+            main.call_hass_service_bulk = bulk
+            out = call("spegni tutto in cameretta")
+        self.assertIs(out["executed"], True)
+        self.assertEqual(out["failure"], "partly_failed")
+        self.assertIn("non su tutto", out["response_text"])
+
+    def test_single_success_is_not_partial(self):
+        # call_service answers (True, "OK"): an error string on success must not read as partial
+        with Fakes(TV_DEVICE, entity_ids=["media_player.tv_cameretta"]) as f:
+            async def ok(location, domain, service, data):
+                f.ha_calls.append((domain, service, data.get("entity_id")))
+                return True, "OK"
+            main.call_hass_service = ok
+            out = call("accendi la TV Cameretta")
         self.assertIs(out["executed"], True)
         self.assertIsNone(out["failure"])
 
