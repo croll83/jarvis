@@ -403,6 +403,33 @@ async def test_onboard_aec_pcm_gets_the_fixed_gain_and_never_clips(conn, hub_on,
     assert np.abs(pcm[3200:]).max() < 32767
 
 
+async def test_onboard_aec_gain_ducks_while_the_downlink_speaks(conn, hub_on, monkeypatch):
+    # 2026-11-11: with +24 dB the XMOS echo residue reached Gemini, which heard itself
+    monkeypatch.setattr(server, "HUB_ONBOARD_GAIN_DB", 24.0)
+    monkeypatch.setattr(server, "HUB_ONBOARD_DUCK_DB", 0.0)
+    monkeypatch.setattr(server, "HUB_ONBOARD_DUCK_HOLD_S", 0.3)
+    conn.firmware_version, conn.device_type = "1.2.0-nabuvoice", "NabuVoice"
+    conn.caps = {"duplex", "pcm_uplink", "aec_onboard"}
+    await start_session(conn, hub_on)
+    quiet = tone(440, 0.1, 16000, amp=200)
+
+    async def gain_db():
+        n = len(hub_on.audio)
+        await server._handle_binary(conn, quiet.tobytes())
+        assert await wait_for(lambda: len(hub_on.audio) >= n + len(quiet) * 2)
+        pcm = np.frombuffer(bytes(hub_on.audio[n:]), dtype=np.int16).astype(float)
+        return 20 * np.log10(np.abs(pcm[-800:]).max() / np.abs(quiet).max())
+
+    assert abs(await gain_db() - 24) < 0.5, "Jarvis silent: full gain"
+    hub_on.send_audio(tone(1000, 0.6, 24000).tobytes())
+    assert await wait_for(lambda: len(conn.ws.binary) >= 5)
+    await gain_db()  # the ramp down
+    assert abs(await gain_db()) < 0.5, "Jarvis speaking: no gain"
+    assert await wait_for(lambda: len(conn.ws.binary) >= 30, timeout=3)
+    await asyncio.sleep(0.4)  # past the hold after the last frame
+    await gain_db()  # the ramp up
+    assert abs(await gain_db() - 24) < 0.5, "back to full gain after the hold"
+
 async def test_downlink_resampled_paced_opus(conn, hub_on):
     hub = hub_on
     await start_session(conn, hub)

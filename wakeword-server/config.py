@@ -80,6 +80,14 @@ HUB_AEC_REF_MODE = os.getenv("HUB_AEC_REF_MODE", "level").strip().lower()
 # senza AGC, che rialzava il residuo d'eco nei silenzi, e la voce a un metro arriva a ~-60 dBFS.
 # Un guadagno fisso alza voce e residuo insieme, senza pompare nei silenzi. 0 = nessuno.
 HUB_ONBOARD_GAIN_DB = float(os.getenv("HUB_ONBOARD_GAIN_DB", "24") or "0")
+# ...ma solo quando Jarvis tace: il residuo d'eco che l'XMOS lascia (attacco di ogni frase) con
+# +24 dB passava la soglia di voce di Gemini, che si sentiva e si interrompeva ("Eccomi" ->
+# caller "Eccomi", 2026-11-10/11; senza guadagno il 29/10 andava). Mentre il downlink parla, e
+# per HUB_ONBOARD_DUCK_HOLD_S dopo l'ultimo frame mandato (buffer del device + coda dell'eco,
+# misurata fino a ~0,9 s), il guadagno scende a HUB_ONBOARD_DUCK_DB. Barge-in a voce solo
+# parlando forte; il tasto interrompe sempre.
+HUB_ONBOARD_DUCK_DB = float(os.getenv("HUB_ONBOARD_DUCK_DB", "0") or "0")
+HUB_ONBOARD_DUCK_HOLD_S = float(os.getenv("HUB_ONBOARD_DUCK_HOLD_S", "1.2") or "0")
 
 def _env_bool(name: str, default: str) -> bool:
     return os.getenv(name, default).strip().lower() in ("1", "true", "yes", "on")
