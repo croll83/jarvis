@@ -137,6 +137,34 @@ LIVE_COMMAND_MIN_DBFS = float(os.getenv("LIVE_COMMAND_MIN_DBFS", "-65") or "-65"
 # (l'audio resta nel buffer che va al hub)
 LIVE_COMMAND_CHIRP_SKIP_MS = int(os.getenv("LIVE_COMMAND_CHIRP_SKIP_MS", "250") or "0")
 
+# --- Wake word lato server per la NabuVoice (cap "pcm_wake", nabuvoice SERVER_WAKE_SPEC.md) ---
+# Acceso: ai device con la cap "pcm_wake" il welcome risponde wake:"server" e in IDLE i loro
+# binari sono PCM s16le 16 kHz (niente Opus) per openWakeWord. Spento (kill switch): welcome
+# wake:"local", il firmware riaccende la sua wake word locale e il server fa come prima.
+PCM_WAKE = _env_bool("PCM_WAKE", "1")
+
+
+def _env_threshold(name: str):
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return None
+    try:
+        return max(0.1, min(1.0, float(raw)))
+    except ValueError:
+        logger.warning(f"{name}={raw!r} non numerico, ignorato")
+        return None
+
+
+# Soglia della wake word per i device "pcm_wake" (all'hello; vuoto = WAKEWORD_THRESHOLD). La
+# soglia degli Atom e' tarata su audio Opus decodificato, quella del canale 0 dell'XMOS va
+# tarata sulle clip archiviate. Il push dall'admin (/api/config) la sovrascrive fino alla
+# riconnessione successiva.
+PCM_WAKE_THRESHOLD = _env_threshold("PCM_WAKE_THRESHOLD")
+# Watchdog di WAKING (tutti i device): se il device non manda audio_start entro questo tempo
+# (DND, attivazione ignorata, messaggio perso) il server torna in IDLE invece di restare sordo.
+# 0 = spento.
+WAKING_TIMEOUT_S = float(os.getenv("WAKING_TIMEOUT_S", "6") or "0")
+
 # --- Opus ---
 OPUS_SAMPLE_RATE = 16000
 OPUS_CHANNELS = 1

@@ -31,6 +31,12 @@ services:
       - WAKE_VOICE_GATE=${WAKE_VOICE_GATE:-auto}
       - WAKE_VOICE_GATE_TIMEOUT_S=${WAKE_VOICE_GATE_TIMEOUT_S:-1.0}
       - LIVE_ON_WAKE=${LIVE_ON_WAKE:-1}
+      # NabuVoice con wake word lato server (cap pcm_wake): PCM_WAKE=0 = kill switch (il device
+      # riaccende hey_jarvis locale senza riflashare); soglia propria vuota = WAKEWORD_THRESHOLD
+      - PCM_WAKE=${PCM_WAKE:-1}
+      - PCM_WAKE_THRESHOLD=${PCM_WAKE_THRESHOLD:-}
+      # Device che non manda audio_start dopo wake_detected/trigger_listen: torna IDLE (0 = spento)
+      - WAKING_TIMEOUT_S=${WAKING_TIMEOUT_S:-6}
     volumes:
       - wakeword_data:/app/data
     restart: unless-stopped
