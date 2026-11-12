@@ -21,23 +21,24 @@ MUSIC_PLAYERS = {
         "casa": "media_player.ovunque_2",
         None: "media_player.soundbar_salotto_2",
     },
-    # Albani mancava del tutto: resolve_music_player("albani20", ...) tornava
-    # (None, "") per QUALSIASI stanza, quindi la musica non partiva mai.
-    # Soggiorno via Bose esposta da alexa_media; le altre stanze sono Echo;
-    # cucina non ha speaker, si usa la TV Samsung.
+    # Albani: music_assistant.play_media vuole un player di Music Assistant. Fino al
+    # 12/11/2026 qui c'erano entita' alexa_media e samsungtv_smart, che MA rifiuta.
+    # Soggiorno = player MA della Bose (Chromecast/AirPlay scelti da MA); cucina = AirPlay
+    # della TV. Gli Echo (camera, cameretta, box) suonano solo quando la skill Alexa di
+    # Albani (CT 200) sara' aggiornata: oggi il provider alexa di MA non completa il load.
     "albani20": {
-        "soggiorno": "media_player.marco_s_bose_soundbar_700",
-        "salotto": "media_player.marco_s_bose_soundbar_700",
-        "zona giorno": "media_player.marco_s_bose_soundbar_700",
+        "soggiorno": "media_player.soundbar_lettore_multimediale_2",
+        "salotto": "media_player.soundbar_lettore_multimediale_2",
+        "zona giorno": "media_player.soundbar_lettore_multimediale_2",
         "cameretta": "media_player.echo_dot_giorgio",
         "camera": "media_player.radiosveglia",
         "box": "media_player.echo_dot_garage",
         "garage": "media_player.echo_dot_garage",
-        "cucina": "media_player.tv_cucina",
+        "cucina": "media_player.airplay_tv_cucina",
         "ovunque": "media_player.tutta_casa",
         "tutta la casa": "media_player.tutta_casa",
         "casa": "media_player.tutta_casa",
-        None: "media_player.marco_s_bose_soundbar_700",
+        None: "media_player.soundbar_lettore_multimediale_2",
     },
 }
 
