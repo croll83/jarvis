@@ -426,7 +426,7 @@ async def _process_telegram_text(text: str, context: dict):
                 logger.info(f"🔄 Telegram follow-up expired for {_tg_key}")
                 _ai_agent_followup.pop(_tg_key, None)
 
-        if config.SKIP_PRE_ROUTE:
+        if config.SKIP_PRE_ROUTE or _l3_confirm_key(context) in _l3_confirm_pending:
             # Routing unificato: salta pre-route, vai diretto al routing completo
             await process_jarvis_logic(text, context)
         else:
@@ -1244,6 +1244,60 @@ _ai_agent_followup: Dict[str, dict] = {}
 # Set di device_id per cui trigger_device_listen è stato chiamato per un follow-up.
 # Distingue "mic riattivato automaticamente" da "utente ha premuto bottone".
 _ai_agent_followup_triggered: set = set()
+
+# Conferma vocale delle azioni L3 sui device voce (Atom, NabuVoice, telefono, watch, iPad,
+# microfono virtuale), equivalente a quella del canale voice_live (decisione di Marco del
+# 12/11/2026): Jarvis chiede "confermi di ...?", riapre il microfono, ed esegue solo se il
+# si' arriva entro L3_CONFIRM_TTL_S dallo stesso device. Il comando viene instradato di nuovo
+# e il si' vale solo per QUELLA azione su QUELLE entita' (come _confirm_target del voice_live).
+# Key: device_id del device voce.
+_l3_confirm_pending: Dict[str, dict] = {}
+L3_CONFIRM_TTL_S = 30.0
+_L3_SI = {"si", "sì", "sí", "confermo", "conferma", "confermato", "procedi", "vai", "ok", "okay",
+          "certo", "esatto", "fallo", "certamente", "assolutamente", "yes"}
+_L3_NO = {"no", "annulla", "annullato", "lascia", "niente", "stop", "fermo", "fermati", "aspetta",
+          "nessuna", "nope"}
+_L3_RIEMPITIVI = {"pure", "grazie", "perfetto", "si", "sì", "sí", "procedi", "confermo", "vai", "ok",
+                  "stare", "perdere", "jarvis"}
+_L3_VERBI = {
+    "unlock": "sbloccare", "lock": "bloccare", "open": "aprire", "open_cover": "aprire",
+    "close_cover": "chiudere", "stop_cover": "fermare", "set_cover_position": "muovere",
+    "set_cover_tilt_position": "inclinare", "open_cover_tilt": "aprire", "close_cover_tilt": "chiudere",
+    "press": "attivare", "turn_on": "attivare", "turn_off": "disattivare", "toggle": "commutare",
+    "alarm_arm_away": "inserire", "alarm_arm_home": "inserire", "alarm_arm_night": "inserire",
+    "alarm_disarm": "disinserire",
+}
+
+
+def _l3_confirm_key(context: dict) -> Optional[str]:
+    """Device voce a cui legare la conferma L3, o None se il turno non viene da un device voce."""
+    if context.get("_capture") is not None or context.get("source") not in config.VOICE_SOURCES:
+        return None
+    key = context.get("device_id") or context.get("mic_id")
+    return key if key and key != "unknown" else None
+
+
+def _risposta_conferma(text: str) -> Optional[str]:
+    """'si' / 'no' se la frase e' solo una conferma o un rifiuto, altrimenti None.
+
+    Solo frasi brevi: "si'", "si' procedi", "Jarvis, confermo", "no lascia stare". Una frase
+    piu' lunga e' un comando nuovo e non deve diventare il si' di quello precedente."""
+    toks = [t for t in re.sub(r"[^\wàèéìíòóùú]+", " ", (text or "").lower()).split()
+            if not t.endswith("rvis")]
+    if not toks or len(toks) > 4:
+        return None
+    if toks[0] in _L3_NO:
+        return "no"
+    if toks[0] in _L3_SI and not (set(toks) & _L3_NO) and all(
+            t in _L3_SI or t in _L3_RIEMPITIVI for t in toks[1:]):
+        return "si"
+    return None
+
+
+def _frase_conferma_l3(action: str, description: str) -> str:
+    verbo = _L3_VERBI.get(str(action or ""), "eseguire il comando su")
+    return f"Per sicurezza: confermi di {verbo} {description}?"
+
 
 # Keyword sets for pending session confirmation
 _CONFIRM_YES = {"sì", "si", "ok", "vai", "certo", "procedi", "avvia", "yes", "sí"}
@@ -4472,7 +4526,7 @@ async def _process_ws_audio_turn(device_id: str, audio_bytes: bytes):
             await _activate_live_session(device_id, device_config, speaker_ctx, location, room_value)
             return
 
-        if config.SKIP_PRE_ROUTE:
+        if config.SKIP_PRE_ROUTE or _l3_confirm_key(context) in _l3_confirm_pending:
             # Routing unificato: salta pre-route, vai diretto al routing completo
             await process_jarvis_logic(text, context)
         else:
@@ -4649,7 +4703,7 @@ async def voice_stream(
         if speaker_ctx.get("speaker_id"):
             set_user_location(speaker_ctx["speaker_id"], location, "voice")
 
-        if config.SKIP_PRE_ROUTE:
+        if config.SKIP_PRE_ROUTE or _l3_confirm_key(context) in _l3_confirm_pending:
             # Routing unificato: salta pre-route, vai diretto al routing completo
             asyncio.create_task(process_jarvis_logic(text, context))
             classification = "unified"
@@ -6252,6 +6306,46 @@ async def process_jarvis_logic(text: str, context: dict):
     _ctx_t0 = time.time()
     logger.info(f"Processing: '{text[:50]}...' from {source} (speaker: {speaker_name}, location: {location})")
 
+    # 0. RISPOSTA A UNA CONFERMA L3 IN ATTESA su questo device voce. Prima del filtro
+    # sull'audio sporco: "si'" e "no" sono piu' corti di _MIN_MEANINGFUL_LENGTH.
+    _ckey = _l3_confirm_key(context)
+    if _ckey and _ckey in _l3_confirm_pending and not context.get("_confirmed"):
+        _pend = _l3_confirm_pending.pop(_ckey)
+        _ans = _risposta_conferma(text)
+        _late = time.time() - _pend["ts"] > L3_CONFIRM_TTL_S
+        _pend_spk = _pend.get("requested_by")
+        if _ans and _late:
+            response = "La conferma è arrivata troppo tardi, ripeti il comando."
+            log_event("APPROVAL", f"conferma vocale L3 scaduta su {_ckey}", speaker_id, speaker_name)
+            save_chat_message("assistant", response, "JARVIS", None, "Jarvis")
+            await deliver_final_response(response, context, sound_type="negative")
+            return
+        if _ans and _pend_spk and context.get("speaker_identified") and speaker_id != _pend_spk:
+            response = "La conferma deve darla chi ha chiesto il comando. Annullato."
+            log_event("SECURITY", f"conferma vocale L3 da un'altra voce su {_ckey}: annullata",
+                      speaker_id, speaker_name)
+            save_chat_message("assistant", response, "JARVIS", None, "Jarvis")
+            await deliver_final_response(response, context, sound_type="negative")
+            return
+        if _ans == "no":
+            response = "Ok, annullato."
+            log_event("APPROVAL", f"conferma vocale L3 negata su {_ckey}", speaker_id, speaker_name)
+            save_chat_message("assistant", response, "JARVIS", None, "Jarvis")
+            await deliver_final_response(response, context, sound_type="neutral")
+            return
+        if _ans == "si":
+            log_event("APPROVAL", f"conferma vocale L3 data su {_ckey}: {_pend['needs'].get('l3_entity_ids')}",
+                      speaker_id, speaker_name)
+            _ctx2 = {**context, **(_pend.get("who") or {}), "_confirmed": True,
+                     "_confirm_target": _pend["needs"]}
+            if _pend.get("location"):
+                _ctx2["location"] = _pend["location"]
+            if _pend.get("room"):
+                _ctx2["room"] = _pend["room"]
+            await process_jarvis_logic(_pend["text"], _ctx2)
+            return
+        logger.info(f"Conferma L3 su {_ckey} abbandonata: '{text[:60]}' e' un comando nuovo")
+
     # 0a. DIRTY AUDIO CHECK (era nel pre-route, ora qui — puro Python, no LLM)
     if is_dirty_audio(text):
         logger.debug(f"Dirty audio detected, ignoring: {text!r}")
@@ -6845,15 +6939,32 @@ async def process_jarvis_logic(text: str, context: dict):
         # cameras through (adversarial review 2026-10-25, A1). Any refusal refuses; otherwise the
         # highest level decides.
         source_channel = "voice" if source in config.VOICE_SOURCES else source.lower()
+        # "Tapparella al livello preferito" preme button.<cover>_livello_predefinito (piu' sotto):
+        # il livello di sicurezza va preso anche su quei button, che sono L3.
+        _sec_ids = list(target["entity_ids"])
+        _fp = (ha_params or {}).get("position") if isinstance(ha_params, dict) else None
+        if ("preferit" in text.lower() or (_fp is not None and not str(_fp).strip().isdigit())):
+            _sec_ids += [e.replace("cover.", "button.", 1) + "_livello_predefinito"
+                         for e in target["entity_ids"] if e.startswith("cover.")]
         allowed, sec_reason, domain_level, channel_max, sec_domain, _l3_ids = _check_target_security(
-            target["entity_ids"], domain, action, source_channel)
+            _sec_ids, domain, action, source_channel)
 
         # voice_command: an L3 action (locks, alarm, cameras, gate) runs only after the caller's
         # spoken yes for THIS action on THESE entities. The confirmed call is routed again, so the
         # yes is bound to what was described (A2): a re-route that reaches another L3 entity, or a
         # different action, asks again. No execution, no Telegram.
         _cap = context.get("_capture")
-        if _cap is not None and allowed and domain_level >= SecurityLevel.L3_PROTECTED:
+        _ckey_l3 = _l3_confirm_key(context)
+        if (_cap is None and not _ckey_l3 and source in config.VOICE_SOURCES and allowed
+                and domain_level >= SecurityLevel.L3_PROTECTED):
+            # Turno voce senza un device a cui legare il si': niente conferma possibile, niente azione.
+            response = "Per sicurezza questo comando va confermato da un dispositivo vocale configurato."
+            log_event("SECURITY", f"voce {source}: L3 {sec_domain}.{action} su {_l3_ids} senza device, rifiutato",
+                      speaker_id, speaker_name)
+            save_chat_message("assistant", response, "JARVIS", None, "Jarvis")
+            await deliver_final_response(response, context, sound_type="negative")
+            return
+        if (_cap is not None or _ckey_l3) and allowed and domain_level >= SecurityLevel.L3_PROTECTED:
             _want = context.get("_confirm_target") or {}
             _bound = (context.get("_confirmed") and _want.get("action") == action
                       and set(_l3_ids) <= set(_want.get("entity_ids") or []))
@@ -6862,13 +6973,32 @@ async def process_jarvis_logic(text: str, context: dict):
                 if "None" in str(_base):
                     _base = entity
                 _labels = ", ".join(e.split(".", 1)[-1].replace("_", " ") for e in _l3_ids)
-                _cap["needs_confirmation"] = {
+                _needs = {
                     "level": int(domain_level), "domain": sec_domain, "action": action,
-                    "entity_ids": list(target["entity_ids"]), "l3_entity_ids": list(_l3_ids),
+                    "entity_ids": list(_sec_ids), "l3_entity_ids": list(_l3_ids),
                     "description": _base if len(target["entity_ids"]) == 1 else f"{_base} (compresi: {_labels})",
                 }
-                log_event("APPROVAL", f"voice_command: L3 {sec_domain}.{action} su {_l3_ids} in attesa di conferma vocale",
+                if _cap is not None:
+                    _cap["needs_confirmation"] = _needs
+                    log_event("APPROVAL", f"voice_command: L3 {sec_domain}.{action} su {_l3_ids} in attesa di conferma vocale",
+                              speaker_id, speaker_name)
+                    return
+                # Device voce: stessa conferma, chiesta qui. Il microfono si riapre dopo la domanda.
+                _l3_confirm_pending[_ckey_l3] = {
+                    "needs": _needs, "text": context.get("_user_text") or text, "ts": time.time(),
+                    "requested_by": speaker_id, "location": context.get("location"),
+                    "room": context.get("room"),
+                    # chi ha chiesto: il comando riproposto dopo il si' gira con la SUA identita'
+                    # (coreferenza, ultima azione), non con quella del "si'" (spesso anonimo).
+                    "who": {k: context.get(k) for k in ("speaker_id", "speaker_name", "speaker_identified",
+                                                        "is_admin", "identification_method")},
+                }
+                _ai_agent_followup.pop(_ckey_l3, None)
+                log_event("APPROVAL", f"voce {source}: L3 {sec_domain}.{action} su {_l3_ids} in attesa di conferma vocale",
                           speaker_id, speaker_name)
+                response = _frase_conferma_l3(action, _needs["description"])
+                save_chat_message("assistant", response, "JARVIS", None, "Jarvis")
+                await deliver_final_response(response, {**context, "_expect_reply": True}, sound_type="neutral")
                 return
 
         if not allowed:
@@ -7678,13 +7808,15 @@ async def deliver_final_response(text: str, context: dict, sound_type: str = Non
         device_id = context.get("device_id", "unknown")
         await set_speaking_state(room, True, device_id)
 
-        # Schedule post-TTS handler (estimate-based, future-proofed for polling)
+        # Schedule post-TTS handler (estimate-based, future-proofed for polling).
+        # Multi-turn solo se la risposta aspetta un si' (conferma L3): il device riascolta.
         schedule_post_tts(
             media_player_id=target_player,
             location_id=location,
             room=room,
             device_id=device_id,
-            is_multi_turn=False,
+            is_multi_turn=bool(context.get("_expect_reply")) and source in config.VOICE_SOURCES
+                          and source != "VirtualMic",
             text_length=len(text) if text else 0,
         )
 

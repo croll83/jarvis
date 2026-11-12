@@ -361,12 +361,16 @@ def _find_tv_in_room(room: str, location_id: str = None) -> Optional[CastTarget]
 
             entity_id = mp.get("entity_id") or f"media_player.{mp_name.replace(' ', '_')}"
 
-            # DLNA DMR: priorità massima
-            if "dlna" in mp_entity or "dlna" in mp_name:
+            # DLNA DMR: priorità massima, ma solo se e' un TV: la "Soundbar DLNA" del
+            # salotto non mostra immagini (la mappa contiene anche i player nascosti).
+            _speaker = any(k in mp_name or k in mp_entity for k in ("soundbar", "echo", "sonos"))
+            if ("dlna" in mp_entity or "dlna" in mp_name) and not _speaker:
                 dlna_match = CastTarget(entity_id=entity_id, provider="dlna", room=room)
 
-            # SamsungTV Smart: seconda priorità
-            elif ("tv" in mp_name or "samsung" in mp_name) and not dlna_match:
+            # SamsungTV Smart: seconda priorità (non un "TV X Chromecast", che e' un altro
+            # protocollo: resta come ultima spiaggia)
+            elif ("tv" in mp_name or "samsung" in mp_name) and "chromecast" not in mp_name \
+                    and not dlna_match:
                 samsung_match = CastTarget(entity_id=entity_id, provider="samsungtv", room=room)
 
             # Qualsiasi media_player: ultima spiaggia

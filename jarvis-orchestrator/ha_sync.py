@@ -30,6 +30,7 @@ class HAEntity:
     state: Optional[str] = None
     entity_category: Optional[str] = None  # "config"/"diagnostic" = impostazioni del device
     platform: Optional[str] = None  # integrazione HA (smartthings, samsungtv, dlna_dmr...)
+    hidden_default: bool = False  # entra nascosta (es. doppione DLNA tenuto solo per le proiezioni)
 
     def to_dict(self) -> dict:
         return {
@@ -453,6 +454,10 @@ _PLATFORM_RANK = {
 }
 
 
+_CAST_SUFFIX = {"dlna_dmr": "DLNA", "cast": "Chromecast"}
+_CAST_RE = re.compile(r"dlna|chromecast")
+
+
 def _dedupe_same_name(entities: List[HAEntity]) -> List[HAEntity]:
     best: Dict[tuple, HAEntity] = {}
     order: List[tuple] = []
@@ -467,6 +472,19 @@ def _dedupe_same_name(entities: List[HAEntity]) -> List[HAEntity]:
         rank = lambda x: (_PLATFORM_RANK.get(x.platform or "", 3), x.state == "unavailable")
         keep, drop = (e, cur) if rank(e) < rank(cur) else (cur, e)
         best[key] = keep
+        suffix = _CAST_SUFFIX.get(drop.platform or "")
+        if suffix:
+            # Un player DLNA/Chromecast serve alle proiezioni (media_cast cerca "dlna" nel nome):
+            # non si scarta, entra nascosto col suffisso, cosi' non e' piu' omonimo.
+            renamed = HAEntity(**{**drop.__dict__, "friendly_name": f"{drop.friendly_name} {suffix}",
+                                  "hidden_default": True})
+            rkey = (key[0], key[1], _clean_friendly_name(renamed.friendly_name, renamed.device_name).lower())
+            if rkey not in best:
+                best[rkey] = renamed
+                order.append(rkey)
+                logger.info(f"Omonime '{key[2]}': tengo {keep.entity_id} [{keep.platform}], "
+                            f"{drop.entity_id} resta per le proiezioni come '{renamed.friendly_name}' (nascosto)")
+                continue
         logger.info(f"Omonime '{key[2]}' ({key[0]}, {key[1] or 'senza area'}): "
                     f"tengo {keep.entity_id} [{keep.platform}], scarto {drop.entity_id} [{drop.platform}]")
     return [best[k] for k in order]
@@ -488,6 +506,12 @@ def _default_visible(entity: HAEntity) -> bool:
       nascoste, tranne il "non disturbare" che a voce serve.
     """
     blob = f"{entity.entity_id} {entity.friendly_name}".lower()
+    if entity.hidden_default:
+        return False
+    if entity.domain == "media_player" and (entity.platform in _CAST_SUFFIX or _CAST_RE.search(blob)):
+        # DLNA/Chromecast: doppioni dello stesso TV o soundbar. A voce si comanda l'entita'
+        # principale; le proiezioni li trovano lo stesso (media_cast legge anche le nascoste).
+        return False
     if entity.domain == "button":
         return bool(_APERTURE_RE.search(blob))
     if entity.entity_category in ("config", "diagnostic"):

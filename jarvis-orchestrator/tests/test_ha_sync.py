@@ -140,14 +140,21 @@ class HASync(unittest.TestCase):
         v = _vis()
         self.assertIn("media_player.camera_da_letto_tv_camera", v, "SmartThings accende da spento")
         self.assertNotIn("media_player.camera_tv_camera", v)
-        self.assertNotIn("media_player.tv_camera_dlna", v)
+        self.assertEqual(v.get("media_player.tv_camera_dlna"), 0,
+                         "il DLNA resta per le proiezioni, nascosto e rinominato")
+        conn = database._get_conn()
+        name = conn.execute("SELECT entity_name FROM entity_maps WHERE location_id=? AND entity_id=?",
+                            (LOC, "media_player.tv_camera_dlna")).fetchone()[0]
+        conn.close()
+        self.assertIn("DLNA", name)
         self.assertIn("light.lampada_cucina", v, "omonime in stanze diverse restano entrambe")
         self.assertIn("light.lampada_sala", v)
 
 
 class Levels(unittest.TestCase):
     def test_dangerous_covers_need_l3(self):
-        for eid in ("cover.lame", "button.tapparella_camera_livello_predefinito",
+        for eid in ("cover.lame", "cover.lame_destro", "script.lamelle_45",
+                    "button.tapparella_camera_livello_predefinito",
                     "switch.impianti_antifurto_bticino_camera", "button.bticino_hometouch_unlock"):
             self.assertEqual(sl.get_entity_level_override(eid), sl.SecurityLevel.L3_PROTECTED, eid)
         self.assertIsNone(sl.get_entity_level_override("cover.tapparella_camera"))
