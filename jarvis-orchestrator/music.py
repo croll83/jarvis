@@ -24,16 +24,17 @@ MUSIC_PLAYERS = {
     # Albani: music_assistant.play_media vuole un player di Music Assistant. Fino al
     # 12/11/2026 qui c'erano entita' alexa_media e samsungtv_smart, che MA rifiuta.
     # Soggiorno = player MA della Bose (Chromecast/AirPlay scelti da MA); cucina = AirPlay
-    # della TV. Gli Echo (camera, cameretta, box) suonano solo quando la skill Alexa di
-    # Albani (CT 200) sara' aggiornata: oggi il provider alexa di MA non completa il load.
+    # della TV. Echo (camera, cameretta, box) = player MA del provider alexa, esposti in HA
+    # il 12/11/2026 dopo aver portato sul CT 200 la skill di Wagmi (quella di febbraio non
+    # aveva /alexa/intents e il provider alexa di MA non completava il load).
     "albani20": {
         "soggiorno": "media_player.soundbar_lettore_multimediale_2",
         "salotto": "media_player.soundbar_lettore_multimediale_2",
         "zona giorno": "media_player.soundbar_lettore_multimediale_2",
-        "cameretta": "media_player.echo_dot_giorgio",
-        "camera": "media_player.radiosveglia",
-        "box": "media_player.echo_dot_garage",
-        "garage": "media_player.echo_dot_garage",
+        "cameretta": "media_player.echo_dot_giorgio_2",
+        "camera": "media_player.radiosveglia_2",
+        "box": "media_player.echo_dot_garage_2",
+        "garage": "media_player.echo_dot_garage_2",
         "cucina": "media_player.airplay_tv_cucina",
         "ovunque": "media_player.tutta_casa",
         "tutta la casa": "media_player.tutta_casa",
