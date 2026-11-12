@@ -2818,23 +2818,29 @@ def save_visibility_snapshot(location_id: str) -> Dict[str, int]:
 def restore_visibility_snapshot(location_id: str, snapshot: Dict[str, int]) -> int:
     """
     Ripristina visibility dopo re-sync, matchando per entity_id.
-    Solo le entity con visible=0 nello snapshot vengono nascoste.
+
+    Ripristina entrambi i valori: le nascoste tornano nascoste e le mostrate
+    tornano mostrate. Senza le seconde, un'entity che la sync inserisce nascosta
+    di default (button, impostazioni del device) e che e' stata resa visibile a
+    mano tornava nascosta a ogni sync. Le entity nuove tengono il default della sync.
     """
     if not snapshot:
         return 0
-    # Trova entity_id che erano nascoste
-    hidden_ids = [eid for eid, vis in snapshot.items() if not vis]
-    if not hidden_ids:
-        return 0
     conn = _get_conn()
     c = conn.cursor()
-    placeholders = ','.join('?' for _ in hidden_ids)
-    c.execute(f"""
-        UPDATE entity_maps SET visible = 0
-        WHERE location_id = ? AND entity_id IN ({placeholders})
-    """, [location_id] + hidden_ids)
+    updated = 0
+    for vis in (0, 1):
+        ids = [eid for eid, v in snapshot.items() if (1 if v else 0) == vis]
+        for i in range(0, len(ids), 500):  # limite variabili SQLite
+            chunk = ids[i:i + 500]
+            placeholders = ','.join('?' for _ in chunk)
+            c.execute(f"""
+                UPDATE entity_maps SET visible = ?
+                WHERE location_id = ? AND entity_id IN ({placeholders})
+                  AND COALESCE(visible, 1) != ?
+            """, [vis, location_id] + chunk + [vis])
+            updated += c.rowcount
     conn.commit()
-    updated = c.rowcount
     conn.close()
     return updated
 

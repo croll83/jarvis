@@ -1749,33 +1749,22 @@ async def sync_entities_from_ha(
 
     req = request or HASyncRequest()
 
-    # Snapshot visibility prima del clear (per preservare selezioni utente)
-    visibility_snapshot = None
     if req.overwrite_existing:
-        visibility_snapshot = save_visibility_snapshot(location_id)
-        deleted = clear_entity_map(location_id)
-        import logging
-        logging.getLogger("JARVIS_HA_SYNC").info(
-            f"Cleared {deleted} existing entities for fresh sync "
-            f"(visibility snapshot: {len(visibility_snapshot)} entries)"
+        # Sostituzione atomica con guardia sui riavvii di HA e visibilita' conservate
+        # (la stessa funzione della sync automatica).
+        from ha_sync import resync_location
+        res = await resync_location(location_id, entity_types=req.entity_types)
+        added, updated, restored = res["added"], res["updated"], res["visibility_restored"]
+        errors = res["errors"] or []
+    else:
+        added, updated, errors = await _sync(
+            location_id=location_id,
+            hass_url=loc.hass_url,
+            hass_token=loc.hass_token,
+            entity_types=req.entity_types,
+            overwrite_existing=False
         )
-
-    added, updated, errors = await _sync(
-        location_id=location_id,
-        hass_url=loc.hass_url,
-        hass_token=loc.hass_token,
-        entity_types=req.entity_types,
-        overwrite_existing=req.overwrite_existing
-    )
-
-    # Ripristina visibility dallo snapshot
-    restored = 0
-    if visibility_snapshot:
-        restored = restore_visibility_snapshot(location_id, visibility_snapshot)
-        import logging
-        logging.getLogger("JARVIS_HA_SYNC").info(
-            f"Restored visibility for {restored} entities after re-sync"
-        )
+        restored = 0
 
     # Aggiorna entity_map_path per indicare che è importata da HA
     # Ma NON sovrascrivere se contiene una gerarchia (hierarchy JSON)

@@ -28,6 +28,7 @@ class HAEntity:
     device_class: Optional[str] = None
     device_name: Optional[str] = None
     state: Optional[str] = None
+    entity_category: Optional[str] = None  # "config"/"diagnostic" = impostazioni del device
 
     def to_dict(self) -> dict:
         return {
@@ -192,7 +193,9 @@ async def sync_entities_from_ha(
     hass_url: str,
     hass_token: str,
     entity_types: List[str] = None,
-    overwrite_existing: bool = False
+    overwrite_existing: bool = False,
+    replace_all: bool = False,
+    min_ratio: float = 0.8,
 ) -> Tuple[int, int, List[str]]:
     """
     Sincronizza le entity da Home Assistant al database JARVIS.
@@ -203,6 +206,12 @@ async def sync_entities_from_ha(
         hass_token: Token HA
         entity_types: Lista domini da sincronizzare (default: tutti supportati)
         overwrite_existing: Se True, sovrascrive entity_id esistenti
+        replace_all: Se True, sostituisce la mappa dei domini sincronizzati nella
+            STESSA transazione degli insert: chi legge vede la mappa vecchia fino al
+            commit, e se HA risponde a meta' non si cancella niente.
+        min_ratio: con replace_all, se HA restituisce meno di questa frazione delle
+            entity gia' in mappa la sync si ferma: e' HA che sta ripartendo (le
+            integrazioni caricano una alla volta), non entity davvero sparite.
 
     Returns:
         Tuple[added, updated, errors]
@@ -258,6 +267,7 @@ async def sync_entities_from_ha(
         area_id = None
         area_name = None
         device_name = None
+        entity_category = None
 
         # Prima prova dall'entity registry
         if entity_id in entity_registry:
@@ -269,6 +279,7 @@ async def sync_entities_from_ha(
                 continue
 
             area_id = reg_entry.get("area_id")
+            entity_category = reg_entry.get("entity_category")
             device_id_ref = reg_entry.get("device_id")
 
             # Se ha un device, recupera device_name e area_id (se mancante)
@@ -290,7 +301,8 @@ async def sync_entities_from_ha(
             area_name=area_name,
             device_class=attributes.get("device_class"),
             device_name=device_name,
-            state=state.get("state")
+            state=state.get("state"),
+            entity_category=entity_category,
         ))
 
     logger.info(f"Parsed {len(ha_entities)} relevant entities ({disabled_count} disabled skipped)")
@@ -298,6 +310,26 @@ async def sync_entities_from_ha(
     # Import nel database
     conn = _get_conn()
     c = conn.cursor()
+
+    if replace_all:
+        dom_list = list(domains)
+        ph = ",".join("?" for _ in dom_list)
+        c.execute(f"SELECT COUNT(*) FROM entity_maps WHERE location_id = ? AND entity_type IN ({ph})",
+                  [location_id] + dom_list)
+        before = c.fetchone()[0]
+        if before and len(ha_entities) < before * min_ratio:
+            conn.close()
+            msg = (f"HA ha restituito {len(ha_entities)} entity contro le {before} in mappa: "
+                   f"sembra in avvio, sync annullata (mappa invariata)")
+            logger.warning(f"[{location_id}] {msg}")
+            return 0, 0, [msg]
+        if before and not areas:
+            conn.close()
+            msg = "HA non ha restituito le aree: sync annullata (mappa invariata)"
+            logger.warning(f"[{location_id}] {msg}")
+            return 0, 0, [msg]
+        c.execute(f"DELETE FROM entity_maps WHERE location_id = ? AND entity_type IN ({ph})",
+                  [location_id] + dom_list)
 
     for entity in ha_entities:
         try:
@@ -362,11 +394,7 @@ async def sync_entities_from_ha(
                 # Nuova entity. I button entrano visibili solo se sono aperture
                 # (apriporta/cancelli): gli altri (riavvii, firmware, preset...)
                 # restano fuori dal prompt/resolver ma indicizzati dal semantico.
-                _blob = f"{entity.entity_id} {entity.friendly_name}".lower()
-                _visible = 1
-                if entity.domain == "button" and not re.search(
-                        r"unlock|apripor|carrabile|pedonale|cancell", _blob):
-                    _visible = 0
+                _visible = 1 if _default_visible(entity) else 0
                 c.execute("""
                     INSERT INTO entity_maps
                     (location_id, zone, area, room, device_name,
@@ -402,6 +430,61 @@ async def sync_entities_from_ha(
             f"{sorted(unmatched_areas)}"
         )
     return added, updated, errors
+
+
+_APERTURE_RE = re.compile(r"unlock|apripor|carrabile|pedonale|cancell")
+_DND_RE = re.compile(r"non.disturbare|do.not.disturb|\bdnd\b")
+
+
+def _default_visible(entity: HAEntity) -> bool:
+    """Visibilita' di un'entity che entra in mappa per la prima volta.
+
+    Vale solo per le nuove: per quelle gia' viste decide lo snapshot della sync
+    precedente (scelte fatte a mano dal pannello comprese).
+    - button: visibili solo le aperture (apriporta/cancelli); riavvii, firmware,
+      preset restano fuori dal prompt ma indicizzati dal semantico.
+    - impostazioni del device (entity_category config/diagnostic: luminosita'
+      adattiva degli Echo, loudness dei Sonos, esclusione zone dell'antifurto...)
+      nascoste, tranne il "non disturbare" che a voce serve.
+    """
+    blob = f"{entity.entity_id} {entity.friendly_name}".lower()
+    if entity.domain == "button":
+        return bool(_APERTURE_RE.search(blob))
+    if entity.entity_category in ("config", "diagnostic"):
+        return bool(_DND_RE.search(blob))
+    return True
+
+
+async def resync_location(location_id: str, entity_types: Optional[List[str]] = None,
+                          min_ratio: float = 0.8) -> Dict:
+    """Risincronizza la mappa di una casa da HA: usata dal pannello e dalla sync automatica.
+
+    Sostituisce la mappa in una transazione sola (vedi replace_all) e conserva le
+    visibilita' scelte prima, nascoste E mostrate: senza le seconde un button reso
+    visibile a mano (es. le tapparelle "livello predefinito") tornava nascosto a ogni sync.
+    """
+    from database import (get_location, save_visibility_snapshot,
+                          restore_visibility_snapshot)
+    loc = get_location(location_id)
+    if not loc or not loc.hass_url or not loc.hass_token:
+        return {"success": False, "location_id": location_id, "added": 0, "updated": 0,
+                "visibility_restored": 0, "errors": ["location senza credenziali HA"]}
+    snapshot = save_visibility_snapshot(location_id)
+    added, updated, errors = await sync_entities_from_ha(
+        location_id=location_id, hass_url=loc.hass_url, hass_token=loc.hass_token,
+        entity_types=entity_types, overwrite_existing=True, replace_all=True,
+        min_ratio=min_ratio)
+    restored = 0
+    if added or updated:
+        restored = restore_visibility_snapshot(location_id, snapshot)
+        try:
+            import ai_engines
+            ai_engines.invalida_regole_cache(location_id)  # le regole Qwen nominano i bersagli
+        except Exception as e:
+            logger.warning(f"Invalidazione regole router fallita: {e}")
+    return {"success": not errors, "location_id": location_id, "added": added,
+            "updated": updated, "visibility_restored": restored,
+            "errors": errors or None}
 
 
 def _norm_area_key(s: Optional[str]) -> str:

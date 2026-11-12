@@ -317,6 +317,12 @@ GLINER_MIN_CONFIDENCE = float(os.getenv("GLINER_MIN_CONFIDENCE", "0.45"))
 # −3,7 di intento perche' contava come giusti comandi domotici sul bersaglio sbagliato.
 GLINER_DEFER_ABSENT_TARGET = os.getenv("GLINER_DEFER_ABSENT_TARGET", "true").lower() in ("1", "true", "yes")
 
+# Sync automatica della mappa entity da HA, ogni ora prima del refresh semantico.
+# Prima era solo manuale dal pannello: le entity nuove (TV, soundbar) non entravano
+# mai nel vocabolario dei router. La sync si annulla se HA sembra in avvio
+# (vedi ha_sync.resync_location) e conserva le visibilita' scelte a mano.
+HA_AUTO_SYNC = os.getenv("HA_AUTO_SYNC", "true").lower() in ("1", "true", "yes")
+
 # L'ordine effettivo, calcolato una volta e loggato all'avvio. Chi lo legge
 # non deve ricostruire la precedenza da una sequenza di `if`.
 ROUTING_CHAIN: list = (

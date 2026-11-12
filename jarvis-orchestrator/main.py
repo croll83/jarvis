@@ -1042,17 +1042,26 @@ async def _warm_semantic_indices():
 
 
 async def _semantic_refresh_loop():
-    """Hourly background refresh of the semantic index for every enabled location.
+    """Hourly background refresh of the entity map and semantic index for every enabled location.
 
-    Incremental: re-embeds only entities whose descriptor changed, so a run with
-    no entity changes is ~free. Keeps the index in sync with HA without ever
-    blocking a user query."""
+    First the entity map is re-synced from HA (config.HA_AUTO_SYNC; it aborts on its own if HA
+    looks like it is restarting), then the semantic index is refreshed. Incremental: re-embeds
+    only entities whose descriptor changed, so a run with no entity changes is ~free. Keeps the
+    index in sync with HA without ever blocking a user query."""
     while True:
         try:
             await asyncio.sleep(3600)  # ogni ora
             import semantic_discovery
             from database import get_all_locations
             for loc in get_all_locations(enabled_only=True):
+                if config.HA_AUTO_SYNC and loc.hass_url and loc.hass_token:
+                    try:
+                        from ha_sync import resync_location
+                        res = await resync_location(loc.id)
+                        logger.info(f"HA auto-sync {loc.id}: +{res['added']} ~{res['updated']} "
+                                    f"vis={res['visibility_restored']} err={res['errors']}")
+                    except Exception as e:
+                        logger.warning(f"HA auto-sync {loc.id} failed: {e}")
                 await semantic_discovery.warm(loc.id)
         except asyncio.CancelledError:
             raise
