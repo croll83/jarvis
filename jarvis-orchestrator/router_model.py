@@ -779,7 +779,7 @@ TIPI_APPARECCHIO = (
                     ("ventil", "ventol"), frozenset({"fan", "switch"}), frozenset({"fan"})),
     TipoApparecchio("un condizionatore",
                     r"condizionator[ei]|climatizzator[ei]|clima|aria\s+condizionata|termostat[oi]|"
-                    r"riscaldamento|termosifon[ei]|comfort|confort|economy",
+                    r"riscaldamento|termosifon[ei]|comfort|confort|economy|umidit[aà]|temperatura",
                     ("condizionat", "climatizz", "clima", "termostat"),
                     frozenset({"climate"}), frozenset({"climate"})),
     TipoApparecchio("una presa", r"pres[ae]", ("presa", "prese", "plug"), frozenset({"switch"})),

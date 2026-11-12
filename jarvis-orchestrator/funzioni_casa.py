@@ -39,17 +39,22 @@ def gradi_nel_testo(testo: str) -> Optional[int]:
     return int(m.group(1)) if m else None
 
 
+_NUMERALI = {"un": 1, "uno": 1, "una": 1, "mezzo": 0.5, "due": 2, "tre": 3, "quattro": 4, "cinque": 5}
 _RELATIVO_RE = re.compile(r"\b(alz\w*|aument\w*|abbass\w*|diminu\w*|ridu\w*|cala\w*|scend\w*)\b"
-                          r".{0,40}?\bdi\s+(\d{1,2}(?:[.,]5)?)\s*(?:gradi|grado|°)?")
+                          r".{0,40}?\bdi\s+(\d{1,2}(?:[.,]5)?|un|uno|una|mezzo|due|tre|quattro|cinque)"
+                          r"(?:\s+(?:gradi|grado|°))?(\s+e\s+mezzo)?")
 
 
 def delta_temperatura(testo: str) -> Optional[float]:
-    """+N / -N se il testo chiede una variazione ("alza di 2 gradi"), altrimenti None:
-    "di 2 gradi" non e' un setpoint di 2 gradi."""
+    """+N / -N se il testo chiede una variazione ("alza di 2 gradi", "di un grado e mezzo"),
+    altrimenti None: "di 2 gradi" non e' un setpoint di 2 gradi."""
     m = _RELATIVO_RE.search(_t(testo))
     if not m:
         return None
-    n = float(m.group(2).replace(",", "."))
+    v = m.group(2)
+    n = float(_NUMERALI[v]) if v in _NUMERALI else float(v.replace(",", "."))
+    if m.group(3):
+        n += 0.5
     return n if m.group(1).startswith(("alz", "aument")) else -n
 
 
@@ -330,6 +335,56 @@ def _nominato(dominio: str, testo: str) -> bool:
     if dominio == "climate":
         return bool(_CLIMA_RE.search(t))
     return False
+
+
+def dominio_nominato(testo: str) -> Optional[str]:
+    """Il dominio che la frase-comando nomina senza ambiguita', per scegliere il bersaglio
+    senza modello: lame con i gradi, deumidificatore, robot (per tipo o per nome),
+    umidita' in percentuale. Sul campo (12/11/2026) il router mandava "fai partire Filippo"
+    e "deumidificatore al 50%" in chat, che rispondeva "fatto" senza fare niente."""
+    t = _t(testo)
+    if gradi_lame(testo) is not None:
+        return "cover"
+    if _DEUM_RE.search(t):
+        return "humidifier"
+    if _ROBOT_RE.search(t) and azione_robot(testo, "") in ("start", "return_to_base", "pause", "stop", "locate"):
+        return "vacuum"
+    if re.search(r"\bumidit\w*", t) and _numero_percento(t) is not None:
+        return "climate"
+    return None
+
+
+# nomi di zona delle lame (Wagmi): la pergotenda e' la depandance
+_LAME_ZONE = {"pergotenda": LAME_PERGOTENDA, "depandance": LAME_PERGOTENDA, "dependance": LAME_PERGOTENDA,
+              "veranda": (LAME_VERANDA,)}
+
+
+def scegli_bersaglio(dominio: str, testo: str, righe: List[dict], stanza_mic: Optional[str]) -> dict:
+    """Fra le entita' del dominio nella casa, quella che la frase indica: per nome
+    ("Filippo", "Braava"), per stanza nominata, per stanza del microfono, o l'unica.
+    Righe come database.get_entities_by_type (entity_id, name, room)."""
+    t = _t(testo)
+    if dominio == "cover":
+        righe = [r for r in righe if (r.get("entity_id") or "").startswith(LAME_VERANDA)]
+        for zona, ids in _LAME_ZONE.items():
+            if re.search(rf"\b{zona}\b", t):
+                scelte = [r for r in righe if r["entity_id"] in ids]
+                if scelte:
+                    return {"entity_ids": [r["entity_id"] for r in scelte], "description": f"le lame {zona}"}
+    generiche = {"lame", "lamelle", "wagmi", "robot", "deumidificatore", "comfee", "jet", "tv"}
+    def parole(nome):
+        return {w for w in re.findall(r"[a-zà-ú]{4,}", (nome or "").lower()) if w not in generiche}
+    per_nome = [r for r in righe if parole(r.get("name")) & set(re.findall(r"[a-zà-ú]{4,}", t))]
+    per_stanza = [r for r in righe if r.get("room") and re.search(rf"\b{re.escape(r['room'].lower())}\b", t)]
+    del_mic = [r for r in righe if stanza_mic and (r.get("room") or "").lower() == stanza_mic.lower()]
+    for scelte in (per_nome, per_stanza, del_mic, righe if len(righe) == 1 else []):
+        if scelte:
+            return {"entity_ids": [r["entity_id"] for r in scelte],
+                    "description": scelte[0].get("name") if len(scelte) == 1 else f"{len(scelte)} dispositivi"}
+    if not righe:
+        return {"entity_ids": [], "description": "il dispositivo"}
+    nomi = ", ".join(sorted({r.get("name") or r["entity_id"] for r in righe}))
+    return {"entity_ids": [], "clarify": f"Quale? {nomi}?"}
 
 
 def escludi_non_nominati(testo: str, entity_ids: List[str]) -> List[str]:
