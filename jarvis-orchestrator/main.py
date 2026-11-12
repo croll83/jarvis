@@ -6282,6 +6282,20 @@ def _comando_deterministico(text: str) -> Optional[dict]:
                 "payload": {"domain": "alarm_control_panel", "action": azione,
                             "entity": "antifurto", "device": "antifurto", "_antifurto": True},
                 "_via": "regola"}
+    import router_model as _rm_det
+    dominio = funzioni_casa.dominio_nominato(text)
+    # robot e deumidificatore: serve un comando ("il roomba ha finito di pulire" non lo avvia);
+    # le lame con i gradi espliciti bastano, purche' non sia una domanda
+    _domanda = text.strip().endswith("?") or bool(_rm_det._INTERROGATIVO.search(text))
+    _natura = _rm_det.natura(text)
+    if dominio and not _domanda and (_natura == "comando"
+                                     or (dominio != "vacuum" and _natura != "domanda")
+                                     or (dominio == "cover" and funzioni_casa.gradi_lame(text) is not None)):
+        azione = "turn_off" if re.search(r"\bspegn\w*", text.lower()) else "turn_on"
+        return {"intent": "HOME_CONTROL", "confidence": 0.99, "interim_response": "",
+                "payload": {"domain": dominio, "action": azione, "entity": dominio, "device": dominio,
+                            "_dominio": dominio},
+                "_via": "regola"}
     tasti = funzioni_casa.tasti_telecomando(text)
     if tasti:
         return {"intent": "HOME_CONTROL", "confidence": 0.99, "interim_response": "",
@@ -6886,7 +6900,7 @@ async def process_jarvis_logic(text: str, context: dict):
         # Fallback: se Qwen non ha estratto parametri, prova a estrarli dal testo utente
         # Solo per azioni che accettano parametri (non turn_off, close, lock, etc.)
         _no_param_actions = {"turn_off", "close_cover", "lock", "media_stop", "media_pause"}
-        _regola = bool(payload.get("_tasti") or payload.get("_antifurto"))
+        _regola = bool(payload.get("_tasti") or payload.get("_antifurto") or payload.get("_dominio"))
         if not ha_params and action not in _no_param_actions and not _regola:
             ha_params = _extract_params_from_text(text)
             if ha_params:
@@ -6994,6 +7008,16 @@ async def process_jarvis_logic(text: str, context: dict):
         _frase_fc = None  # risposta parlata delle funzioni oltre on/off
         if payload.get("_antifurto"):
             target = _bersaglio_antifurto(target_location)
+        elif payload.get("_dominio"):
+            from database import get_entities_by_type as _get_by_type
+            _scelta = funzioni_casa.scegli_bersaglio(
+                payload["_dominio"], text, _get_by_type(target_location, payload["_dominio"]), room_hint)
+            if _scelta.get("clarify"):
+                target = {"mode": "clarify", "entity_ids": [], "clarify_message": _scelta["clarify"]}
+            else:
+                target = {"mode": "single" if len(_scelta["entity_ids"]) == 1 else "bulk",
+                          "entity_ids": _scelta["entity_ids"], "description": _scelta["description"],
+                          "match_type": "regola"}
         elif payload.get("_tasti"):
             target = _bersaglio_tv(target_location, text, room_hint)
             ha_params = {"command": list(payload["_tasti"]), "delay_secs": 0.4}

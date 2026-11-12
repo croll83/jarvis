@@ -194,7 +194,7 @@ class Robot(unittest.TestCase):
                                 ("spegni il roomba", "return_to_base"), ("metti in pausa il roomba", "pause"),
                                 ("ferma il roomba", "stop")):
             with Casa(_home("turn_on", "vacuum"), ["vacuum.roomba_wagmi"]) as f:
-                turn(testo)
+                turn(testo, room="Salotto")
             self.assertEqual(f.calls, [("vacuum", servizio, {"entity_id": "vacuum.roomba_wagmi"})], testo)
 
 
@@ -339,6 +339,53 @@ class Review(unittest.TestCase):
         import security_levels as sl
         ok, *_ = sl.check_security("script", "turn_on", "api_tools", entity_id="script.jarvis_antifurto")
         self.assertFalse(ok)
+
+
+_riga("vacuum.pergotenda_pulitore_depandance", "vacuum", "Filippo", "Pergotenda")
+_riga("vacuum.roomba_wagmi", "vacuum", "Roomba WAGMI", "Salotto")
+_riga("humidifier.comfee_dependance", "humidifier", "Comfee Dependance", "Sala Depandance")
+_riga("cover.lame", "cover", "Lame", "Veranda")
+_riga("climate.setecna_camera", "climate", "Camera", "Camera")
+_riga("cover.lame_destro", "cover", "Lame Destra", "Pergotenda")
+_riga("cover.lame_sinistro", "cover", "Lame Sinistra", "Pergotenda")
+SILENZIO = {"intent": "SIMPLE_CHAT", "confidence": 0.9, "payload": {}, "response": "Fatto, ho acceso Filippo."}
+
+
+class Regole(unittest.TestCase):
+    """Frasi che sul campo (prova del 12/11/2026) il router mandava in chat, che rispondeva
+    "fatto" senza fare niente: ora il bersaglio si sceglie per regola."""
+
+    def test_robot_by_name(self):
+        with Casa(SILENZIO) as f:
+            turn("fai partire Filippo", room="Salotto")
+        self.assertEqual(f.calls, [("vacuum", "start", {"entity_id": "vacuum.pergotenda_pulitore_depandance"})])
+
+    def test_robot_to_base_from_the_room(self):
+        with Casa(SILENZIO) as f:
+            turn("manda il roomba alla base", room="Salotto")
+        self.assertEqual(f.calls, [("vacuum", "return_to_base", {"entity_id": "vacuum.roomba_wagmi"})])
+
+    def test_dehumidifier_percentage(self):
+        with Casa(SILENZIO) as f:
+            turn("deumidificatore al 50%")
+        self.assertEqual(f.calls, [("humidifier", "set_humidity",
+                                    {"entity_id": "humidifier.comfee_dependance", "humidity": 50})])
+
+    def test_lame_by_zone(self):
+        with Casa(SILENZIO) as f:
+            turn("lame della veranda a 90 gradi")
+            turn("sì")
+        self.assertEqual(f.calls, [("cover", "set_cover_tilt_position",
+                                    {"entity_id": "cover.lame", "tilt_position": 66})])
+
+    def test_questions_stay_with_the_router(self):
+        self.assertIsNone(main._comando_deterministico("il roomba ha finito di pulire?"))
+        self.assertIsNone(main._comando_deterministico("il deumidificatore è acceso?"))
+
+    def test_numerals(self):
+        self.assertEqual(fc.delta_temperatura("alza la temperatura di un grado"), 1)
+        self.assertEqual(fc.delta_temperatura("abbassa di un grado e mezzo"), -1.5)
+        self.assertEqual(fc.delta_temperatura("alza di due gradi"), 2)
 
 
 class Cache(unittest.TestCase):
