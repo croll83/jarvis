@@ -122,6 +122,29 @@ class HASync(unittest.TestCase):
         self.assertEqual(_vis(), before)
 
 
+    def test_same_name_keeps_the_best_integration(self):
+        tv = [_state("media_player.camera_tv_camera", "TV Camera"),
+              _state("media_player.camera_da_letto_tv_camera", "TV Camera"),
+              _state("media_player.tv_camera_dlna", "TV Camera"),
+              _state("light.lampada_cucina", "Lampada")]
+        states, (areas, reg, devs) = _ha(extra_states=tv)
+        areas = {**areas, "camera": "Camera", "cucina": "Cucina"}
+        for eid, plat in (("media_player.camera_tv_camera", "samsungtv"),
+                          ("media_player.camera_da_letto_tv_camera", "smartthings"),
+                          ("media_player.tv_camera_dlna", "dlna_dmr")):
+            reg[eid].update(platform=plat, area_id="camera")
+        reg["light.lampada_cucina"]["area_id"] = "cucina"
+        states.append(_state("light.lampada_sala", "Lampada"))
+        reg["light.lampada_sala"] = {"entity_id": "light.lampada_sala", "area_id": "sala"}
+        _sync(states, (areas, reg, devs), replace_all=True)
+        v = _vis()
+        self.assertIn("media_player.camera_da_letto_tv_camera", v, "SmartThings accende da spento")
+        self.assertNotIn("media_player.camera_tv_camera", v)
+        self.assertNotIn("media_player.tv_camera_dlna", v)
+        self.assertIn("light.lampada_cucina", v, "omonime in stanze diverse restano entrambe")
+        self.assertIn("light.lampada_sala", v)
+
+
 class Levels(unittest.TestCase):
     def test_dangerous_covers_need_l3(self):
         for eid in ("cover.lame", "button.tapparella_camera_livello_predefinito",

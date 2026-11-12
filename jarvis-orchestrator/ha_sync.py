@@ -29,6 +29,7 @@ class HAEntity:
     device_name: Optional[str] = None
     state: Optional[str] = None
     entity_category: Optional[str] = None  # "config"/"diagnostic" = impostazioni del device
+    platform: Optional[str] = None  # integrazione HA (smartthings, samsungtv, dlna_dmr...)
 
     def to_dict(self) -> dict:
         return {
@@ -268,6 +269,7 @@ async def sync_entities_from_ha(
         area_name = None
         device_name = None
         entity_category = None
+        platform = None
 
         # Prima prova dall'entity registry
         if entity_id in entity_registry:
@@ -280,6 +282,7 @@ async def sync_entities_from_ha(
 
             area_id = reg_entry.get("area_id")
             entity_category = reg_entry.get("entity_category")
+            platform = reg_entry.get("platform")
             device_id_ref = reg_entry.get("device_id")
 
             # Se ha un device, recupera device_name e area_id (se mancante)
@@ -303,6 +306,7 @@ async def sync_entities_from_ha(
             device_name=device_name,
             state=state.get("state"),
             entity_category=entity_category,
+            platform=platform,
         ))
 
     logger.info(f"Parsed {len(ha_entities)} relevant entities ({disabled_count} disabled skipped)")
@@ -330,6 +334,7 @@ async def sync_entities_from_ha(
             return 0, 0, [msg]
         c.execute(f"DELETE FROM entity_maps WHERE location_id = ? AND entity_type IN ({ph})",
                   [location_id] + dom_list)
+        ha_entities = _dedupe_same_name(ha_entities)
 
     for entity in ha_entities:
         try:
@@ -371,8 +376,10 @@ async def sync_entities_from_ha(
                 """, (location_id, entity.entity_id))
                 existing = c.fetchone()
 
-            # Fallback: cerca per friendly_name (per entity senza entity_id)
-            if not existing:
+            # Fallback: cerca per friendly_name (per entity senza entity_id).
+            # Non con replace_all: la mappa e' appena stata svuotata, il match
+            # troverebbe solo un'omonima di questa sync e le sovrascriverebbe l'entity_id.
+            if not existing and not replace_all:
                 c.execute("""
                     SELECT id, entity_id FROM entity_maps
                     WHERE location_id = ? AND LOWER(entity_name) = LOWER(?)
@@ -430,6 +437,39 @@ async def sync_entities_from_ha(
             f"{sorted(unmatched_areas)}"
         )
     return added, updated, errors
+
+
+# Fra entity omonime dello stesso tipo nella stessa stanza ne resta una sola (la tabella
+# ha UNIQUE su stanza+tipo+nome). Prima vinceva l'ultima letta: a Wagmi i TV SmartThings,
+# gli unici che accendono il TV da spento, venivano sovrascritti dai samsungtv locali.
+_PLATFORM_RANK = {
+    "smartthings": 0,
+    "samsungtv_smart": 1, "bose": 1, "sonos": 1,
+    "alexa_media": 2,
+    "samsungtv": 3,
+    "cast": 4,
+    "music_assistant": 5,
+    "dlna_dmr": 6,
+}
+
+
+def _dedupe_same_name(entities: List[HAEntity]) -> List[HAEntity]:
+    best: Dict[tuple, HAEntity] = {}
+    order: List[tuple] = []
+    for e in entities:
+        key = (e.domain, (e.area_name or "").lower(),
+               _clean_friendly_name(e.friendly_name, e.device_name).lower())
+        cur = best.get(key)
+        if cur is None:
+            best[key] = e
+            order.append(key)
+            continue
+        rank = lambda x: (_PLATFORM_RANK.get(x.platform or "", 3), x.state == "unavailable")
+        keep, drop = (e, cur) if rank(e) < rank(cur) else (cur, e)
+        best[key] = keep
+        logger.info(f"Omonime '{key[2]}' ({key[0]}, {key[1] or 'senza area'}): "
+                    f"tengo {keep.entity_id} [{keep.platform}], scarto {drop.entity_id} [{drop.platform}]")
+    return [best[k] for k in order]
 
 
 _APERTURE_RE = re.compile(r"unlock|apripor|carrabile|pedonale|cancell")
