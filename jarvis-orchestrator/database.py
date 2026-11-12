@@ -1971,7 +1971,10 @@ class SmartCache:
         return None
     
     def learn(self, query: str, response: str, intent: str):
-        if intent in ["DEEP_REASONING", "RESEARCH", "AUDIT_REPORT", "SECURITY_ALERT"]:
+        # Mai un comando domotico: la cache risponde PRIMA del router, quindi un "Fatto!"
+        # imparato saltava l'esecuzione ("spegni la TV del soggiorno" ha risposto 5 volte
+        # senza spegnerla, fino all'11/11/2026).
+        if intent in ["DEEP_REASONING", "RESEARCH", "AUDIT_REPORT", "SECURITY_ALERT", "HOME_CONTROL"]:
             return
         
         query_normalized = self._normalize(query)
@@ -2470,7 +2473,7 @@ def get_entity_map_for_llm(location_id: str) -> dict:
     # 'button' entra ma il sync marca visibili SOLO le aperture (apriporta/cancelli).
     ROUTING_ENTITY_TYPES = {
         'light', 'switch', 'cover', 'climate', 'media_player',
-        'fan', 'vacuum', 'lock', 'scene', 'script', 'camera', 'button'
+        'fan', 'vacuum', 'lock', 'scene', 'script', 'camera', 'button', 'humidifier'
     }
 
     conn = _get_conn()

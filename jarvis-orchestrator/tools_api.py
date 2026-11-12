@@ -968,18 +968,21 @@ async def tool_entity_bulk(
 
             allowed_entities = []
             for domain, ents in domains_in_batch.items():
-                allowed, reason, domain_level, channel_max = check_security(
-                    domain=domain,
-                    service=req.action,
-                    source_channel=req.source_channel,
-                )
-
-                if not allowed:
-                    errors.append(f"{domain}: {reason}")
-                    logger.warning(f"Bulk action blocked for domain {domain}: {reason}")
-                    continue
-
-                allowed_entities.extend(ents)
+                # Per entita', non per dominio: gli override (apricancello, lame, lo script
+                # dell'antifurto col PIN) sono piu' alti del loro dominio. Col controllo per
+                # dominio script.jarvis_antifurto passava come "script" L1 da un canale L2.
+                for ent in ents:
+                    allowed, reason, domain_level, channel_max = check_security(
+                        domain=domain,
+                        service=req.action,
+                        source_channel=req.source_channel,
+                        entity_id=ent["entity_id"],
+                    )
+                    if not allowed:
+                        errors.append(f"{ent['entity_id']}: {reason}")
+                        logger.warning(f"Bulk action blocked for {ent['entity_id']}: {reason}")
+                        continue
+                    allowed_entities.append(ent)
 
             if not allowed_entities:
                 return EntityBulkResponse(

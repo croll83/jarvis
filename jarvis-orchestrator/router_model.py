@@ -146,7 +146,8 @@ DOMINI_DESCRIZIONE: Dict[str, str] = {
     "button":       "Pulsanti: cancelli, aperture, comandi a impulso",
     "scene":        "Scene",
     "script":       "Script e scenari di casa (Buonanotte, Esco, Rientro)",
-    "vacuum":       "Robot aspirapolvere",
+    "vacuum":       "Robot aspirapolvere e lavapavimenti",
+    "humidifier":   "Deumidificatori",
     "input_boolean": "Interruttori virtuali di Home Assistant",
     "automation":   "Automazioni di Home Assistant",
 }
@@ -171,6 +172,13 @@ def normalizza_azione(azione: str, dominio: str) -> str:
     if dominio == "lock":
         return {"turn_on": "unlock", "turn_off": "lock", "press": "unlock",
                 "open_cover": "unlock", "close_cover": "lock"}.get(azione, azione)
+    if dominio == "vacuum":
+        return {"turn_on": "start", "toggle": "start", "press": "start", "open_cover": "start",
+                "turn_off": "return_to_base", "close_cover": "return_to_base"}.get(azione, azione)
+    if dominio == "alarm_control_panel":
+        return {"turn_on": "alarm_arm_away", "press": "alarm_arm_away", "lock": "alarm_arm_away",
+                "close_cover": "alarm_arm_away", "turn_off": "alarm_disarm", "unlock": "alarm_disarm",
+                "open_cover": "alarm_disarm"}.get(azione, azione)
     if dominio == "button":
         return "press"
     if dominio == "script":
@@ -198,7 +206,7 @@ API_CALLS = {
 
 # ───────────────────────────────────────────────────────── bersagli ──
 AZIONABILI = {"light", "switch", "cover", "climate", "media_player", "fan",
-              "lock", "vacuum", "button", "script", "scene", "input_boolean"}
+              "lock", "vacuum", "button", "script", "scene", "input_boolean", "humidifier"}
 
 # Bersagli offribili a un decisore: le azionabili più le telecamere, che non si
 # comandano ma sono bersagli legittimi di una domanda ("le telecamere del
@@ -770,10 +778,19 @@ TIPI_APPARECCHIO = (
     TipoApparecchio("un ventilatore", r"ventilator[ei]|ventol[ae]",
                     ("ventil", "ventol"), frozenset({"fan", "switch"}), frozenset({"fan"})),
     TipoApparecchio("un condizionatore",
-                    r"condizionator[ei]|climatizzator[ei]|clima|aria\s+condizionata|termostat[oi]",
+                    r"condizionator[ei]|climatizzator[ei]|clima|aria\s+condizionata|termostat[oi]|"
+                    r"riscaldamento|termosifon[ei]|comfort|confort|economy",
                     ("condizionat", "climatizz", "clima", "termostat"),
                     frozenset({"climate"}), frozenset({"climate"})),
     TipoApparecchio("una presa", r"pres[ae]", ("presa", "prese", "plug"), frozenset({"switch"})),
+    TipoApparecchio("un robot", r"robot\w*|roomba|braava|aspirapolvere|lavapavimenti|aspirapolveri",
+                    ("robot", "roomba", "braava", "aspira", "pulitore"),
+                    frozenset({"vacuum"}), frozenset({"vacuum"})),
+    TipoApparecchio("un deumidificatore", r"deumidificator[ei]",
+                    ("deumidific", "comfee", "dehumid"),
+                    frozenset({"humidifier"}), frozenset({"humidifier"})),
+    TipoApparecchio("le lame", r"lam[ae]|lamell[ae]|frangisol[ei]",
+                    ("lame", "lamell"), frozenset({"cover"})),
     TipoApparecchio("una tapparella", r"tapparell[ae]|persian[ae]|serrand[ae]|tend[ae]",
                     ("tapparell", "persian", "serrand", "tend"),
                     frozenset({"cover"}), frozenset({"cover"})),

@@ -1264,7 +1264,8 @@ _L3_VERBI = {
     "close_cover": "chiudere", "stop_cover": "fermare", "set_cover_position": "muovere",
     "set_cover_tilt_position": "inclinare", "open_cover_tilt": "aprire", "close_cover_tilt": "chiudere",
     "press": "attivare", "turn_on": "attivare", "turn_off": "disattivare", "toggle": "commutare",
-    "alarm_arm_away": "inserire", "alarm_arm_home": "inserire", "alarm_arm_night": "inserire",
+    "alarm_arm_away": "inserire {d} in totale", "alarm_arm_home": "inserire {d} in parziale",
+    "alarm_arm_night": "inserire {d} in modalità notte",
     "alarm_disarm": "disinserire",
 }
 
@@ -1296,6 +1297,8 @@ def _risposta_conferma(text: str) -> Optional[str]:
 
 def _frase_conferma_l3(action: str, description: str) -> str:
     verbo = _L3_VERBI.get(str(action or ""), "eseguire il comando su")
+    if "{d}" in verbo:
+        return f"Per sicurezza: confermi di {verbo.format(d=description)}?"
     return f"Per sicurezza: confermi di {verbo} {description}?"
 
 
@@ -6021,6 +6024,7 @@ _ENERGY_METER = {"wagmi": "sensor.impianti_meter_principale_casa_energia"}
 # None = default quando la stanza non è indicata o non ha un player.
 # Mappa player + resolver condivisi con tools_api (Fase 2)
 from music import MUSIC_PLAYERS as _MUSIC_PLAYERS, resolve_music_player as _resolve_music_player
+import funzioni_casa
 from scenario_watcher import watch_scenario_run, scenario_error_sweep_loop
 
 _MUSIC_MEDIA_TYPES = {"artist", "album", "track", "playlist", "radio"}
@@ -6246,6 +6250,13 @@ def _map_action_for_domain(base_action: str, entity_domain: str) -> str:
         return {"turn_on": "unlock", "turn_off": "lock",
                 "open": "unlock", "close": "lock", "press": "unlock",
                 "toggle": "toggle"}.get(base_action, base_action)
+    if entity_domain == "vacuum":
+        return {"turn_on": "start", "toggle": "start", "press": "start", "open": "start",
+                "turn_off": "return_to_base", "close": "return_to_base"}.get(base_action, base_action)
+    if entity_domain == "alarm_control_panel":
+        return {"turn_on": "alarm_arm_away", "press": "alarm_arm_away", "lock": "alarm_arm_away",
+                "close": "alarm_arm_away", "turn_off": "alarm_disarm", "unlock": "alarm_disarm",
+                "open": "alarm_disarm"}.get(base_action, base_action)
     if entity_domain == "button":
         return "press"  # i button si premono e basta
     if entity_domain == "script":
@@ -6257,6 +6268,96 @@ def _map_action_for_domain(base_action: str, entity_domain: str) -> str:
     # press/open → turn_on, close → turn_off
     return {"press": "turn_on", "open": "turn_on", "close": "turn_off"}.get(
         base_action, base_action)
+
+
+def _comando_deterministico(text: str) -> Optional[dict]:
+    """Antifurto e telecomando della TV: vocabolari chiusi, decisi da regole (funzioni_casa).
+
+    L'antifurto non va lasciato a un modello: "allarme" e' anche il nome delle telecamere
+    EZVIZ e della sveglia, e l'azione (inserire o disinserire) non si tira a indovinare.
+    Il bersaglio (la centrale, la TV della stanza) si sceglie dopo, nella casa giusta."""
+    azione = funzioni_casa.comando_antifurto(text)
+    if azione:
+        return {"intent": "HOME_CONTROL", "confidence": 0.99, "interim_response": "",
+                "payload": {"domain": "alarm_control_panel", "action": azione,
+                            "entity": "antifurto", "device": "antifurto", "_antifurto": True},
+                "_via": "regola"}
+    tasti = funzioni_casa.tasti_telecomando(text)
+    if tasti:
+        return {"intent": "HOME_CONTROL", "confidence": 0.99, "interim_response": "",
+                "payload": {"domain": "remote", "action": "send_command", "entity": "tv",
+                            "device": "tv", "_tasti": tasti},
+                "_via": "regola"}
+    return None
+
+
+def _bersaglio_antifurto(location_id: str) -> dict:
+    """La centrale antifurto della casa: fra i pannelli quello della centrale (Ksenia/BTicino),
+    non le telecamere EZVIZ o Blink."""
+    from database import get_entities_by_type
+    pannelli = [p for p in get_entities_by_type(location_id, "alarm_control_panel") if p.get("entity_id")]
+    def _peso(p):
+        blob = f"{p['entity_id']} {p.get('name') or ''}".lower()
+        if re.search(r"ezviz|blink|nvr|camer", blob):
+            return 2
+        return 0 if re.search(r"antifurto|centrale|bt_4200|bticino|ksenia|lares", blob) else 1
+    pannelli.sort(key=_peso)
+    if not pannelli or _peso(pannelli[0]) == 2:
+        return {"mode": "single", "entity_ids": [], "description": "l'antifurto", "match_type": "regola"}
+    return {"mode": "single", "entity_ids": [pannelli[0]["entity_id"]],
+            "description": "l'antifurto", "match_type": "regola"}
+
+
+def _bersaglio_tv(location_id: str, text: str, room_hint: Optional[str]) -> dict:
+    """Il telecomando (remote.*) della TV nominata o della stanza del microfono."""
+    import router_model as _rm_tv
+    from database import get_entities_by_type
+    remoti = [r for r in get_entities_by_type(location_id, "remote") if r.get("entity_id")]
+    if not remoti:
+        return {"mode": "single", "entity_ids": [], "description": "il telecomando della TV"}
+    try:
+        scopes = _rm_tv.carica_bersagli(location_id).scopes
+    except Exception:
+        scopes = []
+    # la stanza nominata vince su quella del microfono: prima fra le stanze dei telecomandi
+    # (non sono nel vocabolario dei bersagli), poi fra quelle della casa
+    _tl = f" {text.lower()} "
+    stanza = next((r.get("room") for r in remoti
+                   if r.get("room") and re.search(rf"\b{re.escape(r['room'].lower())}\b", _tl)), None) \
+        or _rm_tv.stanza_nel_testo(text, scopes) \
+        or (room_hint if room_hint not in (None, "Unknown") else None)
+    if stanza:
+        s = stanza.lower()
+        nella = [r for r in remoti if (r.get("room") or "").lower() == s] \
+            or [r for r in remoti if s in (r.get("room") or "").lower() or (r.get("room") or "").lower() in s]
+        if nella:
+            r = nella[0]
+            return {"mode": "single", "entity_ids": [r["entity_id"]], "room": r.get("room"),
+                    "description": f"la TV {r.get('room')}", "match_type": "regola"}
+    if len(remoti) == 1:
+        r = remoti[0]
+        return {"mode": "single", "entity_ids": [r["entity_id"]], "room": r.get("room"),
+                "description": f"la TV {r.get('room')}", "match_type": "regola"}
+    stanze = sorted({r.get("room") for r in remoti if r.get("room")})
+    return {"mode": "clarify", "entity_ids": [r["entity_id"] for r in remoti],
+            "clarify_message": "Su quale TV? " + ", ".join(stanze) + "?"}
+
+
+async def _tv_spenta(location_id: str, remote_id: str, stanza: Optional[str]) -> bool:
+    """I tasti arrivano solo a TV accesa (il websocket Samsung esiste solo da accesa)."""
+    st = await multi_ha.get_state(location_id, remote_id)
+    if (st or {}).get("state") in ("off", "unavailable"):
+        return True
+    if (st or {}).get("state") == "on":
+        return False
+    # samsungtv_smart: il remote e' sempre "unknown", fa fede il media_player della TV
+    from database import get_entities_by_type
+    for mp in get_entities_by_type(location_id, "media_player"):
+        if (mp.get("room") or "") == (stanza or "") and re.search(r"\btv\b", (mp.get("name") or "").lower()) \
+                and "dlna" not in (mp.get("entity_id") or "") and "chromecast" not in (mp.get("name") or "").lower():
+            mst = await multi_ha.get_state(location_id, mp["entity_id"])
+            return (mst or {}).get("state") in ("off", "unavailable", "standby")
+    return False
 
 
 def _risolvi_coreferenza(text: str, speaker_id: Optional[int], location: str) -> Optional[dict]:
@@ -6512,6 +6613,8 @@ async def process_jarvis_logic(text: str, context: dict):
     # dato che ha in memoria, e con lo STT rovinato spesso non lo riscopre.
     router_data = _risolvi_coreferenza(text, speaker_id, location)
     if router_data is None:
+        router_data = _comando_deterministico(text)
+    if router_data is None:
         router_data = await get_routing(text, router_context)
     admin_metrics.record_routing((time.time() - routing_start) * 1000)
 
@@ -6732,6 +6835,13 @@ async def process_jarvis_logic(text: str, context: dict):
             "press",
             # forme corte che il 7B emette spesso (normalizzate per dominio dopo)
             "open", "close", "stop",
+            # funzioni oltre on/off (funzioni_casa): clima, deumidificatore, robot,
+            # lame, antifurto, telecomando
+            "set_preset_mode", "set_fan_mode", "set_humidity", "set_mode",
+            "start", "pause", "return_to_base", "locate",
+            "set_cover_tilt_position", "open_cover_tilt", "close_cover_tilt",
+            "alarm_arm_away", "alarm_arm_home", "alarm_arm_night", "alarm_disarm",
+            "send_command",
         }
         _query_patterns = {"quali ", "quante ", "quanti ", "che stato ", "sono acces",
                            "è acces", "sono spen", "è spen", "cosa c'è ", "cosa ce ",
@@ -6776,14 +6886,18 @@ async def process_jarvis_logic(text: str, context: dict):
         # Fallback: se Qwen non ha estratto parametri, prova a estrarli dal testo utente
         # Solo per azioni che accettano parametri (non turn_off, close, lock, etc.)
         _no_param_actions = {"turn_off", "close_cover", "lock", "media_stop", "media_pause"}
-        if not ha_params and action not in _no_param_actions:
+        _regola = bool(payload.get("_tasti") or payload.get("_antifurto"))
+        if not ha_params and action not in _no_param_actions and not _regola:
             ha_params = _extract_params_from_text(text)
             if ha_params:
                 logger.info(f"Params extracted from user text: {ha_params}")
 
         # Fix Qwen: se parametri contengono colore/brightness → forza light + turn_on
         _light_hint_keys = {"color", "colour", "colore", "rgb_color", "brightness", "brightness_pct", "color_temp_kelvin"}
-        if ha_params and any(k in ha_params for k in _light_hint_keys):
+        # "il deumidificatore al 50%", "l'umidita' al 55%": la percentuale non e' una luminosita'
+        _non_luce = re.search(r"deumidific|umidit|tapparell|\blame\b|lamell|robot|roomba|braava|"
+                              r"aspirapolvere|clima|termostat|temperatur|volume|ventol", text.lower())
+        if ha_params and any(k in ha_params for k in _light_hint_keys) and not _non_luce and not _regola:
             if domain_raw != "light":
                 logger.info(f"Domain fix: '{domain_raw}' → 'light' (params contain light attributes)")
                 domain_raw = "light"
@@ -6795,7 +6909,7 @@ async def process_jarvis_logic(text: str, context: dict):
         VALID_DOMAINS = {"light", "switch", "cover", "climate", "lock", "fan",
                          "media_player", "sensor", "binary_sensor", "camera",
                          "automation", "scene", "script", "input_boolean",
-                         "button", "vacuum"}
+                         "button", "vacuum", "humidifier", "alarm_control_panel", "remote"}
         if domain_raw is None:
             domain = None
         elif isinstance(domain_raw, list):
@@ -6877,10 +6991,24 @@ async def process_jarvis_logic(text: str, context: dict):
         # Entity resolution: singola entity, stanza, zona, piano o "tutto"
         # Passa il testo originale dell'utente per estrazione diretta (più affidabile di entity Qwen)
         room_hint = context.get("room")
-        target = _resolve_home_control_target(
-            target_location, domain, entity, room_hint, user_text=text,
-            target_kind=_target_kind
-        )
+        _frase_fc = None  # risposta parlata delle funzioni oltre on/off
+        if payload.get("_antifurto"):
+            target = _bersaglio_antifurto(target_location)
+        elif payload.get("_tasti"):
+            target = _bersaglio_tv(target_location, text, room_hint)
+            ha_params = {"command": list(payload["_tasti"]), "delay_secs": 0.4}
+            _frase_fc = "Fatto."
+            if target["mode"] == "single" and target.get("entity_ids") \
+                    and await _tv_spenta(target_location, target["entity_ids"][0], target.get("room")):
+                response = f"{target['description'][0].upper()}{target['description'][1:]} è spenta: prima accendila."
+                save_chat_message("assistant", response, "JARVIS", None, "Jarvis")
+                await deliver_final_response(response, context, sound_type="negative")
+                return
+        else:
+            target = _resolve_home_control_target(
+                target_location, domain, entity, room_hint, user_text=text,
+                target_kind=_target_kind
+            )
 
         # ── CLARIFICATION: ambiguous entity → ask user to specify ──
         if target["mode"] == "clarify":
@@ -6933,6 +7061,35 @@ async def process_jarvis_logic(text: str, context: dict):
             save_chat_message("assistant", response, "JARVIS", None, "Jarvis")
             await deliver_final_response(response, context, sound_type="negative")
             return
+
+        # Funzioni oltre on/off (funzioni_casa): azione e parametri definitivi dal testo e
+        # dagli attributi reali, PRIMA del controllo di sicurezza, cosi' livelli e conferma
+        # vedono l'azione vera (inserire l'antifurto, inclinare le lame).
+        _senza = funzioni_casa.escludi_non_nominati(text, target["entity_ids"])
+        if _senza != target["entity_ids"]:
+            logger.info(f"funzioni_casa: fuori dal comando di massa {sorted(set(target['entity_ids']) - set(_senza))}")
+            target = {**target, "entity_ids": _senza, "mode": "single" if len(_senza) == 1 else "bulk"}
+            if not _senza:
+                response = "Non ho trovato niente da comandare."
+                save_chat_message("assistant", response, "JARVIS", None, "Jarvis")
+                await deliver_final_response(response, context, sound_type="negative")
+                return
+        _fc_ids = [e for e in target["entity_ids"] if e.split(".")[0] in funzioni_casa.DOMINI]
+        if _fc_ids:
+            try:
+                _fc_stati = await multi_ha.get_states_bulk(target_location, _fc_ids) or {}
+            except Exception as _e:
+                logger.warning(f"funzioni_casa: stati non letti ({_e}), raffino senza attributi")
+                _fc_stati = {}
+            _raff = funzioni_casa.raffina(text, action, target["entity_ids"], _fc_stati, ha_params)
+            if _raff:
+                logger.info(f"funzioni_casa: {action} → {_raff.azione} {_raff.parametri} su {_raff.entity_ids}")
+                action = _raff.azione
+                ha_params = dict(_raff.parametri)  # sostituiti, non mescolati (vedi raffina)
+                if _raff.entity_ids and set(_raff.entity_ids) != set(target["entity_ids"]):
+                    target = {**target, "entity_ids": list(_raff.entity_ids),
+                              "mode": "single" if len(_raff.entity_ids) == 1 else "bulk"}
+                _frase_fc = _raff.frase or _frase_fc
 
         # L1-L4 security check over EVERY target entity. A bulk or a wildcard ("apri tutto") mixes
         # domains: checking only the first one let a light carry the gate button, the locks and the
@@ -7108,8 +7265,12 @@ async def process_jarvis_logic(text: str, context: dict):
                 # Whitelist parametri validi per dominio
                 VALID_PARAMS = {
                     "light": {"brightness", "color_temp_kelvin", "rgb_color", "transition"},
-                    "climate": {"temperature", "hvac_mode"},
-                    "cover": {"position"},
+                    "climate": {"temperature", "hvac_mode", "preset_mode", "fan_mode", "humidity",
+                                "target_temp_low", "target_temp_high"},
+                    "cover": {"position", "tilt_position"},
+                    "humidifier": {"humidity", "mode"},
+                    "vacuum": {"fan_speed"},
+                    "remote": {"command", "delay_secs"},
                     "media_player": {"volume_level", "is_volume_muted", "media_content_id",
                                      "media_content_type", "source"},
                     "fan": {"percentage", "preset_mode"},
@@ -7131,6 +7292,7 @@ async def process_jarvis_logic(text: str, context: dict):
             _STATEFUL_DOMAINS = {
                 "light", "switch", "fan", "climate", "cover", "lock",
                 "media_player", "humidifier", "water_heater", "vacuum", "valve",
+                "alarm_control_panel",
             }
 
             def _is_offline(st) -> bool:
@@ -7185,6 +7347,34 @@ async def process_jarvis_logic(text: str, context: dict):
                 errors = []
                 for grp_domain, grp_ids in domain_groups.items():
                     grp_action = _map_action_for_domain(action, grp_domain)
+                    # funzioni_casa: chiamate per entita' (setpoint Setecna, lame, centrale)
+                    _gc, _gestito = [], False
+                    if grp_domain in funzioni_casa.DOMINI:
+                        _gestito = True
+                        for _eid in grp_ids:
+                            _c = funzioni_casa.chiamate(grp_domain, grp_action, _eid,
+                                                         ((_states.get(_eid) or {}).get("attributes") or {}),
+                                                         ha_params)
+                            if _c is None:
+                                _gestito = False
+                                break
+                            _gc += _c
+                    if _gestito and not _gc:
+                        total_fail += len(grp_ids)
+                        errors.append(f"{grp_domain}: comando non supportato")
+                        continue
+                    if _gestito:
+                        _g_ok = True
+                        for _d, _s, _data in funzioni_casa.deduplica(_gc):
+                            _ok, _e = await call_hass_service(target_location, _d, _s, _data)
+                            if not _ok:
+                                _g_ok = False
+                                errors.append(f"{_d}.{_s}: {_e}")
+                        if _g_ok:
+                            total_ok += len(grp_ids)
+                        else:
+                            total_fail += len(grp_ids)
+                        continue
                     # Passa parametri anche per bulk (es: brightness per tutte le luci)
                     grp_params = _sanitize_ha_params(_normalize_ha_params(ha_params), grp_domain) or None
                     grp_success, grp_err = await call_hass_service_bulk(
@@ -7243,8 +7433,21 @@ async def process_jarvis_logic(text: str, context: dict):
                         f"{mapped_action} NON inviato"
                     )
                 else:
-                    logger.info(f"HOME_CONTROL call: {eid_domain}.{mapped_action} service_data={service_data}")
-                    success, err = await call_hass_service(target_location, eid_domain, mapped_action, service_data)
+                    _attrs_fc = ((_st or {}).get("attributes") or {}) if eid_domain in _STATEFUL_DOMAINS else {}
+                    _calls = funzioni_casa.chiamate(eid_domain, mapped_action, entity_id, _attrs_fc, ha_params)
+                    if _calls == []:
+                        success, err = False, "questo dispositivo non supporta il comando"
+                    elif _calls:
+                        success, err = True, None
+                        for _d, _s, _data in funzioni_casa.deduplica(_calls):
+                            logger.info(f"HOME_CONTROL call (funzioni_casa): {_d}.{_s} {_data}")
+                            _ok, _e = await call_hass_service(target_location, _d, _s, _data)
+                            if not _ok:
+                                success, err = False, _e
+                                break
+                    else:
+                        logger.info(f"HOME_CONTROL call: {eid_domain}.{mapped_action} service_data={service_data}")
+                        success, err = await call_hass_service(target_location, eid_domain, mapped_action, service_data)
                 entity_desc = target["description"]
                 # scenari avviati a voce: watcher per l'annuncio differito degli errori
                 if success and eid_domain == "script" and mapped_action == "turn_on":
@@ -7335,7 +7538,9 @@ async def process_jarvis_logic(text: str, context: dict):
                 }.get(action, action)
                 # Usa response del router se disponibile (più naturale)
                 router_response = router_data.get("response", "")
-                if router_response and ha_params:
+                if _frase_fc:
+                    response = _frase_fc
+                elif router_response and ha_params:
                     response = router_response
                 elif target["mode"] == "bulk" and len(target["entity_ids"]) > 1:
                     response = f"Fatto! Ho {action_verb} {target['description']}."
