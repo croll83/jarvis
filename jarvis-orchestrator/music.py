@@ -1,16 +1,17 @@
 """Mappa stanza → player musicale e resolver, condivisi tra il fast-path del
 router (main.py) e i tool per l'AI agent (tools_api.py).
 
-Soundbar salotto = player MASS nativo; le altre stanze sono Echo esposti in HA
+Soundbar salotto = player MASS nativo (media_player.soundbar_salotto_2 dal 12/11/2026:
+MA lo ha ricreato e il _5 non esiste piu'); le altre stanze sono Echo esposti in HA
 dal provider alexa di Music Assistant; "ovunque" è il gruppo che suona in tutta
 la casa.
 """
 
 MUSIC_PLAYERS = {
     "wagmi": {
-        "salotto": "media_player.soundbar_salotto_5",
-        "soggiorno": "media_player.soundbar_salotto_5",
-        "zona giorno": "media_player.soundbar_salotto_5",
+        "salotto": "media_player.soundbar_salotto_2",
+        "soggiorno": "media_player.soundbar_salotto_2",
+        "zona giorno": "media_player.soundbar_salotto_2",
         "ufficio": "media_player.echo_ufficio_2",
         "cameretta": "media_player.echo_cameretta_2",
         "camera": "media_player.echo_camera_2",
@@ -18,7 +19,7 @@ MUSIC_PLAYERS = {
         "ovunque": "media_player.ovunque_2",
         "tutta la casa": "media_player.ovunque_2",
         "casa": "media_player.ovunque_2",
-        None: "media_player.soundbar_salotto_5",
+        None: "media_player.soundbar_salotto_2",
     },
     # Albani mancava del tutto: resolve_music_player("albani20", ...) tornava
     # (None, "") per QUALSIASI stanza, quindi la musica non partiva mai.
