@@ -75,6 +75,8 @@ ENTITY_LEVEL_OVERRIDES: Dict[str, SecurityLevel] = {
     # mentre piove fa danni, quindi conferma anche se il dominio cover/button e' piu' basso.
     "cover.lame": SecurityLevel.L3_PROTECTED,  # lame Veranda e Pergotenda (cover.lame, lame_destro/sinistro)
     "script.lamelle_": SecurityLevel.L3_PROTECTED,  # script che inclinano le lame (Wagmi)
+    # inserisce/disinserisce la centrale col PIN tenuto in HA (funzioni_casa)
+    "script.jarvis_antifurto": SecurityLevel.L3_PROTECTED,
     "button.tapparella_": SecurityLevel.L3_PROTECTED,  # "livello predefinito" Cherubini (Wagmi)
     # Esclusione zone dell'antifurto: nascoste dal router, ma escluderne una apre un buco.
     "switch.impianti_antifurto_bticino_": SecurityLevel.L3_PROTECTED,

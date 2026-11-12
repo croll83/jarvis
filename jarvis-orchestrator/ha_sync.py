@@ -57,6 +57,8 @@ SUPPORTED_DOMAINS = [
     "lock",
     "fan",
     "vacuum",
+    "humidifier",
+    "remote",
     "sensor",
     "binary_sensor",
     "alarm_control_panel",
@@ -507,6 +509,10 @@ def _default_visible(entity: HAEntity) -> bool:
     """
     blob = f"{entity.entity_id} {entity.friendly_name}".lower()
     if entity.hidden_default:
+        return False
+    if entity.domain == "remote" or entity.entity_id.startswith("script.jarvis_"):
+        # telecomandi: li usa il comando "canale successivo" per stanza, non il vocabolario;
+        # script.jarvis_*: servizi per l'orchestrator (es. antifurto col PIN), non comandi
         return False
     if entity.domain == "media_player" and entity.platform == "music_assistant":
         # Mirror di Music Assistant (echo_*_2, soundbar_salotto_2...): il device a voce e'
