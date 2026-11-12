@@ -151,6 +151,13 @@ class HASync(unittest.TestCase):
         self.assertIn("light.lampada_sala", v)
 
 
+    def test_music_assistant_mirrors_enter_hidden(self):
+        states, (areas, reg, devs) = _ha(extra_states=[_state("media_player.echo_ufficio_2", "Echo Ufficio MA")])
+        reg["media_player.echo_ufficio_2"]["platform"] = "music_assistant"
+        _sync(states, (areas, reg, devs), replace_all=True)
+        self.assertEqual(_vis()["media_player.echo_ufficio_2"], 0)
+
+
 class Levels(unittest.TestCase):
     def test_dangerous_covers_need_l3(self):
         for eid in ("cover.lame", "cover.lame_destro", "script.lamelle_45",

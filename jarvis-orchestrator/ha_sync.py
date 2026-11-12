@@ -508,6 +508,10 @@ def _default_visible(entity: HAEntity) -> bool:
     blob = f"{entity.entity_id} {entity.friendly_name}".lower()
     if entity.hidden_default:
         return False
+    if entity.domain == "media_player" and entity.platform == "music_assistant":
+        # Mirror di Music Assistant (echo_*_2, soundbar_salotto_2...): il device a voce e'
+        # gia' l'entita' alexa/bose; la musica li usa per conto suo (music.MUSIC_PLAYERS).
+        return False
     if entity.domain == "media_player" and (entity.platform in _CAST_SUFFIX or _CAST_RE.search(blob)):
         # DLNA/Chromecast: doppioni dello stesso TV o soundbar. A voce si comanda l'entita'
         # principale; le proiezioni li trovano lo stesso (media_cast legge anche le nascoste).
