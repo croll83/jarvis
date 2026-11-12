@@ -378,6 +378,18 @@ class Regole(unittest.TestCase):
         self.assertEqual(f.calls, [("cover", "set_cover_tilt_position",
                                     {"entity_id": "cover.lame", "tilt_position": 66})])
 
+    def test_room_beats_a_name_that_contains_it(self):
+        righe = [{"entity_id": "climate.a", "name": "Camera", "room": "Camera"},
+                 {"entity_id": "climate.b", "name": "Bagno Camera", "room": "Bagno Camera"},
+                 {"entity_id": "climate.inverpac", "name": "Inverpac Wagmi Pool Pompa di Calore Piscina",
+                  "room": "Impianti"}]
+        self.assertEqual(fc.scegli_bersaglio("climate", "umidità della camera al 55%", righe, None)["entity_ids"],
+                         ["climate.a"])
+        self.assertEqual(fc.scegli_bersaglio("climate", "metti la piscina in modalità silenziosa", righe,
+                                             None)["entity_ids"], ["climate.inverpac"])
+        self.assertEqual(fc.dominio_nominato("metti la piscina in modalità silenziosa"), "climate")
+        self.assertIsNone(fc.dominio_nominato("metti la tv in modalità silenziosa"))
+
     def test_questions_stay_with_the_router(self):
         self.assertIsNone(main._comando_deterministico("il roomba ha finito di pulire?"))
         self.assertIsNone(main._comando_deterministico("il deumidificatore è acceso?"))

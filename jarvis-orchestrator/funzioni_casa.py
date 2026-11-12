@@ -351,6 +351,11 @@ def dominio_nominato(testo: str) -> Optional[str]:
         return "vacuum"
     if re.search(r"\bumidit\w*", t) and _numero_percento(t) is not None:
         return "climate"
+    # un preset del clima ("la piscina in modalita' silenziosa", "il salotto in comfort"),
+    # purche' la frase non nomini un altro apparecchio ("la tv in modalita' silenziosa")
+    if any(rx.search(t) for rx, _ in _PRESET_PAROLE[:5]) and not re.search(
+            r"\b(?:tv|tele\w*|luc[ei]|lampad\w*|tapparell\w*|echo|alexa|musica|soundbar|telefono)\b", t):
+        return "climate"
     return None
 
 
@@ -374,10 +379,13 @@ def scegli_bersaglio(dominio: str, testo: str, righe: List[dict], stanza_mic: Op
     generiche = {"lame", "lamelle", "wagmi", "robot", "deumidificatore", "comfee", "jet", "tv"}
     def parole(nome):
         return {w for w in re.findall(r"[a-zà-ú]{4,}", (nome or "").lower()) if w not in generiche}
-    per_nome = [r for r in righe if parole(r.get("name")) & set(re.findall(r"[a-zà-ú]{4,}", t))]
     per_stanza = [r for r in righe if r.get("room") and re.search(rf"\b{re.escape(r['room'].lower())}\b", t)]
+    # nei nomi contano le parole proprie ("Filippo", "Piscina"), non quelle delle stanze:
+    # "umidita' della camera" non deve prendere anche "Bagno Camera"
+    stanze = {w for r in righe for w in re.findall(r"[a-zà-ú]{4,}", (r.get("room") or "").lower())}
+    per_nome = [r for r in righe if (parole(r.get("name")) - stanze) & set(re.findall(r"[a-zà-ú]{4,}", t))]
     del_mic = [r for r in righe if stanza_mic and (r.get("room") or "").lower() == stanza_mic.lower()]
-    for scelte in (per_nome, per_stanza, del_mic, righe if len(righe) == 1 else []):
+    for scelte in (per_stanza, per_nome, del_mic, righe if len(righe) == 1 else []):
         if scelte:
             return {"entity_ids": [r["entity_id"] for r in scelte],
                     "description": scelte[0].get("name") if len(scelte) == 1 else f"{len(scelte)} dispositivi"}
