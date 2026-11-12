@@ -2962,6 +2962,10 @@ def discover_entities_for_voice(
         domain: Dominio opzionale per filtrare (es. "light", "cover")
         visible_only: solo le entita' visibili (quelle comandabili a voce)
 
+    I media_player nascosti non entrano mai: sono doppioni (DLNA, Chromecast, mirror di
+    Music Assistant) tenuti in mappa per le proiezioni, e in "spegni tutto in camera"
+    renderebbero fallita la chiamata (il DLNA non ha turn_off).
+
     Returns:
         Lista di dict con entity_id, entity_name, room, match_type (lo scope
         anche con area e zone)
@@ -2977,6 +2981,7 @@ def discover_entities_for_voice(
             SELECT entity_id, entity_name, entity_type, room, area, zone
             FROM entity_maps
             WHERE location_id = ? AND entity_id IS NOT NULL
+              AND NOT (entity_type = 'media_player' AND COALESCE(visible,1) = 0)
         """
         params: list = [location_id]
         if domain:
@@ -2999,6 +3004,7 @@ def discover_entities_for_voice(
         FROM entity_maps
         WHERE location_id = ? AND entity_id IS NOT NULL
           AND (LOWER(room) LIKE ? OR LOWER(area) LIKE ? OR LOWER(zone) LIKE ?)
+          AND NOT (entity_type = 'media_player' AND COALESCE(visible,1) = 0)
     """
     params = [location_id, f"%{target_lower}%", f"%{target_lower}%", f"%{target_lower}%"]
     if domain:

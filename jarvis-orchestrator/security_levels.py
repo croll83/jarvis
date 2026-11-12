@@ -73,7 +73,8 @@ ENTITY_LEVEL_OVERRIDES: Dict[str, SecurityLevel] = {
     "button.bticino_hometouch_unlock": SecurityLevel.L3_PROTECTED,  # Pedonale/Carrabile
     # Decisi da Marco il 12/11/2026: muovere per errore una tapparella o aprire le lame
     # mentre piove fa danni, quindi conferma anche se il dominio cover/button e' piu' basso.
-    "cover.lame": SecurityLevel.L3_PROTECTED,  # lame bioclimatiche della Veranda (Wagmi)
+    "cover.lame": SecurityLevel.L3_PROTECTED,  # lame Veranda e Pergotenda (cover.lame, lame_destro/sinistro)
+    "script.lamelle_": SecurityLevel.L3_PROTECTED,  # script che inclinano le lame (Wagmi)
     "button.tapparella_": SecurityLevel.L3_PROTECTED,  # "livello predefinito" Cherubini (Wagmi)
     # Esclusione zone dell'antifurto: nascoste dal router, ma escluderne una apre un buco.
     "switch.impianti_antifurto_bticino_": SecurityLevel.L3_PROTECTED,

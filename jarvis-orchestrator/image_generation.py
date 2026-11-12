@@ -338,6 +338,10 @@ def extract_tv_from_room(room: str, location_id: str = None) -> Optional[str]:
     """
     Estrae entity_id della TV da una stanza usando l'entity map.
 
+    Stesso resolver di /api/tools/media_cast (DLNA prima, poi il TV): prima l'entity_id
+    veniva ricostruito dal nome ("TV Camera DLNA" -> media_player.tv_camera_dlna), e
+    sbagliava appena nome ed entity_id divergevano.
+
     Args:
         room: Nome della stanza (es: "soggiorno", "camera")
         location_id: ID della location
@@ -345,35 +349,9 @@ def extract_tv_from_room(room: str, location_id: str = None) -> Optional[str]:
     Returns:
         Entity ID della TV o None se non trovata
     """
-    from database import get_entities_by_type
-
-    try:
-        media_players = get_entities_by_type(location_id, "media_player")
-
-        room_lower = room.lower()
-
-        for mp in media_players:
-            mp_room = mp.get("room", "").lower()
-            mp_name = mp.get("name", "").lower()
-
-            # Match per room
-            if room_lower in mp_room or mp_room in room_lower:
-                # Preferisci TV rispetto a speaker
-                if "tv" in mp_name or "samsung" in mp_name or "lg" in mp_name or "sony" in mp_name:
-                    entity_name = mp["name"].lower().replace(" ", "_")
-                    return f"media_player.{entity_name}"
-
-        # Fallback: cerca qualsiasi media_player nella stanza
-        for mp in media_players:
-            mp_room = mp.get("room", "").lower()
-            if room_lower in mp_room or mp_room in room_lower:
-                entity_name = mp["name"].lower().replace(" ", "_")
-                return f"media_player.{entity_name}"
-
-    except Exception as e:
-        logger.warning(f"Could not find TV for room {room}: {e}")
-
-    return None
+    from media_cast import resolve_tv_entity
+    target = resolve_tv_entity(room=room, location_id=location_id) if room else None
+    return target.entity_id if target else None
 
 
 def parse_image_request(text: str) -> dict:
