@@ -6882,7 +6882,9 @@ async def process_jarvis_logic(text: str, context: dict):
         _has_array_params = any(isinstance(v, list) for v in ha_params.values()) if ha_params else False
         # Detect "verbo + e + verbo" pattern (comandi combinati)
         _domotica_verbs = {"accendi", "spegni", "apri", "chiudi", "alza", "abbassa",
-                           "imposta", "metti", "cambia", "attiva", "disattiva"}
+                           "imposta", "metti", "cambia", "attiva", "disattiva",
+                           # "inserisci l'antifurto e spegni le luci" e' composta: all'agent
+                           "inserisci", "disinserisci", "avvia", "ferma", "inclina"}
         _text_words = text.lower().split()
         _verb_positions = [i for i, w in enumerate(_text_words) if w in _domotica_verbs]
         _has_multi_command = len(_verb_positions) >= 2

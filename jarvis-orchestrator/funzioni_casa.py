@@ -476,7 +476,8 @@ def raffina(testo: str, azione: str, entity_ids: List[str], stati: Dict[str, dic
         # "disattiva il comfort" arriva dal router come turn_off: e' un preset negato, non
         # uno spegnimento; "spegni ..., risparmiamo" invece spegne
         spegni = re.search(r"\bspegn\w*|\bspent\w*", t) or (azione == "turn_off" and not nega)
-        accendi = azione == "turn_on" or re.search(r"\baccend\w*", t)
+        # solo se lo dice il testo: "metti la piscina in silenzioso" non la accende
+        accendi = re.search(r"\baccend\w*", t)
         tutti_preset = sorted({str(p) for e in ids for p in (attrs[e].get("preset_modes") or [])})
         p = None if spegni else preset_dal_testo(testo, tutti_preset)
         if p and nega:
