@@ -389,6 +389,10 @@ class Regole(unittest.TestCase):
                                              None)["entity_ids"], ["climate.inverpac"])
         self.assertEqual(fc.dominio_nominato("metti la piscina in modalità silenziosa"), "climate")
         self.assertIsNone(fc.dominio_nominato("metti la tv in modalità silenziosa"))
+        r = fc.raffina("metti la piscina in modalità silenziosa", "turn_on", ["climate.inverpac"],
+                       {"climate.inverpac": STATI["climate.inverpac"]})
+        self.assertEqual(fc.chiamate("climate", r.azione, "climate.inverpac", INVERPAC, r.parametri),
+                         [("climate", "set_preset_mode", {"entity_id": "climate.inverpac", "preset_mode": "Silent"})])
 
     def test_questions_stay_with_the_router(self):
         self.assertIsNone(main._comando_deterministico("il roomba ha finito di pulire?"))
