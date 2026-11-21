@@ -507,6 +507,23 @@ async def _ensure_relay_for_hello(conn: DeviceConnection, hello_raw: str):
 RELAY_REOPEN_S = 1.0
 
 
+def _apply_saved_threshold(conn: DeviceConnection, msg: dict):
+    """La sensibilita' salvata in admin (voice_devices.wake_word_sensitivity) arriva col
+    config_update che l'orchestrator manda a ogni hello: e' la soglia del modello lato server.
+    Prima la usava solo il push dell'admin al salvataggio, quindi si perdeva a ogni riconnessione
+    o riavvio del server. PCM_WAKE_THRESHOLD, se impostata, resta piu' forte per i pcm_wake."""
+    value = msg.get("wake_word_sensitivity")
+    if value is None or ("pcm_wake" in conn.caps and PCM_WAKE and PCM_WAKE_THRESHOLD is not None):
+        return
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return
+    if 0.1 <= value <= 1.0 and value != conn.wakeword.threshold:
+        conn.wakeword.set_threshold(value)
+        logger.info(f"[{conn.device_id}] Soglia wake dalla configurazione salvata: {value}")
+
+
 def _keep_relay_open(conn: DeviceConnection):
     """NabuVoice in wake del server (pcm_wake): il WS resta aperto per lo stream, quindi niente
     nuovo hello che riapra il relay dopo un turno o una sessione. Senza relay l'orchestrator lo
@@ -566,6 +583,8 @@ async def _connect_relay(conn: DeviceConnection):
                 # welcome a ogni apertura del relay; live_on_wake quando il toggle cambia in
                 # admin (admin_api._apply_live_on_wake). E poi al device come oggi
                 _read_welcome_flags(conn, msg)
+            elif msg_type == "config_update":
+                _apply_saved_threshold(conn, msg)
             elif msg_type in _LIVE_ORCH_MESSAGES:
                 await _handle_live_orch_message(conn, msg_type, msg)
                 return

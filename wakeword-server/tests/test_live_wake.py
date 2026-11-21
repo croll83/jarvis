@@ -1110,3 +1110,13 @@ async def test_relay_not_reopened_for_atoms_or_closed_connections(conn, monkeypa
     await conn.close_relay()
     await asyncio.sleep(0.05)
     assert conn.relay is None
+
+
+async def test_saved_sensitivity_from_config_update_sets_the_server_threshold(conn):
+    # 2026-11-21: the threshold saved in admin was applied only when saved, and lost on reconnect
+    server._apply_saved_threshold(conn, {"type": "config_update", "wake_word_sensitivity": 0.9})
+    assert conn.wakeword.threshold == 0.9
+    server._apply_saved_threshold(conn, {"type": "config_update", "wake_word_sensitivity": "bad"})
+    server._apply_saved_threshold(conn, {"type": "config_update", "wake_word_sensitivity": 5})
+    server._apply_saved_threshold(conn, {"type": "config_update"})
+    assert conn.wakeword.threshold == 0.9
