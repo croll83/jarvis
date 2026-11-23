@@ -230,6 +230,24 @@ JARVIS_APPROVAL_CHAT_ID = os.getenv("JARVIS_APPROVAL_CHAT_ID", "")
 # Example: https://jarvis-pub.mintwork.it/telegram_webhook
 TELEGRAM_WEBHOOK_URL = os.getenv("TELEGRAM_WEBHOOK_URL", "")
 
+# Segreto del webhook: registrato con setWebhook(secret_token=...), Telegram lo rimanda
+# in ogni chiamata nell'header X-Telegram-Bot-Api-Secret-Token e il resto si scarta.
+# Il 23/11/2026 qualcuno da fuori ha mandato finti update al webhook pubblico (messaggi
+# e callback inventati): l'orchestrator si fidava di from.id come se fosse Telegram.
+# Derivato dal token del bot: nessun segreto in piu' da custodire, e senza il token del
+# bot non si calcola. TELEGRAM_WEBHOOK_SECRET lo sostituisce se impostato.
+def _segreto_webhook() -> str:
+    import hashlib
+    import hmac
+    esplicito = os.getenv("TELEGRAM_WEBHOOK_SECRET", "")
+    if esplicito or not JARVIS_APPROVAL_BOT_TOKEN:
+        return esplicito
+    return hmac.new(JARVIS_APPROVAL_BOT_TOKEN.encode(), b"jarvis-telegram-webhook",
+                    hashlib.sha256).hexdigest()
+
+
+TELEGRAM_WEBHOOK_SECRET = _segreto_webhook()
+
 # ===========================================================================
 # ROUTER ENGINE & MODEL
 # ===========================================================================
