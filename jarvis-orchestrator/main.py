@@ -527,9 +527,16 @@ async def _handle_approval_update(update: dict):
     if not callback_query:
         return
 
-    cb_data = callback_query.get("data", "")
+    cb_data = callback_query.get("data", "") or ""
     cb_id = callback_query.get("id", "")
-    logger.info(f"Approval bot callback: {cb_data}")
+    logger.info(f"Approval bot callback: {cb_data!r}")
+
+    # Approvazioni e posizione solo da un utente Telegram collegato a Jarvis: le
+    # approvazioni eseguono azioni L3 (cancelli, antifurto).
+    _tg_cb = (callback_query.get("from") or {}).get("id")
+    if not (_tg_cb and get_user_by_telegram_id(_tg_cb)):
+        logger.warning(f"Approval bot callback da tg_id={_tg_cb} non collegato: ignorato")
+        return
 
     # Answer the callback to remove the loading spinner
     await _tg_bot_api("answerCallbackQuery", {"callback_query_id": cb_id})
@@ -636,7 +643,10 @@ async def _handle_approval_update(update: dict):
                         "text": original_text + f"\n\n→ ❌ Fallita: {err}"
                     })
         else:
-            await send_telegram(f"⚠️ Azione `{action_id}` scaduta o non trovata.")
+            # l'id si ripete solo se ha la forma di un nostro id: mai testo altrui in chat
+            _id_ok = bool(re.fullmatch(r"[0-9a-f]{8}", action_id or ""))
+            await send_telegram(f"⚠️ Azione `{action_id}` scaduta o non trovata."
+                                if _id_ok else "⚠️ Azione scaduta o non trovata.")
         return
 
     if action_type == "reject" and slug:
@@ -708,7 +718,9 @@ async def approval_bot_setup():
         result = await _tg_bot_api("setWebhook", {
             "url": webhook_url,
             "allowed_updates": ["callback_query", "message"],
-            "drop_pending_updates": False
+            "drop_pending_updates": False,
+            # senza questo chiunque raggiunga l'URL pubblico manda update finti (23/11/2026)
+            "secret_token": config.TELEGRAM_WEBHOOK_SECRET,
         })
         if result.get("ok"):
             logger.info(f"✅ Telegram webhook registered: {webhook_url}")
@@ -3533,6 +3545,17 @@ async def telegram_webhook(request: Request):
     This is the unified handler for ALL Telegram approval bot interactions.
     Telegram sends POST with a single Update object.
     """
+    # Solo Telegram conosce il segreto registrato con setWebhook: tutto il resto e'
+    # qualcuno che si spaccia per Telegram (from.id inventato = comandi a nome di Marco).
+    import hmac as _hmac
+    _got = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+    if not config.TELEGRAM_WEBHOOK_SECRET or not _hmac.compare_digest(_got, config.TELEGRAM_WEBHOOK_SECRET):
+        _ip = (request.headers.get("cf-connecting-ip") or request.headers.get("x-real-ip")
+               or (request.client.host if request.client else "?"))
+        logger.warning(f"Telegram webhook: richiesta senza segreto valido da {_ip}, scartata")
+        log_event("SECURITY", f"Telegram webhook: update senza segreto da {_ip}, scartato")
+        return JSONResponse(status_code=403, content={"status": "forbidden"})
+
     try:
         update = await request.json()
     except Exception:
