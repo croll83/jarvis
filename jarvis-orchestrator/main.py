@@ -3316,7 +3316,11 @@ def _agent_hint_for_route(intent: Optional[str], conf: float, text: str,
     its voice branches do (AI_AGENT, VERIFY_WITH_AI_AGENT, IMAGE_GENERATION, low confidence),
     in the same order. None when that turn would not go to the AI Agent (SET_LOCATION, RETRY,
     simple chat, HOME_CONTROL between conf_low and conf_high); "" when it goes without a hint
-    (the [VOICE_SESSION] block says 'unknown')."""
+    (the [VOICE_SESSION] block says 'unknown').
+
+    "verify" does not look at the memory: the voice turn answers "Non ricordo..." by itself when
+    there is no previous answer, and otherwise sends Hermes a rewritten "Verifica questa
+    risposta: ..." text. The caller already has the conversation, so it gets the hint only."""
     if intent == "SET_LOCATION":
         return None
     if intent == "AI_AGENT":
@@ -3350,7 +3354,8 @@ async def tool_voice_command(req: VoiceCommandRequest, _: None = Depends(verify_
         # the room the session was opened in is where "accendi la luce" goes.
         live = find_hub_session_by_call_id(req.call_id)
         if live is None:
-            return {"handled": False, "not_handled": f"sessione live sconosciuta: {req.call_id}"}
+            return {"handled": False, "not_handled": f"sessione live sconosciuta: {req.call_id}",
+                    "agent_hint": None}
         speaker_ctx = _live_session_speaker_ctx(live)
         if req.speaker and speaker_ctx.get("speaker_identified") \
                 and req.speaker.strip().lower() != str(speaker_ctx.get("speaker_name", "")).lower():
@@ -3362,7 +3367,8 @@ async def tool_voice_command(req: VoiceCommandRequest, _: None = Depends(verify_
     else:
         speaker_ctx = build_speaker_context(None, "voice_live", explicit_speaker=req.speaker)
         if not speaker_ctx.get("speaker_identified"):
-            return {"handled": False, "not_handled": f"utente sconosciuto: {req.speaker}"}
+            return {"handled": False, "not_handled": f"utente sconosciuto: {req.speaker}",
+                    "agent_hint": None}
         location = req.location_id
         if not location:
             user_loc = get_user_location(speaker_ctx["speaker_id"])
@@ -3383,12 +3389,12 @@ async def tool_voice_command(req: VoiceCommandRequest, _: None = Depends(verify_
         # executing is left to finish and reported in_progress.
         task.cancel()
         return {"handled": False, "not_handled": "timeout prima dell'esecuzione",
-                "elapsed_ms": int((time.time() - t0) * 1000)}
+                "agent_hint": None, "elapsed_ms": int((time.time() - t0) * 1000)}
     if task in done and (task.cancelled() or task.exception() is not None):
         err = "cancelled" if task.cancelled() else type(task.exception()).__name__
         logger.error(f"voice_command failed: {err}")
         return {"handled": False, "not_handled": f"errore: {err}",
-                "elapsed_ms": int((time.time() - t0) * 1000)}
+                "agent_hint": None, "elapsed_ms": int((time.time() - t0) * 1000)}
     texts = [r["text"] for r in capture["responses"]]
     result = {
         "handled": bool(texts or capture.get("needs_confirmation"))

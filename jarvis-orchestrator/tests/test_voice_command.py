@@ -91,6 +91,8 @@ class Fakes:
         self._set(main.service_status, "can_do_home_control", lambda *a, **k: True)
         self._set(main.service_status, "get_available_locations", lambda: ["albani20"])
         self._set(main, "get_default_location_id", lambda: "albani20")
+        # The config defaults, whatever confidence_threshold_* the test DB holds
+        self._set(main, "get_confidence_thresholds", lambda: (0.85, 0.50))
         return self
 
     def __exit__(self, *exc):
@@ -141,6 +143,7 @@ class VoiceCommandTest(unittest.TestCase):
             ({"intent": "AI_AGENT", "confidence": 0.95}, "svegliami domani alle 7", "alerts"),
             ({"intent": "AI_AGENT", "confidence": 0.95}, "riassumimi le email di oggi", ""),
             ({"intent": "VERIFY_WITH_AI_AGENT", "confidence": 0.9}, "sei sicuro?", "verify"),
+            ({"intent": "IMAGE_GENERATION", "confidence": 0.9}, "disegnami un gatto", "image_generation"),
             ({"intent": "SIMPLE_CHAT", "confidence": 0.3}, "mah", "low_confidence_SIMPLE_CHAT"),
             # Branches that never reach Hermes in a voice turn: no hint
             ({"intent": "SIMPLE_CHAT", "confidence": 0.9}, "ciao jarvis", None),
@@ -162,6 +165,21 @@ class VoiceCommandTest(unittest.TestCase):
         self.assertEqual(out["not_handled"], "ai_agent:image_generation")
         self.assertEqual(out["agent_hint"], "image_generation")
         self.assertEqual(f.ha_calls, [])
+
+    def test_confident_multi_command_goes_to_hermes_without_hint(self):
+        with Fakes(HOME_L1) as f:
+            out = call("accendi la luce e spegni la tv")
+        self.assertFalse(out["handled"], out)
+        self.assertEqual(out["not_handled"], "ai_agent")
+        self.assertEqual(out["agent_hint"], "")
+        self.assertEqual((f.ha_calls, f.ai_agent), ([], []))
+
+    def test_unknown_speaker_answer_has_the_agent_hint_key(self):
+        req = main.VoiceCommandRequest(text="accendi la luce", speaker="Sconosciuto")
+        out = asyncio.run(main.tool_voice_command(req, None))
+        self.assertFalse(out["handled"])
+        self.assertIn("agent_hint", out)
+        self.assertIsNone(out["agent_hint"])
 
     def test_handled_has_no_agent_hint(self):
         with Fakes(HOME_L1):
