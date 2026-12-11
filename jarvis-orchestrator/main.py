@@ -3041,6 +3041,7 @@ async def forward_to_ai_agent(text: str, context: dict, hint: str = "",
     # already talking to it, and would otherwise get Hermes' answer through a second path.
     if context.get("_capture") is not None:
         context["_capture"]["not_handled"] = f"ai_agent{':' + hint if hint else ''}"
+        context["_capture"]["agent_hint"] = hint
         return None, None
 
     if not config.AI_AGENT_ENABLED:
@@ -3309,6 +3310,29 @@ class VoiceCommandRequest(_BaseModel):
     timeout_s: float = 20.0
 
 
+def _agent_hint_for_route(intent: Optional[str], conf: float, text: str,
+                          conf_low: float) -> Optional[str]:
+    """The hint process_jarvis_logic would pass to the AI Agent for this router decision, as
+    its voice branches do (AI_AGENT, VERIFY_WITH_AI_AGENT, IMAGE_GENERATION, low confidence),
+    in the same order. None when that turn would not go to the AI Agent (SET_LOCATION, RETRY,
+    simple chat, HOME_CONTROL between conf_low and conf_high); "" when it goes without a hint
+    (the [VOICE_SESSION] block says 'unknown')."""
+    if intent == "SET_LOCATION":
+        return None
+    if intent == "AI_AGENT":
+        import router_model as _rm_alerts
+        return "alerts" if _rm_alerts.e_avviso(text) else ""
+    if intent == "VERIFY_WITH_AI_AGENT":
+        return "verify"
+    if intent == "IMAGE_GENERATION":
+        return "image_generation"
+    if intent == "RETRY":
+        return None
+    if conf < conf_low:
+        return f"low_confidence_{intent}"
+    return None
+
+
 @app.post("/api/tools/voice_command")
 async def tool_voice_command(req: VoiceCommandRequest, _: None = Depends(verify_ai_agent_token)):
     """Synchronous home command for the voice-live-hub (Gemini Live calls).
@@ -3317,7 +3341,8 @@ async def tool_voice_command(req: VoiceCommandRequest, _: None = Depends(verify_
     resolution, security levels, scenarios, music) on channel `voice_live`, but returns the
     answer instead of speaking it: the caller says it with its own voice. Only confident
     HOME_CONTROL is handled; anything else comes back `handled: false` and the caller asks
-    Hermes. An L3 action without `confirmed` comes back as `needs_confirmation`, not executed.
+    Hermes, with the `agent_hint` the voice turn would have used. An L3 action without
+    `confirmed` comes back as `needs_confirmation`, not executed.
     """
     room, mic_id = "Unknown", "voice-live-hub"
     if req.call_id:
@@ -3383,6 +3408,10 @@ async def tool_voice_command(req: VoiceCommandRequest, _: None = Depends(verify_
         "location_id": location,
         "elapsed_ms": int((time.time() - t0) * 1000),
     }
+    # Not handled: the hint the voice turn would have given Hermes ("alerts" for a timer,
+    # "low_confidence_<INTENT>", ...), so the caller asks Hermes with it. None if that turn
+    # would not have gone to Hermes, "" if it would have gone without a hint.
+    result["agent_hint"] = None if result["handled"] else capture.get("agent_hint")
     logger.info(f"voice_command {speaker_ctx.get('speaker_name')}"
                 + (f" ({req.call_id}, {room})" if req.call_id else "")
                 + f": {req.text[:60]!r} -> handled={result['handled']} "
@@ -4811,6 +4840,7 @@ async def _handle_ai_agent_voice(text: str, context: dict, hint: str = ""):
     """
     if context.get("_capture") is not None:  # voice_command: see forward_to_ai_agent
         context["_capture"]["not_handled"] = f"ai_agent{':' + hint if hint else ''}"
+        context["_capture"]["agent_hint"] = hint
         return
     context["_user_text"] = text  # Per VirtualMic response tracking
     context["_intent"] = f"AI_AGENT:{hint}" if hint else "AI_AGENT"
@@ -6682,6 +6712,8 @@ async def process_jarvis_logic(text: str, context: dict):
     # branches would forward to the AI Agent, which the caller is already talking to.
     if context.get("_capture") is not None and not (intent == "HOME_CONTROL" and conf >= conf_high):
         context["_capture"]["not_handled"] = f"intent {intent} conf {conf:.2f}"
+        # The hint the branches below would give Hermes, so the caller forwards with it
+        context["_capture"]["agent_hint"] = _agent_hint_for_route(intent, conf, text, conf_low)
         return
 
     logger.info(f"Routed: intent={intent}, confidence={conf:.2f}, speaker={speaker_name}, payload={router_data.get('payload', {})}")

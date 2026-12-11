@@ -133,6 +133,41 @@ class VoiceCommandTest(unittest.TestCase):
             out = call("boh la luce forse")
         self.assertFalse(out["handled"])
         self.assertEqual(f.ha_calls, [])
+        self.assertEqual(out["agent_hint"], "low_confidence_HOME_CONTROL")
+
+    def test_not_handled_carries_the_hint_the_voice_turn_gives_hermes(self):
+        cases = [
+            ({"intent": "AI_AGENT", "confidence": 0.95}, "metti un timer di 10 minuti", "alerts"),
+            ({"intent": "AI_AGENT", "confidence": 0.95}, "svegliami domani alle 7", "alerts"),
+            ({"intent": "AI_AGENT", "confidence": 0.95}, "riassumimi le email di oggi", ""),
+            ({"intent": "VERIFY_WITH_AI_AGENT", "confidence": 0.9}, "sei sicuro?", "verify"),
+            ({"intent": "SIMPLE_CHAT", "confidence": 0.3}, "mah", "low_confidence_SIMPLE_CHAT"),
+            # Branches that never reach Hermes in a voice turn: no hint
+            ({"intent": "SIMPLE_CHAT", "confidence": 0.9}, "ciao jarvis", None),
+            ({"intent": "RETRY", "confidence": 0.2}, "eh?", None),
+            ({"intent": "SET_LOCATION", "confidence": 0.9}, "sono a casa", None),
+            (dict(HOME_L1, confidence=0.7), "accendi forse la luce", None),
+        ]
+        for router_data, text, hint in cases:
+            with self.subTest(text=text), Fakes(dict(router_data, payload={})) as f:
+                out = call(text)
+                self.assertFalse(out["handled"], out)
+                self.assertEqual(out["agent_hint"], hint, out)
+                self.assertEqual((f.ha_calls, f.ai_agent), ([], []))
+
+    def test_forward_before_the_router_reports_its_hint(self):
+        with Fakes(HOME_L1) as f:
+            out = call("genera un'immagine di un gatto")
+        self.assertFalse(out["handled"], out)
+        self.assertEqual(out["not_handled"], "ai_agent:image_generation")
+        self.assertEqual(out["agent_hint"], "image_generation")
+        self.assertEqual(f.ha_calls, [])
+
+    def test_handled_has_no_agent_hint(self):
+        with Fakes(HOME_L1):
+            out = call("accendi la luce del balcone")
+        self.assertTrue(out["handled"], out)
+        self.assertIsNone(out["agent_hint"])
 
     def test_l3_without_confirmation_is_described_not_executed(self):
         with Fakes(HOME_L3, entity_ids=["lock.porta_ingresso"]) as f:
