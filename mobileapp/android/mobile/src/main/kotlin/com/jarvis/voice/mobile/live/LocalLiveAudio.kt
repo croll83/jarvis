@@ -10,6 +10,7 @@ import com.jarvis.voice.shared.audio.LiveAudio
 import com.jarvis.voice.shared.audio.LiveAudioRouting
 import com.jarvis.voice.shared.audio.MicRecorder
 import com.jarvis.voice.shared.audio.PlaybackPump
+import com.jarvis.voice.shared.audio.RouteGuard
 import com.jarvis.voice.shared.audio.TtsPlayer
 
 /**
@@ -21,6 +22,11 @@ class LocalLiveAudio(
     private val context: Context,
     /** Rotta della voce, letta a ogni apertura (occhiali: hook HFP, spento di default). */
     private val route: () -> LiveAudioRouting.Route = { LiveAudioRouting.Route.DEFAULT },
+    /**
+     * Stato della rotta sorvegliata (solo rotte degli occhiali, vedi [LiveAudioRouting]); con
+     * [LiveAudioRouting.Route.DEFAULT] non arriva mai niente.
+     */
+    private val onRouteHealth: (RouteGuard.Health) -> Unit = {},
     private val onMicFrame: (ByteArray) -> Unit,
 ) : LiveAudioPort {
 
@@ -43,9 +49,9 @@ class LocalLiveAudio(
     override fun capture(): Boolean = synchronized(lock) {
         if (mic != null) return true
         if (!hasMicPermission()) return false
-        val r = LiveAudioRouting(context, route()).also { it.enter() }   // prima del record (AEC)
+        val r = newRouting().also { it.enter() }   // prima del record (AEC)
         val m = MicRecorder(live = true)
-        if (!m.start(onMicFrame)) {
+        if (!startMic(r, m)) {
             Log.w(tag, "mic live (buffer del comando) non partito")
             r.exit()
             return false
@@ -63,12 +69,12 @@ class LocalLiveAudio(
 
         // Ordine: prima il modo comms (AEC di piattaforma), poi player e record. Dopo capture()
         // modo comms e mic ci sono già: si aggiunge solo il player.
-        val r = routing ?: LiveAudioRouting(context, route()).also { it.enter() }
+        val r = routing ?: newRouting().also { it.enter() }
         val p = TtsPlayer(LiveAudio.MODEL_SAMPLE_RATE, live = true).also { it.start() }
         val q = PlaybackPump(LiveAudio.MODEL_SAMPLE_RATE, sink = { p.write(it) }, onLevel = onPlaybackLevel)
             .also { it.start() }
         val m = captured ?: MicRecorder(live = true)
-        if (captured == null && !m.start(onMicFrame)) {
+        if (captured == null && !startMic(r, m)) {
             Log.w(tag, "mic live non partito")
             q.stop(); p.stop(); r.exit()
             routing = null
@@ -79,6 +85,21 @@ class LocalLiveAudio(
         }
         routing = r; player = p; pump = q; mic = m
         true
+    }
+
+    private fun newRouting() = LiveAudioRouting(context, route(), onRouteHealth)
+
+    /**
+     * Registrazione subito dopo il modo comms e viva per tutta la live (fase 0, T3): sull'ingresso
+     * preferito dalla rotta e con i frame filtrati da lei (silenzio invece del microfono del
+     * telefono quando la rotta voluta è lo SCO degli occhiali).
+     */
+    @SuppressLint("MissingPermission")
+    private fun startMic(r: LiveAudioRouting, m: MicRecorder): Boolean {
+        m.preferredDevice = r.preferredInput()
+        if (!m.start { f -> onMicFrame(r.filter(f)) }) return false
+        r.attach(m)
+        return true
     }
 
     override fun play(pcm: ShortArray) { pump?.offer(pcm) }

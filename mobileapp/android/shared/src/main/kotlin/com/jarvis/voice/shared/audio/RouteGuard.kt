@@ -1,0 +1,179 @@
+package com.jarvis.voice.shared.audio
+
+/**
+ * Decisioni del controllo della rotta di una live (vedi [LiveAudioRouting]): solo la logica,
+ * niente Android, così si prova sulla JVM con un orologio finto.
+ *
+ * Fase 0, T3 (DAT-FASE0.md, "perché la rotta HFP si perde al ping 4"): Android imposta
+ * MODE_IN_COMMUNICATION e il dispositivo di comunicazione una volta sola e non li rifà. Se l'app
+ * perde il microfono (niente servizio in primo piano col tipo microphone) prima silenzia la
+ * registrazione (zeri digitali, anche su SCO), poi dopo 6-12 s riporta il mode a NORMAL, il link
+ * SCO si chiude e la registrazione ricade sul microfono del telefono, silenziato anche lui.
+ * Quindi:
+ *  - registrazione silenziata (Android lo dice, oppure almeno [zeroRunFrames] frame di zeri
+ *    digitali di fila) = [Health.BLOCKED]: si avvisa e non si rifà niente, Android lo ignorerebbe;
+ *  - mode tornato a NORMAL o dispositivo di comunicazione cambiato con il microfono disponibile =
+ *    [Action.REAPPLY] (setMode e setCommunicationDevice di nuovo), al più [maxReapplies] volte in
+ *    [windowMs] e non più spesso di [minGapMs]; finiti i tentativi [Health.LOST];
+ *  - mode di un'altra app (chiamata, squillo, redirect) = [Health.BLOCKED] senza toccare niente:
+ *    mai litigare con una telefonata;
+ *  - con la rotta SCO voluta e la registrazione sul microfono del telefono, i frame non vanno
+ *    all'hub ([Decision.forwardMic] false): si manda silenzio, mai il microfono del telefono;
+ *    se dura più di [offTargetGraceMs] si rifà la rotta;
+ *  - SCO sparito (occhiali scollegati) = [Health.NO_TARGET] e [Action.FALLBACK_SPEAKER] una volta:
+ *    vivavoce e microfono del telefono finché lo SCO non torna, poi di nuovo [Action.REAPPLY].
+ */
+class RouteGuard(
+    /** true = rotta voluta Bluetooth SCO (occhiali); false = vivavoce del telefono. */
+    private val wantSco: Boolean,
+    private val clock: () -> Long,
+    private val minGapMs: Long = MIN_GAP_MS,
+    private val maxReapplies: Int = MAX_REAPPLIES,
+    private val windowMs: Long = WINDOW_MS,
+    private val offTargetGraceMs: Long = OFF_TARGET_GRACE_MS,
+    private val zeroRunFrames: Int = ZERO_RUN_FRAMES,
+    private val enterGraceMs: Long = ENTER_GRACE_MS,
+) {
+    /** Stato dell'audio come lo legge [LiveAudioRouting]. */
+    data class Snapshot(
+        /** AudioManager.getMode(). */
+        val mode: Int,
+        /** Il dispositivo di comunicazione è quello voluto (SCO o vivavoce). */
+        val commOnTarget: Boolean,
+        /** Il dispositivo voluto è tra quelli disponibili (per il vivavoce sempre true). */
+        val targetAvailable: Boolean,
+        /** La registrazione arriva dal dispositivo voluto; null = non si sa o non conta (vivavoce). */
+        val captureOnTarget: Boolean?,
+        /** AudioRecordingConfiguration.isClientSilenced della nostra registrazione. */
+        val clientSilenced: Boolean,
+    )
+
+    enum class Health {
+        OK,
+        /** Rotta persa, la si sta rifacendo: nessun avviso finché i tentativi bastano. */
+        REROUTING,
+        /** Android ha silenziato la registrazione, o il microfono è di una chiamata. */
+        BLOCKED,
+        /** Tentativi finiti: la rotta voluta non torna. */
+        LOST,
+        /** Dispositivo voluto (SCO) non disponibile: si usa il telefono. */
+        NO_TARGET,
+    }
+
+    enum class Action { NONE, REAPPLY, FALLBACK_SPEAKER }
+
+    data class Decision(val health: Health, val action: Action, val forwardMic: Boolean)
+
+    private var zeroRun = 0
+    private var offTargetSince: Long? = null
+    private var fallbackApplied = false
+    private val reapplies = ArrayDeque<Long>()
+    private var forward = true
+    /** Ingresso nella live: la prima rotta SCO impiega circa 0,7 s (T3, T6b), non va rifatta subito. */
+    private val enteredAt = clock()
+
+    /**
+     * La rotta voluta non c'era già all'ingresso e si è partiti dal vivavoce: niente
+     * [Action.FALLBACK_SPEAKER] da rifare, e se lo SCO compare si passa a lui.
+     */
+    @Synchronized
+    fun startedOnFallback() {
+        fallbackApplied = true
+    }
+
+    /**
+     * Un frame del microfono (thread del microfono). true = da mandare all'hub così com'è,
+     * false = da sostituire con silenzio (decisione dell'ultimo [evaluate]).
+     */
+    @Synchronized
+    fun onFrame(allZero: Boolean): Boolean {
+        zeroRun = if (allZero) zeroRun + 1 else 0
+        return forward
+    }
+
+    /** Frame di soli zeri digitali di fila adesso abbastanza da dire "silenziato". */
+    @get:Synchronized
+    val zerosBlocked: Boolean get() = zeroRun >= zeroRunFrames
+
+    @Synchronized
+    fun evaluate(s: Snapshot): Decision {
+        val now = clock()
+        val d = decide(s, now)
+        forward = d.forwardMic
+        if (d.action == Action.REAPPLY) reapplies.addLast(now)
+        if (d.action == Action.FALLBACK_SPEAKER) fallbackApplied = true
+        return d
+    }
+
+    private fun decide(s: Snapshot, now: Long): Decision {
+        // Off-target della registrazione: si conta da quando si vede, anche se poi decide altro
+        val offTarget = wantSco && s.captureOnTarget == false
+        if (!offTarget) offTargetSince = null else if (offTargetSince == null) offTargetSince = now
+
+        if (s.clientSilenced || zeroRun >= zeroRunFrames) {
+            // Zeri (o microfono del telefono silenziato): all'hub va silenzio in ogni caso
+            return Decision(Health.BLOCKED, Action.NONE, forwardMic = !offTarget)
+        }
+        if (s.mode != MODE_NORMAL && s.mode != MODE_IN_COMMUNICATION) {
+            // Chiamata, squillo o redirect di un'altra app: il microfono non è nostro
+            return Decision(Health.BLOCKED, Action.NONE, forwardMic = !offTarget)
+        }
+        if (wantSco && !s.targetAvailable) {
+            val act = if (fallbackApplied) Action.NONE else Action.FALLBACK_SPEAKER
+            return Decision(Health.NO_TARGET, act, forwardMic = true)
+        }
+        val routeLost = s.mode != MODE_IN_COMMUNICATION || !s.commOnTarget
+        val offTooLong = offTarget && now - (offTargetSince ?: now) >= offTargetGraceMs
+        val settling = now - enteredAt < enterGraceMs
+        if (!settling && (routeLost || offTooLong)) {
+            return if (canReapply(now)) {
+                // Lo SCO è tornato dopo il ripiego: dal prossimo NO_TARGET il ripiego si rifà
+                fallbackApplied = false
+                Decision(Health.REROUTING, Action.REAPPLY, forwardMic = !offTarget)
+            } else if (budgetLeft(now)) {
+                Decision(Health.REROUTING, Action.NONE, forwardMic = !offTarget)
+            } else {
+                Decision(Health.LOST, Action.NONE, forwardMic = !offTarget)
+            }
+        }
+        if (offTarget || routeLost) return Decision(Health.REROUTING, Action.NONE, forwardMic = !offTarget)
+        return Decision(Health.OK, Action.NONE, forwardMic = true)
+    }
+
+    private fun prune(now: Long) {
+        while (reapplies.isNotEmpty() && now - reapplies.first() >= windowMs) reapplies.removeFirst()
+    }
+
+    private fun budgetLeft(now: Long): Boolean {
+        prune(now)
+        return reapplies.size < maxReapplies
+    }
+
+    private fun canReapply(now: Long): Boolean {
+        if (!budgetLeft(now)) return false
+        val last = reapplies.lastOrNull() ?: return true
+        return now - last >= minGapMs
+    }
+
+    companion object {
+        /** Valori di AudioManager.MODE_*, ripetuti qui per restare senza Android. */
+        const val MODE_NORMAL = 0
+        const val MODE_IN_COMMUNICATION = 3
+
+        const val MIN_GAP_MS = 2_000L
+        const val MAX_REAPPLIES = 4
+        const val WINDOW_MS = 60_000L
+        /** Registrazione sul microfono del telefono con la rotta SCO a posto: Android di solito la sposta da solo. */
+        const val OFF_TARGET_GRACE_MS = 1_500L
+        /** 1 s di zeri digitali (frame da 20 ms): con AGC e NS una stanza silenziosa non li dà mai (T5, T6: zero frame a zero). */
+        const val ZERO_RUN_FRAMES = 50
+        /** Dopo l'ingresso: la rotta SCO arriva in 641-731 ms nelle misure, con margine. */
+        const val ENTER_GRACE_MS = 3_000L
+
+        /** true se il frame PCM int16 è fatto solo di zeri digitali. */
+        fun allZero(frame: ByteArray): Boolean {
+            for (b in frame) if (b.toInt() != 0) return false
+            return true
+        }
+    }
+}

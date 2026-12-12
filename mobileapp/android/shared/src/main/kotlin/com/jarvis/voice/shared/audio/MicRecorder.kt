@@ -2,12 +2,18 @@ package com.jarvis.voice.shared.audio
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat as AndroidAudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
+import android.media.AudioRecordingConfiguration
+import android.media.AudioRouting
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.AudioEffect
 import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
+import android.os.Build
+import android.os.Handler
 import android.util.Log
 import androidx.annotation.RequiresPermission
 import com.jarvis.voice.shared.protocol.AudioFormat
@@ -31,9 +37,17 @@ class MicRecorder(live: Boolean = false) {
     @Volatile var echoCancelerActive = false
         private set
 
-    private var record: AudioRecord? = null
+    @Volatile private var record: AudioRecord? = null
     private val running = AtomicBoolean(false)
     private var worker: Thread? = null
+    private var routingListener: AudioRouting.OnRoutingChangedListener? = null
+    private var recordingCallback: AudioManager.AudioRecordingCallback? = null
+
+    /**
+     * Dispositivo di ingresso preferito, letto da [start] (live con gli occhiali: l'ingresso SCO,
+     * come la lab in T3-T6b). null = quello che sceglie Android, come sempre.
+     */
+    @Volatile var preferredDevice: AudioDeviceInfo? = null
 
     @SuppressLint("MissingPermission")
     @RequiresPermission(Manifest.permission.RECORD_AUDIO)
@@ -61,6 +75,10 @@ class MicRecorder(live: Boolean = false) {
         }
 
         record = rec
+        preferredDevice?.let { d ->
+            val ok = runCatching { rec.setPreferredDevice(d) }.getOrDefault(false)
+            Log.i(TAG, "ingresso preferito ${d.type}/${d.productName}: $ok")
+        }
         if (profile.effects) attachEffects(rec.audioSessionId)
         running.set(true)
         rec.startRecording()
@@ -116,8 +134,44 @@ class MicRecorder(live: Boolean = false) {
         Log.i(TAG, "live mic: AEC=${echoCancelerActive} effetti=${effects.size}")
     }
 
+    /** Tipo del dispositivo da cui registra adesso (AudioDeviceInfo.TYPE_*); null = non registra o non si sa. */
+    fun routedDeviceType(): Int? = runCatching { record?.routedDevice?.type }.getOrNull()
+
+    /**
+     * Android sta silenziando questa registrazione (app senza microfono in background, microfono
+     * preso da una chiamata): true/false; null = non si sa (Android 9 o niente registrazione).
+     */
+    fun clientSilenced(): Boolean? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        return runCatching { record?.activeRecordingConfiguration?.isClientSilenced }.getOrNull()
+    }
+
+    /**
+     * [onChange] a ogni cambio di rotta della registrazione e (Android 10+) della sua
+     * configurazione, silenziamento compreso, sul thread di [handler]. Tolti da [stop].
+     */
+    fun observe(handler: Handler, onChange: () -> Unit) {
+        val rec = record ?: return
+        val l = AudioRouting.OnRoutingChangedListener { onChange() }
+        runCatching { rec.addOnRoutingChangedListener(l, handler) }.onSuccess { routingListener = l }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val cb = object : AudioManager.AudioRecordingCallback() {
+                override fun onRecordingConfigChanged(configs: MutableList<AudioRecordingConfiguration>?) = onChange()
+            }
+            runCatching { rec.registerAudioRecordingCallback({ handler.post(it) }, cb) }.onSuccess { recordingCallback = cb }
+        }
+    }
+
     fun stop() {
         if (!running.getAndSet(false)) return
+        record?.let { rec ->
+            routingListener?.let { runCatching { rec.removeOnRoutingChangedListener(it) } }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                recordingCallback?.let { runCatching { rec.unregisterAudioRecordingCallback(it) } }
+            }
+        }
+        routingListener = null
+        recordingCallback = null
         worker?.join(500)
         worker = null
         effects.forEach { runCatching { it.release() } }
