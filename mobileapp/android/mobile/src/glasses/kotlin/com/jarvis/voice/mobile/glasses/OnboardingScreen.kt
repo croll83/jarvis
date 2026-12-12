@@ -52,6 +52,7 @@ import com.jarvis.voice.glasses.GlassesLinkState
 import com.jarvis.voice.glasses.GlassesRequirements
 import com.jarvis.voice.glasses.GlassesSdk
 import com.jarvis.voice.glasses.GlassesSession
+import com.jarvis.voice.glasses.LensAutoOff
 import com.jarvis.voice.glasses.Registration
 import com.jarvis.voice.mobile.R
 import com.jarvis.voice.mobile.core.JarvisRuntime
@@ -534,7 +535,7 @@ private fun LensStep() {
         detail = when (phase) {
             LensPhase.IDLE -> if (registered) "Pronto per la prova." else "Prima registra Jarvis (passo 3)."
             LensPhase.SENDING -> "Apro la sessione con gli occhiali... (stato: ${status.label()})"
-            LensPhase.SENT -> "Card inviata. La vedi sulla lente?"
+            LensPhase.SENT -> "Card inviata: resta accesa ${LensAutoOff.TEST_CARD_MS / 1_000} secondi, poi spengo la lente. La vedi?"
             LensPhase.CONFIRMED -> "Perfetto: la lente funziona."
             LensPhase.FAILED -> (error ?: "La sessione non si è aperta.") + "\n" + LENS_TIPS
             LensPhase.NOT_SEEN -> "La card è partita ma non la vedi.\n$LENS_TIPS"
@@ -567,16 +568,17 @@ private fun LensStep() {
     }
 }
 
-private const val LENS_TIPS =
+private val LENS_TIPS =
     "Cosa controllare: occhiali indossati e accesi; componente DAT installato (passo 1); firmware 130 o " +
         "successivo; nessun tocco sul touchpad durante la prova; nessuna altra app registrata in Developer Mode. " +
-        "Se la lente si era spenta (dopo circa 20 secondi), toccala una volta e riprova."
+        "La card resta accesa ${LensAutoOff.TEST_CARD_MS / 1_000} secondi, poi Jarvis spegne la lente: se te la sei persa, riprova."
 
 private fun GlassesSession.Status.label(): String = when (this) {
     GlassesSession.Status.CLOSED -> "chiusa"
     GlassesSession.Status.WAITING_DEVICE -> "aspetto che gli occhiali si colleghino"
     GlassesSession.Status.OPENING -> "in apertura"
     GlassesSession.Status.READY -> "pronta"
+    GlassesSession.Status.LENS_OFF -> "spenta"
     GlassesSession.Status.PAUSED -> "in pausa"
     GlassesSession.Status.RECONNECTING -> "riaggancio"
     GlassesSession.Status.FAILED -> "non riuscita"
@@ -632,9 +634,12 @@ private fun SummaryStep(resumeTick: Int) {
     }
     CheckCard(
         CheckState.INFO, "Sulla lente",
-        "La card mostra lo stato: ascolto, penso, parlo, live. \"Chiudi\" sulla lente chiude la live. " +
-            "Un tocco singolo sul touchpad mette in pausa la sessione, un tocco prolungato la chiude. " +
-            "A riposo la sessione si chiude da sola e gli occhiali tornano a Meta AI.",
+        "La card mostra lo stato: ascolto, penso, parlo, live con l'ultima frase. La lente si accende solo " +
+            "quando c'è qualcosa da mostrare: senza novità Jarvis la spegne (da sola resterebbe accesa e " +
+            "consumerebbe batteria), a fine turno la risposta resta qualche secondo, poi la sessione si chiude " +
+            "e gli occhiali tornano a Meta AI. I tempi si cambiano nelle impostazioni degli occhiali. " +
+            "\"Chiudi\" sulla lente chiude la live e spegne la lente. Un tocco singolo sul touchpad mette in " +
+            "pausa la sessione, un tocco prolungato la chiude.",
     )
     CheckCard(
         CheckState.INFO, "Orchestrator",

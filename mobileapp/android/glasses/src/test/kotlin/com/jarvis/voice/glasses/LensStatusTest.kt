@@ -2,6 +2,7 @@ package com.jarvis.voice.glasses
 
 import com.jarvis.voice.shared.HeadState
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -35,6 +36,19 @@ class LensStatusTest {
         assertEquals("Tu: che ore sono", LensStatus.card(HeadState.LISTENING, true, "che ore sono", lineFromUser = true).body)
         assertEquals("Parla quando vuoi", LensStatus.card(HeadState.LISTENING, true, line = null).body)
         assertEquals("Ti ascolto", LensStatus.card(HeadState.LISTENING, true).meta)
+    }
+
+    @Test fun content_atRestOnlyTheAnswer() {
+        assertNull(LensStatus.content(HeadState.IDLE, live = false))
+        assertNull(LensStatus.content(HeadState.IDLE, live = false, answer = "  "))
+        val a = LensStatus.content(HeadState.IDLE, live = false, answer = "Sono le 15.")!!
+        assertEquals("Sono le 15.", a.body)
+        assertEquals(LensIcon.CHECK, a.icon)
+        assertEquals("Chiudi", a.closeLabel)
+        // Fuori dal riposo la card di stato, come prima
+        assertEquals(LensStatus.card(HeadState.THINKING, false), LensStatus.content(HeadState.THINKING, false, answer = "x"))
+        assertEquals(LensStatus.card(HeadState.ERROR, false, error = "no"), LensStatus.content(HeadState.ERROR, false, error = "no"))
+        assertEquals(LensStatus.card(HeadState.IDLE, true, "ciao"), LensStatus.content(HeadState.IDLE, true, "ciao"))
     }
 
     @Test fun longLine_clippedOnAWord() {

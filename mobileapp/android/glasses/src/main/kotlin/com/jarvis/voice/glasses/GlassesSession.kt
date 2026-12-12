@@ -46,6 +46,10 @@ import kotlinx.coroutines.withTimeoutOrNull
  *
  * Le sessioni si aprono quando servono e si chiudono subito dopo ([close]): mentre è aperta, il
  * Display è in uso esclusivo e il touchpad mette in pausa invece di servire Meta AI.
+ *
+ * La lente da sola non si spegne mai (fase 0, T2/T2b): [releaseDisplay] toglie solo la capability
+ * Display e lascia la sessione (stato [Status.LENS_OFF]) per un turno o una live ancora in corso;
+ * [open] la riaccende (addDisplay misurato in 52 ms). Chi decide quando è [LensAutoOff].
  */
 class GlassesSession(private val scope: CoroutineScope) {
 
@@ -61,6 +65,8 @@ class GlassesSession(private val scope: CoroutineScope) {
         OPENING,
         /** Sessione avviata e lente pronta per sendContent. */
         READY,
+        /** Sessione avviata, lente spenta da [releaseDisplay]: [open] la riaccende. */
+        LENS_OFF,
         /** Tap singolo sul touchpad: in pausa, gli invii aspettano il resume. */
         PAUSED,
         /** Caduta mentre serviva: si riprova da soli. */
@@ -90,11 +96,17 @@ class GlassesSession(private val scope: CoroutineScope) {
     private var reconnectJob: Job? = null
     /** true tra open() e close(): una caduta in questo intervallo va riagganciata. */
     @Volatile private var wanted = false
+    /** true tra open() e releaseDisplay()/close(): il riaggancio rimette anche la lente. */
+    @Volatile private var displayWanted = false
     @Volatile private var lastCard: LensCard? = null
 
     /** Apre (o riprende) sessione e lente. true = pronta per [show]. */
-    suspend fun open(): Boolean = mutex.withLock { openLocked() }
+    suspend fun open(): Boolean = mutex.withLock {
+        displayWanted = true
+        openLocked()
+    }
 
+    /** Senza [displayWanted] (riaggancio a lente spenta) riapre solo la sessione: true = sessione pronta. */
     private suspend fun openLocked(): Boolean {
         wanted = true
         if (!GlassesSdk.initialized.value) return fail("Il DAT non è inizializzato: completa la configurazione degli occhiali.")
@@ -102,7 +114,31 @@ class GlassesSession(private val scope: CoroutineScope) {
             return fail("Jarvis non è registrata in Meta AI: completa la configurazione degli occhiali.")
         }
         val s = ensureSession() ?: return false
+        if (!displayWanted) {
+            _error.value = null
+            _status.value = Status.LENS_OFF
+            return true
+        }
         return ensureDisplay(s)
+    }
+
+    /**
+     * Spegne la lente: rimuove la capability Display e lascia aperta la sessione (serve ancora a
+     * un turno o a una live in corso). Senza sessione non fa niente. Idempotente.
+     */
+    suspend fun releaseDisplay() = mutex.withLock {
+        displayWanted = false
+        lastCard = null
+        val s = session ?: return@withLock
+        if (display == null) return@withLock
+        // display a null PRIMA di removeDisplay: lo STOPPED che segue non fa partire il riaggancio
+        display = null
+        displayState = null
+        displayJob?.cancel(); displayJob = null
+        val t0 = SystemClock.elapsedRealtime()
+        runCatching { s.removeDisplay() }.onFailure { Log.w(tag, "removeDisplay: ${it.message}") }
+        Log.i(tag, "lente spenta (removeDisplay in ${SystemClock.elapsedRealtime() - t0} ms), sessione aperta")
+        if (_status.value == Status.READY || _status.value == Status.OPENING) _status.value = Status.LENS_OFF
     }
 
     private suspend fun ensureSession(): DeviceSession? {
@@ -250,7 +286,11 @@ class GlassesSession(private val scope: CoroutineScope) {
         when (st) {
             DeviceSessionState.PAUSED -> _status.value = Status.PAUSED
             DeviceSessionState.STARTED ->
-                if (_status.value == Status.PAUSED) _status.value = if (display != null) Status.READY else Status.OPENING
+                if (_status.value == Status.PAUSED) _status.value = when {
+                    display != null -> Status.READY
+                    !displayWanted -> Status.LENS_OFF
+                    else -> Status.OPENING
+                }
             DeviceSessionState.STOPPED -> if (wanted && _status.value != Status.OPENING) {
                 // Occhiali piegati, scollegati, tap prolungato, un'altra app: la sessione non riparte
                 scheduleReconnect()
@@ -320,12 +360,10 @@ class GlassesSession(private val scope: CoroutineScope) {
         )
     }
 
-    /** Reinvia l'ultima card (keep-alive della lente, vedi [LensWake]). */
-    suspend fun resend(): Boolean = lastCard?.let { show(it) } ?: false
-
     /** Chiude lente e sessione e ferma il riaggancio. Idempotente. */
     fun close() {
         wanted = false
+        displayWanted = false
         reconnectJob?.cancel()
         reconnectJob = null
         lastCard = null

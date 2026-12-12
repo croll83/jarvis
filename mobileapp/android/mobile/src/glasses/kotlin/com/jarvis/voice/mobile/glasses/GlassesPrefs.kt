@@ -1,15 +1,21 @@
 package com.jarvis.voice.mobile.glasses
 
 import android.content.Context
-import com.jarvis.voice.glasses.LensWake
+import com.jarvis.voice.glasses.LensAutoOff
 
 /**
  * Preferenze degli occhiali (build "glasses"). Gli occhiali sono sempre attivi: qui solo lo stato
- * dell'onboarding, il gesto del tile e gli hook sperimentali che la fase 0 deve ancora tarare.
+ * dell'onboarding, il gesto del tile, i tempi di spegnimento della lente e gli hook sperimentali
+ * che la fase 0 deve ancora tarare.
  */
 class GlassesPrefs(context: Context) {
 
     private val prefs = context.getSharedPreferences("jarvis_glasses", Context.MODE_PRIVATE)
+
+    init {
+        // Hook "lente sempre accesa" della 0.5.0, superato dalla fase 0 (la lente non si spegne da sola)
+        if (prefs.contains(KEY_LENS_WAKE_OLD)) prefs.edit().remove(KEY_LENS_WAKE_OLD).apply()
+    }
 
     /** Configurazione guidata completata almeno una volta (al primo avvio si apre da sola). */
     var onboardingDone: Boolean
@@ -46,10 +52,18 @@ class GlassesPrefs(context: Context) {
         get() = prefs.getBoolean(KEY_HFP_ROUTE, false)
         set(v) = prefs.edit().putBoolean(KEY_HFP_ROUTE, v).apply()
 
-    /** Hook risveglio della lente (TODO fase 0, T2/T2b): default nessun keep-alive. */
-    var lensWake: LensWake
-        get() = LensWake.parse(prefs.getString(KEY_LENS_WAKE, null))
-        set(v) = prefs.edit().putString(KEY_LENS_WAKE, v.encode()).apply()
+    /** Secondi in cui la risposta finale resta sulla lente dopo il ritorno a riposo. */
+    var lensAfterTurnS: Int
+        get() = prefs.getInt(KEY_LENS_AFTER_TURN_S, (LensAutoOff.DEFAULT_AFTER_TURN_MS / 1_000).toInt())
+        set(v) = prefs.edit().putInt(KEY_LENS_AFTER_TURN_S, v).apply()
+
+    /** Secondi senza novità dopo cui la lente si spegne durante un turno o una live. */
+    var lensQuietS: Int
+        get() = prefs.getInt(KEY_LENS_QUIET_S, (LensAutoOff.DEFAULT_QUIET_MS / 1_000).toInt())
+        set(v) = prefs.edit().putInt(KEY_LENS_QUIET_S, v).apply()
+
+    /** Tempi dello spegnimento automatico della lente (valori non validi = default). */
+    val lensAutoOff: LensAutoOff.Config get() = LensAutoOff.Config.ofSeconds(lensAfterTurnS, lensQuietS)
 
     /** Rifai la configurazione: azzera onboarding e conferme (non la registrazione in Meta AI). */
     fun resetOnboarding() {
@@ -66,6 +80,8 @@ class GlassesPrefs(context: Context) {
         const val KEY_CHECK_PREFIX = "check_"
         const val KEY_TILE_MODE = "tile_mode"
         const val KEY_HFP_ROUTE = "hfp_route"
-        const val KEY_LENS_WAKE = "lens_wake"
+        const val KEY_LENS_WAKE_OLD = "lens_wake"
+        const val KEY_LENS_AFTER_TURN_S = "lens_after_turn_s"
+        const val KEY_LENS_QUIET_S = "lens_quiet_s"
     }
 }
