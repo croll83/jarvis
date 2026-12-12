@@ -40,6 +40,9 @@ enum class CameraPermission { UNKNOWN, GRANTED, DENIED }
 /** Esito della richiesta del permesso fotocamera: [error] già in italiano se non è partita o è fallita. */
 data class CameraRequestResult(val permission: CameraPermission, val error: String? = null)
 
+/** Collegamento Bluetooth tra telefono e occhiali (LinkState del DAT). */
+enum class GlassesLinkState { DISCONNECTED, CONNECTING, CONNECTED }
+
 /** Occhiali visti dal DAT (metadati del Device), senza tipi DAT. */
 data class GlassesInfo(
     val id: String,
@@ -48,7 +51,7 @@ data class GlassesInfo(
     val firmware: String,
     val batteryPct: Int,
     val charging: Boolean,
-    val connected: Boolean,
+    val link: GlassesLinkState,
     /** null = stato della cerniera sconosciuto. */
     val hingeOpen: Boolean?,
     /** null = non si sa se sono indossati. */
@@ -58,6 +61,7 @@ data class GlassesInfo(
     val thermal: String,
 ) {
     val firmwareOk: Boolean get() = GlassesRequirements.firmwareOk(firmware)
+    val connected: Boolean get() = link == GlassesLinkState.CONNECTED
 }
 
 /**
@@ -254,7 +258,11 @@ object GlassesSdk {
         firmware = firmwareInfo ?: "",
         batteryPct = batteryLevel,
         charging = chargingState == ChargingState.CHARGING,
-        connected = linkState == LinkState.CONNECTED,
+        link = when (linkState) {
+            LinkState.CONNECTED -> GlassesLinkState.CONNECTED
+            LinkState.CONNECTING -> GlassesLinkState.CONNECTING
+            else -> GlassesLinkState.DISCONNECTED
+        },
         hingeOpen = when (hingeState) {
             HingeState.OPEN -> true
             HingeState.CLOSED -> false

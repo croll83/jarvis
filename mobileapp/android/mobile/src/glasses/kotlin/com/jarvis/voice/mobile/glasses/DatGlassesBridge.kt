@@ -30,6 +30,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.app.NotificationCompat
 import androidx.lifecycle.LifecycleService
+import com.jarvis.voice.glasses.GlassesLinkState
 import com.jarvis.voice.glasses.GlassesSdk
 import com.jarvis.voice.glasses.GlassesSession
 import com.jarvis.voice.glasses.Registration
@@ -160,12 +161,20 @@ object DatGlassesBridge : GlassesBridge {
     private fun lensLine(lens: GlassesSession.Status, error: String?, attached: Boolean): String = when {
         !attached -> "Occhiali in attesa del microfono (concedi il permesso)"
         lens == GlassesSession.Status.READY -> "Lente collegata"
+        lens == GlassesSession.Status.WAITING_DEVICE -> "Aspetto che gli occhiali si colleghino..."
         lens == GlassesSession.Status.OPENING -> "Apro la lente..."
         lens == GlassesSession.Status.PAUSED -> "Lente in pausa: tocca il touchpad per riprendere"
         lens == GlassesSession.Status.RECONNECTING -> "Riaggancio gli occhiali..."
         lens == GlassesSession.Status.FAILED -> error ?: "Lente non disponibile"
         else -> "Lente chiusa: si apre a ogni richiesta"
     }
+}
+
+/** Etichetta italiana del collegamento Bluetooth degli occhiali. */
+fun GlassesLinkState.label(): String = when (this) {
+    GlassesLinkState.CONNECTED -> "collegati"
+    GlassesLinkState.CONNECTING -> "in collegamento"
+    GlassesLinkState.DISCONNECTED -> "non collegati"
 }
 
 /** Etichetta italiana dello stato di registrazione. */

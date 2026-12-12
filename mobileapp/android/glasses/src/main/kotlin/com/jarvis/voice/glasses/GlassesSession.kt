@@ -52,6 +52,11 @@ class GlassesSession(private val scope: CoroutineScope) {
     enum class Status {
         /** Nessuna sessione. */
         CLOSED,
+        /**
+         * Occhiali non ancora collegati (link CONNECTING, tipico subito dopo la registrazione):
+         * si aspetta il link e si ripete createSession (vedi [ConnectRetry]).
+         */
+        WAITING_DEVICE,
         /** Sessione o lente in apertura. */
         OPENING,
         /** Sessione avviata e lente pronta per sendContent. */
@@ -113,16 +118,34 @@ class GlassesSession(private val scope: CoroutineScope) {
             }
         }
         teardown()
+        awaitEligibleDevice()
         _status.value = Status.OPENING
         val t0 = SystemClock.elapsedRealtime()
-        val s = Wearables.createSession(AutoDeviceSelector()).fold(
-            onSuccess = { it },
-            onFailure = { e, _ ->
-                Log.w(tag, "createSession: ${e.name} ${e.description}")
-                fail(GlassesErrors.session(e.name))
-                null
+        val created = ConnectRetry.retry(
+            windowMs = ConnectRetry.RETRY_WINDOW_MS,
+            clock = SystemClock::elapsedRealtime,
+            sleep = { delay(it) },
+            onWait = { n, ms ->
+                Log.i(tag, "createSession: occhiali non ancora idonei, tentativo ${n + 2} tra $ms ms")
+                _status.value = Status.WAITING_DEVICE
             },
-        ) ?: return null
+        ) { _ ->
+            val r: ConnectRetry.Attempt<DeviceSession> = Wearables.createSession(AutoDeviceSelector()).fold(
+                onSuccess = { ConnectRetry.Attempt.Ok(it) },
+                onFailure = { e, _ ->
+                    Log.w(tag, "createSession: ${e.name} ${e.description}")
+                    if (GlassesErrors.isRetryableOpen(e.name)) ConnectRetry.Attempt.Retry(e.name)
+                    else ConnectRetry.Attempt.Fail(e.name)
+                },
+            )
+            r
+        }
+        val s = when (created) {
+            is ConnectRetry.Attempt.Ok -> created.value
+            is ConnectRetry.Attempt.Retry -> { fail(GlassesErrors.session(created.reason)); return null }
+            is ConnectRetry.Attempt.Fail -> { fail(GlassesErrors.session(created.reason)); return null }
+        }
+        _status.value = Status.OPENING
         session = s
         // Stato ed errori raccolti PRIMA di start(), come negli esempi
         sessionJobs = listOf(
@@ -145,6 +168,23 @@ class GlassesSession(private val scope: CoroutineScope) {
         }
         Log.i(tag, "sessione STARTED in ${SystemClock.elapsedRealtime() - t0} ms")
         return s
+    }
+
+    /**
+     * Subito dopo la registrazione (o l'accensione) il link è ancora CONNECTING e createSession
+     * fallirebbe con NO_ELIGIBLE_DEVICE: si aspetta il link CONNECTED per al più
+     * [ConnectRetry.DEVICE_WAIT_MS]. Scaduta l'attesa si prova lo stesso: decide il DAT.
+     */
+    private suspend fun awaitEligibleDevice() {
+        if (ConnectRetry.anyEligible(GlassesSdk.devices.value.values)) return
+        _status.value = Status.WAITING_DEVICE
+        val t0 = SystemClock.elapsedRealtime()
+        Log.i(tag, "occhiali non ancora collegati: aspetto il link CONNECTED")
+        val ok = withTimeoutOrNull(ConnectRetry.DEVICE_WAIT_MS) {
+            GlassesSdk.devices.first { ConnectRetry.anyEligible(it.values) }
+        } != null
+        val ms = SystemClock.elapsedRealtime() - t0
+        if (ok) Log.i(tag, "occhiali collegati dopo $ms ms") else Log.w(tag, "occhiali non collegati dopo $ms ms: provo lo stesso")
     }
 
     private suspend fun ensureDisplay(s: DeviceSession): Boolean {
@@ -233,7 +273,7 @@ class GlassesSession(private val scope: CoroutineScope) {
             var backoff = RECONNECT_FIRST_DELAY_MS
             while (wanted && SystemClock.elapsedRealtime() < deadline) {
                 withTimeoutOrNull(deadline - SystemClock.elapsedRealtime()) {
-                    GlassesSdk.devices.first { m -> m.values.any { it.connected && it.hingeOpen != false } }
+                    GlassesSdk.devices.first { ConnectRetry.anyEligible(it.values) }
                 } ?: break
                 delay(backoff)
                 if (!wanted) break

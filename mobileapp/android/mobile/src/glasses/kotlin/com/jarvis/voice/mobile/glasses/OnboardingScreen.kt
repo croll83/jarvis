@@ -46,7 +46,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.jarvis.voice.glasses.CameraPermission
+import com.jarvis.voice.glasses.ConnectRetry
 import com.jarvis.voice.glasses.GlassesInfo
+import com.jarvis.voice.glasses.GlassesLinkState
 import com.jarvis.voice.glasses.GlassesRequirements
 import com.jarvis.voice.glasses.GlassesSdk
 import com.jarvis.voice.glasses.GlassesSession
@@ -186,7 +188,7 @@ private fun PrerequisitesStep(resumeTick: Int) {
         },
         title = "Meta Ray-Ban Display abbinati e funzionanti in Meta AI",
         detail = when {
-            g != null -> "Il DAT vede ${g.name.ifEmpty { g.model }} (${if (g.connected) "collegati" else "non collegati ora"})."
+            g != null -> "Il DAT vede ${g.name.ifEmpty { g.model }} (${g.link.label()})."
             !b.isNullOrEmpty() -> "Abbinati al telefono: ${b.joinToString()}. Controlla in Meta AI che rispondano (per esempio una foto)."
             b == null -> "Per controllarlo serve il permesso \"Dispositivi nelle vicinanze\" (passo 2). " +
                 "Intanto verifica in Meta AI, Dispositivi, che gli occhiali risultino collegati."
@@ -459,6 +461,19 @@ private fun RegistrationStep() {
             detail = "Registrata, ma il DAT non vede ancora gli occhiali: accendili, indossali e controlla in Meta AI che siano collegati.",
         )
     }
+    if (registered && devices.isNotEmpty() && !ConnectRetry.anyEligible(devices.values)) {
+        val connecting = devices.values.any { it.link == GlassesLinkState.CONNECTING }
+        CheckCard(
+            state = CheckState.UNKNOWN,
+            title = if (connecting) "Gli occhiali si stanno collegando..." else "Occhiali non collegati",
+            detail = if (connecting) {
+                "Subito dopo la registrazione il collegamento richiede circa mezzo secondo. La prova della lente " +
+                    "(passo 4) aspetta da sola che finisca."
+            } else {
+                "Aprili, indossali e controlla in Meta AI che siano collegati: la lente aspetta che il collegamento sia pronto."
+            },
+        )
+    }
     devices.values.forEach { GlassesCard(it, activity) }
 }
 
@@ -478,7 +493,7 @@ private fun GlassesCard(g: GlassesInfo, activity: Activity?) {
             append("Firmware: ${g.firmware.ifEmpty { "?" }}")
             if (!g.firmwareOk) append(" (serve ${GlassesRequirements.FIRMWARE_MIN_MAJOR} o successivo)")
             append("\nBatteria: ${g.batteryPct}%${if (g.charging) ", in carica" else ""}\n")
-            append("Collegati: ${yesNo(g.connected)}, indossati: ${yesNo(g.worn)}, aperti: ${yesNo(g.hingeOpen)}\n")
+            append("Collegamento: ${g.link.label()}, indossati: ${yesNo(g.worn)}, aperti: ${yesNo(g.hingeOpen)}\n")
             append("Compatibilità: ${g.compatibility}")
             if (g.compatibility == "SDK_UPDATE_REQUIRED") append("\nServe una versione più nuova dell'app Jarvis.")
             if (!g.displayCapable) append("\nQuesti occhiali non hanno la lente: la card di stato non si vedrà.")
@@ -559,6 +574,7 @@ private const val LENS_TIPS =
 
 private fun GlassesSession.Status.label(): String = when (this) {
     GlassesSession.Status.CLOSED -> "chiusa"
+    GlassesSession.Status.WAITING_DEVICE -> "aspetto che gli occhiali si colleghino"
     GlassesSession.Status.OPENING -> "in apertura"
     GlassesSession.Status.READY -> "pronta"
     GlassesSession.Status.PAUSED -> "in pausa"
