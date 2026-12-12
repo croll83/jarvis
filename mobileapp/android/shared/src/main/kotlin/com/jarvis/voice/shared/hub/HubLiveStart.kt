@@ -39,6 +39,11 @@ sealed class HubLiveStart {
          * Va nell'offer così com'è, più le sue chiavi al primo livello, come fa il wakeword-server.
          */
         val offerExtra: String? = null,
+        /**
+         * Campo `device` dell'offer, deciso dal peer e non dall'orchestrator: "glasses" per l'app
+         * sugli occhiali Meta (l'hub cambia testi e regole, kind resta "orchestrator"). Vuoto = non mandato.
+         */
+        val device: String = "",
     ) : HubLiveStart() {
         /** Sessione nata da live_start (tap): accept tardivo dell'hub e ripiego classico in locale. */
         val fromRequest: Boolean get() = LiveWake.isRequestOrigin(origin)
@@ -59,6 +64,7 @@ sealed class HubLiveStart {
             if (room.isNotEmpty()) o.put("room", room)
             if (deliver.isNotEmpty()) o.put("deliver", JSONArray(deliver))
             if (vad.isNotEmpty()) o.put("vad", JSONObject(vad))
+            if (device.isNotEmpty()) o.put("device", device)
             var extra = offerExtra?.let { runCatching { JSONObject(it) }.getOrNull() }
             if (extra == null && (command != null || fromRequest)) extra = JSONObject()
             if (extra != null) {
@@ -78,6 +84,8 @@ sealed class HubLiveStart {
 
     companion object {
         const val BACKEND_HUB = "hub"
+        /** Valore di [Start.device] per l'app sugli occhiali (session.py _on_glasses dell'hub). */
+        const val DEVICE_GLASSES = "glasses"
         const val REASON_ERROR = EndReason.ERROR
         const val REASON_UNREACHABLE = EndReason.HUB_UNREACHABLE
         const val MAX_CALL_ID_BYTES = 255

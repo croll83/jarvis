@@ -23,11 +23,19 @@ class HubClientTest {
     private val events = LinkedBlockingQueue<String>()
     private val audio = LinkedBlockingQueue<ShortArray>()
 
+    /** Foto che il listener dà a `snapshot` (null = nessuna fotocamera). */
+    @Volatile private var shot: HubClient.Snapshot? = null
+
     private val listener = object : HubClient.Listener {
         override fun onAccepted() { events.add("accepted") }
         override fun onAudio(pcm: ShortArray) { audio.add(pcm); events.add("audio") }
         override fun onClear() { events.add("clear") }
         override fun onEnded(reason: String) { events.add("ended:$reason") }
+        override fun onTranscript(role: String, text: String) { events.add("transcript:$role:$text") }
+        override fun onSnapshot(reqId: String, fresh: Boolean): HubClient.Snapshot? {
+            events.add("snapshot:$reqId:$fresh")
+            return shot
+        }
     }
 
     private class Peer(val sock: Socket) {
@@ -214,6 +222,80 @@ class HubClientTest {
         hub.send("""{"type":"hangup","call_id":"zzz"}""")
         assertNull(events.poll(200, TimeUnit.MILLISECONDS))
         c.end()
+    }
+
+    // ── occhiali: transcript, snapshot/frame, device nell'offer ─────────────
+
+    private fun active(): Pair<HubClient, Peer> {
+        val c = client()
+        c.start()
+        val hub = accept()
+        hub.json()
+        hub.send("""{"type":"accept","call_id":"$CALL"}""")
+        assertEquals("accepted", next())
+        return c to hub
+    }
+
+    /** Prossimo frame JSON dall'app, saltando l'audio. */
+    private fun Peer.nextJson(): JSONObject {
+        while (true) {
+            val f = read() ?: throw AssertionError("stream chiuso")
+            if (f is HubIpc.Frame.Json) return JSONObject(f.text)
+        }
+    }
+
+    @Test fun transcript_toListener_onlyForOurCall() {
+        val (c, hub) = active()
+        hub.send("""{"type":"transcript","call_id":"zzz","role":"model","text":"no"}""")
+        hub.send("""{"type":"transcript","call_id":"$CALL","role":"model","text":"Accendo la luce."}""")
+        assertEquals("transcript:model:Accendo la luce.", next())
+        c.end()
+    }
+
+    @Test fun snapshotWithoutCamera_answersNoVideo() {
+        val (c, hub) = active()
+        hub.send("""{"type":"snapshot","call_id":"$CALL","req_id":"n1","fresh":true}""")
+        assertEquals("snapshot:n1:true", next())
+        val frame = hub.nextJson()
+        assertEquals("frame", frame.getString("type"))
+        assertEquals(CALL, frame.getString("call_id"))
+        assertEquals("n1", frame.getString("req_id"))
+        assertEquals(HubClient.FRAME_NO_VIDEO, frame.getString("error"))
+        assertTrue(!frame.has("jpeg_b64"))
+        c.end()
+    }
+
+    @Test fun snapshotWithCamera_answersJpegBase64() {
+        val jpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 1, 2, 3, 0xFF.toByte(), 0xD9.toByte())
+        shot = HubClient.Snapshot(jpeg, width = 360, height = 640, ageMs = 120)
+        val (c, hub) = active()
+        hub.send("""{"type":"snapshot","call_id":"$CALL","req_id":"n2","fresh":false}""")
+        assertEquals("snapshot:n2:false", next())
+        val frame = hub.nextJson()
+        assertEquals("n2", frame.getString("req_id"))
+        assertArrayEquals(jpeg, java.util.Base64.getDecoder().decode(frame.getString("jpeg_b64")))
+        assertEquals(360, frame.getInt("w"))
+        assertEquals(640, frame.getInt("h"))
+        assertEquals(120, frame.getInt("age_ms"))
+        assertTrue(!frame.has("error"))
+        c.end()
+    }
+
+    @Test fun snapshotBeforeAccept_ignored() {
+        val c = client()
+        c.start()
+        val hub = accept()
+        hub.json()
+        hub.send("""{"type":"snapshot","call_id":"$CALL","req_id":"n1"}""")
+        assertNull(events.poll(200, TimeUnit.MILLISECONDS))
+        c.end()
+    }
+
+    @Test fun offer_carriesDeviceOnlyWhenSet() {
+        val base = HubLiveStart.Start(CALL, "p", "n", "", "", "", emptyList(), "127.0.0.1", 1)
+        assertTrue(!JSONObject(base.offerJson()).has("device"))
+        val glasses = JSONObject(base.copy(device = HubLiveStart.DEVICE_GLASSES).offerJson())
+        assertEquals("glasses", glasses.getString("device"))
     }
 
     private companion object {
