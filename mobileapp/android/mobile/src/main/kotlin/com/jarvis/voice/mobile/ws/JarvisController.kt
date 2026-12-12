@@ -138,6 +138,11 @@ class JarvisController(
      */
     @Volatile var snapshotProvider: ((fresh: Boolean) -> HubClient.Snapshot?)? = null
     /**
+     * L'offer dichiara `video: true` (fotocamera pronta a rispondere agli `snapshot`): letto a ogni
+     * sessione hub nuova. null = mai (telefono, watch).
+     */
+    @Volatile var liveVideo: (() -> Boolean)? = null
+    /**
      * Microfono della live muto (occhiali in pausa col tap singolo): all'hub va silenzio della
      * stessa durata invece del mic, così la VAD chiude la frase e la sessione resta viva.
      * Si azzera a ogni sessione hub nuova.
@@ -150,6 +155,8 @@ class JarvisController(
     /** Spec della sessione hub in corso (origine, req_id) e accept già ricevuto. Sotto hubLock. */
     @Volatile private var hubSpec: HubLiveStart.Start? = null
     @Volatile private var hubAccepted = false
+    /** L'offer della sessione hub in corso ha dichiarato `video` (vedi [liveVideo]). */
+    @Volatile private var hubVideo = false
 
     // ── Fase 3: tap che chiede la sessione hub ───────────────────────────────
     private enum class Phase { ORCH, HUB }
@@ -573,6 +580,7 @@ class JarvisController(
         var offerSpec = if (relayMode) spec.copy(vad = HubLiveStart.SPEAKER_NEAR_MIC_VAD) else spec
         liveVadOverride?.let { offerSpec = offerSpec.copy(vad = it) }
         if (liveDevice.isNotEmpty()) offerSpec = offerSpec.copy(device = liveDevice)
+        if (liveVideo?.invoke() == true) offerSpec = offerSpec.copy(video = true)
         // Tap: offer_extra.command dal VAD sul buffer, deciso dopo la connect (il buffer cresce
         // ancora) e al più tardi a [commandWindowMs] dal tap; appena c'è parlato si parte.
         val offer: () -> String = if (p != null) {
@@ -590,6 +598,7 @@ class JarvisController(
             }
             hub = client; hubAudioOn = false
             hubSpec = spec; hubAccepted = false
+            hubVideo = offerSpec.video
             liveAudio?.prepare()   // watch: modalità live (mic AEC) già prima dell'accept
         }
         liveSession = true
@@ -953,6 +962,18 @@ class JarvisController(
         msg.put("call_id", h.callId)
         if (h.sendControl(msg.toString())) Log.i(tag, "announce inoltrato all'hub (call ${h.callId})")
         else Log.w(tag, "announce non inoltrato: sessione hub non attiva")
+    }
+
+    /**
+     * `video{call_id,on,paused}` all'hub: fotocamera del device accesa o in pausa (occhiali in
+     * pausa da un tap), così `guarda` risponde "in pausa" invece di aspettare una foto. Solo se
+     * l'offer ha dichiarato `video`; altrimenti (e senza sessione attiva) non fa niente.
+     */
+    fun sendLiveVideoState(on: Boolean, paused: Boolean) {
+        val h = hub ?: return
+        if (!hubVideo) return
+        val msg = JSONObject().put("type", "video").put("call_id", h.callId).put("on", on).put("paused", paused)
+        if (h.sendControl(msg.toString())) Log.i(tag, "stato della fotocamera all'hub: on=$on paused=$paused")
     }
 
     private fun newReqId(): String = java.util.UUID.randomUUID().toString().replace("-", "").take(16)

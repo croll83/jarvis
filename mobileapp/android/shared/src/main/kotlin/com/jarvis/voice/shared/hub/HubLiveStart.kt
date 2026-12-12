@@ -44,6 +44,12 @@ sealed class HubLiveStart {
          * sugli occhiali Meta (l'hub cambia testi e regole, kind resta "orchestrator"). Vuoto = non mandato.
          */
         val device: String = "",
+        /**
+         * Campo `video` dell'offer: il peer ha una fotocamera e risponde agli `snapshot` dell'hub
+         * (occhiali Meta con il permesso fotocamera). L'hub dà a Gemini lo strumento `guarda` solo
+         * se c'è (service.py, `video_allowed`). false = non mandato, come prima.
+         */
+        val video: Boolean = false,
     ) : HubLiveStart() {
         /** Sessione nata da live_start (tap): accept tardivo dell'hub e ripiego classico in locale. */
         val fromRequest: Boolean get() = LiveWake.isRequestOrigin(origin)
@@ -65,6 +71,7 @@ sealed class HubLiveStart {
             if (deliver.isNotEmpty()) o.put("deliver", JSONArray(deliver))
             if (vad.isNotEmpty()) o.put("vad", JSONObject(vad))
             if (device.isNotEmpty()) o.put("device", device)
+            if (video) o.put("video", true)
             var extra = offerExtra?.let { runCatching { JSONObject(it) }.getOrNull() }
             if (extra == null && (command != null || fromRequest)) extra = JSONObject()
             if (extra != null) {

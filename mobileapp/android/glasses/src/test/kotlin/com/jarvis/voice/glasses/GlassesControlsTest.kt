@@ -1,6 +1,7 @@
 package com.jarvis.voice.glasses
 
 import com.jarvis.voice.glasses.GlassesControls.Action
+import com.jarvis.voice.glasses.GlassesControls.Tap
 import com.jarvis.voice.glasses.GlassesInput.CapturePress
 import com.jarvis.voice.glasses.GlassesInput.Direction
 import com.jarvis.voice.shared.HeadState
@@ -9,35 +10,47 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** Comandi degli occhiali (Inputs): cosa fa Jarvis con ogni evento, e il tocco prolungato. */
+/** Comandi degli occhiali (Inputs) dalle misure di T8: cosa fa Jarvis con ogni evento, tocchi, chiusura da chi li indossa. */
 class GlassesControlsTest {
 
     private fun capture(p: CapturePress = CapturePress.SHORT_PRESS) = GlassesInput.Capture(p, "CAPTURE_BUTTON", 1)
-    private val select = GlassesInput.Select("CAPTOUCH", 1)
     private fun nav(d: Direction) = GlassesInput.Nav(d, "CAPTOUCH", 1)
 
-    @Test fun capture_noCameraNoticeInLive_startsLiveAtRest_ignoredInTurn() {
-        assertEquals(Action.NO_CAMERA, GlassesControls.decide(capture(), live = true, state = HeadState.LISTENING))
-        assertEquals(Action.NO_CAMERA, GlassesControls.decide(capture(CapturePress.HOLD), live = true, state = HeadState.SPEAKING))
-        assertEquals(Action.START_LIVE, GlassesControls.decide(capture(), live = false, state = HeadState.IDLE))
+    @Test fun capture_looksInLiveWithCamera_startsLiveAtRest() {
+        assertEquals(Action.LOOK, GlassesControls.decide(capture(), live = true, state = HeadState.LISTENING, camera = true))
+        assertEquals(Action.LOOK, GlassesControls.decide(capture(CapturePress.HOLD), live = true, state = HeadState.SPEAKING, camera = true))
+        assertEquals(Action.NO_CAMERA, GlassesControls.decide(capture(), live = true, state = HeadState.LISTENING, camera = false))
+        assertEquals(Action.START_LIVE, GlassesControls.decide(capture(), live = false, state = HeadState.IDLE, camera = true))
         assertEquals(Action.START_LIVE, GlassesControls.decide(capture(), live = false, state = HeadState.ERROR))
-        assertEquals(Action.NONE, GlassesControls.decide(capture(), live = false, state = HeadState.THINKING))
-        assertEquals(Action.NONE, GlassesControls.decide(capture(CapturePress.DOUBLE_PRESS), live = true, state = HeadState.LISTENING))
+        // Turno classico: niente hub, niente guarda
+        assertEquals(Action.NONE, GlassesControls.decide(capture(), live = false, state = HeadState.THINKING, camera = true))
+        assertEquals(Action.NONE, GlassesControls.decide(capture(CapturePress.DOUBLE_PRESS), live = true, state = HeadState.LISTENING, camera = true))
     }
 
-    @Test fun select_isTheCardAction() {
-        assertEquals(Action.CLOSE, GlassesControls.decide(select, live = true, state = HeadState.LISTENING))
-        assertEquals(Action.DISMISS, GlassesControls.decide(select, live = false, state = HeadState.IDLE))
-        assertEquals(Action.TAP, GlassesControls.decide(select, live = false, state = HeadState.LISTENING))
-        assertEquals(Action.TAP, GlassesControls.decide(select, live = false, state = HeadState.SPEAKING))
-        assertEquals(Action.NONE, GlassesControls.decide(select, live = false, state = HeadState.CONNECTING))
+    @Test fun singleTap_isNeverDestructive() {
+        assertEquals(Action.MUTE_TOGGLE, GlassesControls.decideTap(Tap.SINGLE, live = true, state = HeadState.LISTENING))
+        assertEquals(Action.MUTE_TOGGLE, GlassesControls.decideTap(Tap.SINGLE, live = true, state = HeadState.SPEAKING))
+        assertEquals(Action.TAP, GlassesControls.decideTap(Tap.SINGLE, live = false, state = HeadState.LISTENING))
+        assertEquals(Action.TAP, GlassesControls.decideTap(Tap.SINGLE, live = false, state = HeadState.SPEAKING))
+        assertEquals(Action.NONE, GlassesControls.decideTap(Tap.SINGLE, live = false, state = HeadState.CONNECTING))
+        assertEquals(Action.DISMISS, GlassesControls.decideTap(Tap.SINGLE, live = false, state = HeadState.IDLE))
+        // Un Select non classificato vale come singolo
+        assertEquals(Action.MUTE_TOGGLE, GlassesControls.decide(GlassesInput.Select("NEURAL_BAND", 1), live = true, state = HeadState.LISTENING))
     }
 
-    @Test fun nav_scrollsOrDismisses_otherEventsIgnored() {
+    @Test fun doubleTap_closes() {
+        assertEquals(Action.CLOSE, GlassesControls.decideTap(Tap.DOUBLE, live = true, state = HeadState.LISTENING))
+        assertEquals(Action.CLOSE, GlassesControls.decideTap(Tap.DOUBLE, live = false, state = HeadState.THINKING))
+        assertEquals(Action.CLOSE, GlassesControls.decideTap(Tap.DOUBLE, live = false, state = HeadState.CONNECTING))
+        assertEquals(Action.DISMISS, GlassesControls.decideTap(Tap.DOUBLE, live = false, state = HeadState.IDLE))
+    }
+
+    @Test fun nav_pagesInEveryDirection_neverDismisses() {
         assertEquals(Action.PAGE_PREV, GlassesControls.decide(nav(Direction.UP), true, HeadState.LISTENING))
         assertEquals(Action.PAGE_NEXT, GlassesControls.decide(nav(Direction.DOWN), false, HeadState.IDLE))
-        assertEquals(Action.DISMISS, GlassesControls.decide(nav(Direction.LEFT), false, HeadState.IDLE))
-        assertEquals(Action.DISMISS, GlassesControls.decide(nav(Direction.RIGHT), true, HeadState.SPEAKING))
+        // Touchpad: avanti = RIGHT, indietro = LEFT (T8)
+        assertEquals(Action.PAGE_NEXT, GlassesControls.decide(nav(Direction.RIGHT), true, HeadState.SPEAKING))
+        assertEquals(Action.PAGE_PREV, GlassesControls.decide(nav(Direction.LEFT), false, HeadState.IDLE))
         assertEquals(Action.DISMISS, GlassesControls.decide(GlassesInput.Back("CAPTOUCH", 1), true, HeadState.SPEAKING))
         assertEquals(Action.NONE, GlassesControls.decide(GlassesInput.ActionButton("ACTION_BUTTON", 1), true, HeadState.IDLE))
         assertEquals(Action.NONE, GlassesControls.decide(GlassesInput.Drag("MOVE", 0f, 0f, 1f, 1f, "NEURAL_BAND_DRAG", 1), false, HeadState.IDLE))
@@ -50,10 +63,12 @@ class GlassesControlsTest {
         // Indossati sconosciuto: basta solo con SESSION_ENDED_BY_DEVICE
         assertTrue(GlassesControls.endedByWearer(ended, GlassesLinkState.CONNECTED, true, worn = null))
         assertFalse(GlassesControls.endedByWearer(null, GlassesLinkState.CONNECTED, true, worn = null))
-        // L'errore da solo non basta (non misurato a occhiali piegati): riaggancio come nella 0.5.0
+        // Piega (T8): stesso errore, cerniera CLOSED e DOFFED entro 1,5 s: riaggancio
         assertFalse(GlassesControls.endedByWearer(ended, null, null, null))
         assertFalse(GlassesControls.endedByWearer(ended, GlassesLinkState.CONNECTED, false, worn = true))
+        // Tolti: decisivo, qualunque cosa dica la cerniera
         assertFalse(GlassesControls.endedByWearer(ended, GlassesLinkState.CONNECTED, true, worn = false))
+        assertFalse(GlassesControls.endedByWearer(ended, GlassesLinkState.CONNECTED, null, worn = false))
         // Piegati, scollegati o cerniera sconosciuta
         assertFalse(GlassesControls.endedByWearer(null, GlassesLinkState.CONNECTED, false, worn = true))
         assertFalse(GlassesControls.endedByWearer(null, GlassesLinkState.CONNECTED, null, worn = true))
@@ -61,23 +76,49 @@ class GlassesControlsTest {
         assertFalse(GlassesControls.endedByWearer("DEVICE_DISCONNECTED", GlassesLinkState.CONNECTING, true, worn = true))
     }
 
-    @Test fun selectDedupe_dropsTheTwinOfTheOtherKind() {
-        var now = 1_000L
-        val d = SelectDedupe(clock = { now })
-        assertTrue(d.accept(SelectDedupe.Kind.SELECT))
-        now += 200
-        assertFalse(d.accept(SelectDedupe.Kind.CLICK))       // stesso gesto, già eseguito
-        now += SelectDedupe.WINDOW_MS
-        assertTrue(d.accept(SelectDedupe.Kind.CLICK))        // gesto nuovo
-        now += 100
-        assertFalse(d.accept(SelectDedupe.Kind.SELECT))
-        now += 50
-        assertTrue(d.accept(SelectDedupe.Kind.CLICK))        // stesso tipo: non è un gemello
+    @Test fun pausedWithLensAndActiveInputs_meansBrokenInputs() {
+        assertTrue(GlassesControls.pausedMeansBrokenInputs(lensShown = true, inputsActive = true, interactiveCard = true))
+        // A lente spenta la pausa è quella vera (tap singolo senza contenuto interattivo)
+        assertFalse(GlassesControls.pausedMeansBrokenInputs(lensShown = false, inputsActive = true, interactiveCard = true))
+        // Senza Inputs il tap non dà Select: la pausa non dice niente
+        assertFalse(GlassesControls.pausedMeansBrokenInputs(lensShown = true, inputsActive = false, interactiveCard = true))
+        assertFalse(GlassesControls.pausedMeansBrokenInputs(lensShown = true, inputsActive = true, interactiveCard = false))
+    }
+
+    @Test fun selectClassifier_touchpadSingleWaits_doubleWithinWindow() {
+        val c = SelectClassifier()
+        val first = c.onSelect("CAPTOUCH", 10_000) as SelectClassifier.Result.Pending
+        // secondo tocco a 276 ms sull'orologio degli occhiali (massimo misurato): doppio
+        assertEquals(SelectClassifier.Result.Double, c.onSelect("CAPTOUCH", 10_276))
+        // il singolo in attesa non parte più
+        assertFalse(c.expire(first.token))
+        // terzo tocco della raffica: scartato
+        assertEquals(SelectClassifier.Result.Ignored, c.onSelect("CAPTOUCH", 10_500))
+        // tocco singolo più tardi: in attesa, poi confermato dal tempo
+        val single = c.onSelect("CAPTOUCH", 20_000) as SelectClassifier.Result.Pending
+        assertTrue(c.expire(single.token))
+        assertFalse(c.expire(single.token))
+        assertTrue(c.pendingDelayMs > SelectClassifier.DOUBLE_WINDOW_MS)
+    }
+
+    @Test fun selectClassifier_slowSecondTapIsAnotherSingle_bandIsAlwaysSingle() {
+        val c = SelectClassifier()
+        val a = c.onSelect("CAPTOUCH", 1_000) as SelectClassifier.Result.Pending
+        val b = c.onSelect("CAPTOUCH", 1_000 + SelectClassifier.DOUBLE_WINDOW_MS + 1) as SelectClassifier.Result.Pending
+        assertFalse(c.expire(a.token))   // sostituito dal tocco nuovo (il suo timer arriva dopo)
+        assertTrue(c.expire(b.token))
+        // pinch della Neural Band: subito singolo, e annulla un tocco del touchpad in attesa
+        val p = c.onSelect("CAPTOUCH", 5_000) as SelectClassifier.Result.Pending
+        assertEquals(SelectClassifier.Result.Single, c.onSelect("NEURAL_BAND", 5_100))
+        assertFalse(c.expire(p.token))
+        c.reset()
+        assertTrue(c.onSelect("CAPTOUCH", 6_000) is SelectClassifier.Result.Pending)
     }
 
     @Test fun inputsErrors_inItalian() {
         assertTrue(GlassesErrors.inputs("PERMISSION_DENIED").contains("Developer Mode"))
         assertTrue(GlassesErrors.inputs("ACTIVATION_TIMEOUT").contains("10 secondi"))
         assertTrue(GlassesErrors.inputs("XYZ").contains("XYZ"))
+        assertTrue(GlassesErrors.session("SESSION_ENDED_BY_DEVICE").contains("Neural Band"))
     }
 }

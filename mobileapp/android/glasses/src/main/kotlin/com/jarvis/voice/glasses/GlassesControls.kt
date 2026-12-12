@@ -17,11 +17,19 @@ sealed class GlassesInput {
 
     /** Swipe sul touchpad o sulla Neural Band (la direzione dipende dalle impostazioni degli occhiali). */
     data class Nav(val direction: Direction, override val source: String, override val timestampMs: Long) : GlassesInput()
-    /** Doppio tocco sul touchpad o pinch della Neural Band. */
+    /**
+     * Tocco sul touchpad o pinch della Neural Band. Fase 0 (T8): un tap singolo è UN Select, un
+     * doppio tap sono DUE Select a 211-276 ms sull'orologio degli occhiali (non esiste un evento di
+     * doppio tap); li distingue [SelectClassifier].
+     */
     data class Select(override val source: String, override val timestampMs: Long) : GlassesInput()
-    /** Indietro: nei doc 1.1 non arriva ancora dagli occhiali veri. */
+    /** Indietro: mai arrivato in fase 0 (T8), nemmeno con consumeBack. */
     data class Back(override val source: String, override val timestampMs: Long) : GlassesInput()
-    /** Tasto di cattura (fotocamera): con Inputs attivo non scatta la foto di Meta. */
+    /**
+     * Tasto di cattura (fotocamera): un evento per gesto (SHORT_PRESS, HOLD, DOUBLE_PRESS). Con
+     * una sessione DAT aperta la foto di Meta non scatta mai (T8); senza contenuto interattivo
+     * sulla lente l'evento non arriva.
+     */
     data class Capture(val press: CapturePress, override val source: String, override val timestampMs: Long) : GlassesInput()
     /** Tasto azione: non validato su tutti gli occhiali, per ora ignorato. */
     data class ActionButton(override val source: String, override val timestampMs: Long) : GlassesInput()
@@ -44,31 +52,39 @@ enum class InputsStatus {
 
 /**
  * Cosa fa Jarvis con un comando degli occhiali. Solo la decisione (testabile in JVM): eseguirla
- * tocca a chi la usa (GlassesLink).
- *
- * Mappatura:
- *  - tasto di cattura (pressione breve o lunga) = "guarda". Oggi non può guardare davvero: la
- *    fotocamera degli occhiali non c'è ([GlassesCamera.IMPLEMENTED] false), l'offer non dichiara
- *    `video` e quindi l'hub non dichiara a Gemini lo strumento `guarda` (session.py, solo con
- *    `channel.video_allowed`). In live si avvisa sulla lente ("Fotocamera non ancora collegata"),
- *    a riposo parte una live normale; durante un turno classico niente (log). Quando arriverà la
- *    fotocamera serve un messaggio `look` dedicato nell'hub, che chiami `_take_frame` con una nota
- *    di sistema sua: il messaggio `announce` NON va bene (l'hub lo incornicia come "annuncio da
- *    dare adesso" e Gemini lo leggerebbe ad alta voce);
- *  - Select (doppio tocco, pinch) = azione della card: nel turno come il tap sul volto (ho finito
- *    di parlare, oppure smetti di parlare), nella live chiude la live, a riposo chiude la risposta;
- *  - Nav su e giù = scorre il testo della card a pagine; Nav destra e sinistra, Back = nascondi;
- *  - Drag e tasto azione ignorati.
+ * tocca a chi la usa (GlassesLink). Mappatura dalle misure della fase 0 (T8, DAT-FASE0.md):
+ *  - tocco sul touchpad: SINGOLO = azione non distruttiva (nel turno come il tap sul volto, nella
+ *    live microfono muto o di nuovo acceso, a riposo chiude la risposta); DOPPIO (due Select
+ *    entro [SelectClassifier.DOUBLE_WINDOW_MS]) = chiude live o turno e la sessione. Il pinch
+ *    della Neural Band vale sempre come singolo (vedi [Tap]);
+ *  - tasto di cattura (pressione breve o lunga) = "guarda": con la fotocamera disponibile, in live
+ *    scatta una foto nitida ([GlassesCamera.detailPhoto]) per la prossima domanda e a riposo apre
+ *    una live e scatta la foto; senza fotocamera in live un avviso sulla lente, a riposo una live
+ *    normale; nel turno classico niente (l'hub, e quindi `guarda`, c'è solo nella live). L'hub non ha ancora un messaggio `look`: la foto la usa il primo `guarda`
+ *    di Gemini (l'utente chiede "cosa vedi?"). Il messaggio `announce` NON va bene (l'hub lo
+ *    incornicia come "annuncio da dare adesso" e Gemini lo leggerebbe ad alta voce). Doppia
+ *    pressione ignorata;
+ *  - swipe (Nav): avanti (RIGHT) e giù = pagina successiva della card lunga, indietro (LEFT) e su =
+ *    pagina precedente. Lo swipe laterale NON nasconde più la card (fase 0: è il gesto naturale per
+ *    "avanti", e a riposo chiudeva la sessione);
+ *  - Back = nascondi (mai arrivato in fase 0); Drag e tasto azione ignorati.
  */
 object GlassesControls {
 
+    /** Tocco classificato: [SINGLE] anche per il pinch della band e per il tasto della card. */
+    enum class Tap { SINGLE, DOUBLE }
+
     enum class Action {
-        /** Live in corso: "guarda" non disponibile (niente fotocamera), avviso sulla lente. */
+        /** Live: foto nitida per la prossima domanda ("guarda"). */
+        LOOK,
+        /** Live in corso senza fotocamera disponibile: avviso sulla lente. */
         NO_CAMERA,
-        /** A riposo: aprire una live normale (senza fotocamera non si può guardare). */
+        /** A riposo: aprire una live (e, con la fotocamera, scattare la foto). */
         START_LIVE,
         /** Come il tap sul volto (turno classico: flush o stop della voce). */
         TAP,
+        /** Live: microfono verso l'hub muto, oppure di nuovo acceso. */
+        MUTE_TOGGLE,
         /** Chiudere live o turno e la sessione, come il tasto "Chiudi". */
         CLOSE,
         /** Nascondere la card: a riposo chiude la sessione, in corso aspetta la novità successiva. */
@@ -79,73 +95,147 @@ object GlassesControls {
     }
 
     /** Avviso sulla lente quando si preme il tasto di cattura in live senza fotocamera. */
-    const val NO_CAMERA_NOTICE = "Fotocamera non ancora collegata"
+    const val NO_CAMERA_NOTICE = "Fotocamera non disponibile"
 
     /** Tra due pressioni del tasto di cattura: una pressione ripetuta non apre due live. */
     const val CAPTURE_DEBOUNCE_MS = 3_000L
 
-    fun decide(input: GlassesInput, live: Boolean, state: HeadState): Action {
+    /**
+     * Comando non di tocco (i Select passano da [SelectClassifier] e poi da [decideTap]).
+     * [camera] = fotocamera degli occhiali utilizzabile adesso (permesso in Meta AI, preferenza).
+     */
+    fun decide(input: GlassesInput, live: Boolean, state: HeadState, camera: Boolean = false): Action {
         val idle = !live && (state == HeadState.IDLE || state == HeadState.ERROR)
         return when (input) {
             is GlassesInput.Capture -> when {
                 input.press == GlassesInput.CapturePress.DOUBLE_PRESS -> Action.NONE
-                live -> Action.NO_CAMERA
                 idle -> Action.START_LIVE
+                live && camera -> Action.LOOK
+                live -> Action.NO_CAMERA
+                // Turno classico: niente hub, niente `guarda`
                 else -> Action.NONE
             }
-            is GlassesInput.Select -> when {
-                live -> Action.CLOSE
-                idle -> Action.DISMISS
-                state == HeadState.CONNECTING -> Action.NONE
-                else -> Action.TAP
-            }
+            // Un Select arrivato qui non è stato classificato: vale come tocco singolo
+            is GlassesInput.Select -> decideTap(Tap.SINGLE, live, state)
             is GlassesInput.Nav -> when (input.direction) {
-                GlassesInput.Direction.UP -> Action.PAGE_PREV
-                GlassesInput.Direction.DOWN -> Action.PAGE_NEXT
-                GlassesInput.Direction.LEFT, GlassesInput.Direction.RIGHT -> Action.DISMISS
+                GlassesInput.Direction.UP, GlassesInput.Direction.LEFT -> Action.PAGE_PREV
+                GlassesInput.Direction.DOWN, GlassesInput.Direction.RIGHT -> Action.PAGE_NEXT
             }
             is GlassesInput.Back -> Action.DISMISS
             is GlassesInput.ActionButton, is GlassesInput.Drag -> Action.NONE
         }
     }
 
+    /** Tocco (touchpad, pinch della band o tasto della card) già classificato. */
+    fun decideTap(tap: Tap, live: Boolean, state: HeadState): Action {
+        val idle = !live && (state == HeadState.IDLE || state == HeadState.ERROR)
+        return when {
+            idle -> Action.DISMISS
+            tap == Tap.DOUBLE -> Action.CLOSE
+            live -> Action.MUTE_TOGGLE
+            state == HeadState.CONNECTING -> Action.NONE
+            else -> Action.TAP
+        }
+    }
+
     /**
-     * La sessione si è fermata da sola mentre serviva: è stato chi indossa gli occhiali (tocco
-     * prolungato sul touchpad, "Hey Meta", un'altra app) e non una caduta? Non misurato sugli
-     * occhiali veri (T8 della lab, fase "piega e riapri"), quindi la regola è stretta: occhiali
-     * ancora collegati, aperti e indossati, oppure collegati e aperti con SESSION_ENDED_BY_DEVICE se
-     * lo stato "indossati" non è noto. Allora la live si chiude pulita invece di riagganciare.
-     * Piegati, scollegati, tolti o stato sconosciuto = riaggancio, come nella 0.5.0.
+     * La sessione si è fermata da sola mentre serviva: è stato chi indossa gli occhiali e non una
+     * caduta? Fase 0 (T8): la piega dà sempre SESSION_ENDED_BY_DEVICE con il link CONNECTED, e
+     * CLOSED e DOFFED arrivano da 118 ms prima a 928 ms dopo l'errore, quindi a
+     * [GlassesSession.WEARER_CHECK_DELAY_MS] (1,5 s) la cerniera dice già CLOSED (margine minimo
+     * 572 ms). Il tocco prolungato sul touchpad NON chiude la sessione (apre Meta AI, invisibile per
+     * il DAT). Le tre chiusure misurate con occhiali collegati, aperti e indossati sono
+     * probabilmente il gesto di uscita della Neural Band (dito medio) o un'invocazione di Meta AI:
+     * chiuderle pulite è giusto.
+     *
+     * Regola: occhiali collegati, aperti e indossati, oppure collegati e aperti con
+     * SESSION_ENDED_BY_DEVICE se lo stato "indossati" non è noto. `worn == false` è decisivo
+     * (DOFFED entro 224 ms dalla piega): mai chiusura da chi indossa, si riaggancia. Piegati,
+     * scollegati o stato sconosciuto = riaggancio.
      */
     fun endedByWearer(lastError: String?, link: GlassesLinkState?, hingeOpen: Boolean?, worn: Boolean?): Boolean {
+        if (worn == false) return false
         if (link != GlassesLinkState.CONNECTED || hingeOpen != true) return false
         return worn == true || (worn == null && lastError == "SESSION_ENDED_BY_DEVICE")
     }
+
+    /**
+     * Sessione PAUSED con la lente accesa, Inputs ACTIVE e card con pulsanti: con Inputs che
+     * funziona un tocco dà Select e mai la pausa (T8), quindi i comandi non arrivano più (schema
+     * di `app (3)` fase A: sessione vecchia presa in carico da Meta AI). Va riaperta.
+     */
+    fun pausedMeansBrokenInputs(lensShown: Boolean, inputsActive: Boolean, interactiveCard: Boolean): Boolean =
+        lensShown && inputsActive && interactiveCard
 }
 
 /**
- * Select e tasto della card possono arrivare entrambi per lo stesso tocco (con Inputs attivo non è
- * documentato se l'onClick della lente scatta ancora): il secondo, se di tipo diverso ed entro
- * [windowMs], si scarta.
+ * Tap singolo o doppio dai Select del touchpad (fase 0, T8: un doppio tap sono due Select a
+ * 211-276 ms sull'orologio degli occhiali). Si confrontano i [GlassesInput.timestampMs] degli
+ * occhiali, non l'orario d'arrivo sul telefono (il Bluetooth li può raggruppare).
+ *
+ * Il primo Select del touchpad resta in attesa: se ne arriva un secondo entro [windowMs] è un
+ * DOPPIO, altrimenti chi lo usa, scaduto il tempo ([pendingDelayMs] sull'orologio del telefono),
+ * chiama [expire] e il singolo parte. Il pinch della Neural Band (e ogni sorgente diversa dal
+ * touchpad) è sempre singolo e subito. Il terzo tocco di una raffica dopo un doppio si scarta.
+ * Non thread-safe: si usa dal loop unico dei comandi.
  */
-class SelectDedupe(private val clock: () -> Long, private val windowMs: Long = WINDOW_MS) {
-    enum class Kind { SELECT, CLICK }
+class SelectClassifier(private val windowMs: Long = DOUBLE_WINDOW_MS) {
 
-    private var last: Kind? = null
-    private var lastAt = 0L
+    sealed class Result {
+        /** Tocco singolo da eseguire subito (band, tasto della card). */
+        object Single : Result()
+        /** Primo tocco del touchpad: aspettare [pendingDelayMs], poi [expire] con [token]. */
+        data class Pending(val token: Long) : Result()
+        /** Secondo tocco entro la finestra: doppio. */
+        object Double : Result()
+        /** Tocco in più subito dopo un doppio: scartato. */
+        object Ignored : Result()
+    }
 
-    /** true = da eseguire; false = gemello dell'altro tipo appena eseguito. */
-    @Synchronized
-    fun accept(kind: Kind): Boolean {
-        val now = clock()
-        val prev = last
-        if (prev != null && prev != kind && now - lastAt < windowMs) return false
-        last = kind
-        lastAt = now
+    private var pendingToken: Long? = null
+    private var pendingTs = 0L
+    private var lastDoubleTs: Long? = null
+    private var nextToken = 1L
+
+    /** Attesa sul telefono prima di dare per singolo un tocco del touchpad (finestra più margine di trasporto). */
+    val pendingDelayMs: Long get() = windowMs + TRANSPORT_MARGIN_MS
+
+    fun onSelect(source: String, glassesTs: Long): Result {
+        if (source != TOUCHPAD) {
+            pendingToken = null
+            return Result.Single
+        }
+        lastDoubleTs?.let { if (glassesTs - it in 0..windowMs) return Result.Ignored }
+        val pending = pendingToken
+        if (pending != null && glassesTs - pendingTs in 0..windowMs) {
+            pendingToken = null
+            lastDoubleTs = glassesTs
+            return Result.Double
+        }
+        val token = nextToken++
+        pendingToken = token
+        pendingTs = glassesTs
+        return Result.Pending(token)
+    }
+
+    /** Tempo scaduto per [token]: true = era ancora in attesa, quindi è un tocco singolo. */
+    fun expire(token: Long): Boolean {
+        if (pendingToken != token) return false
+        pendingToken = null
         return true
     }
 
+    /** Dimentica il tocco in attesa (comandi spenti, service staccato). */
+    fun reset() {
+        pendingToken = null
+        lastDoubleTs = null
+    }
+
     companion object {
-        const val WINDOW_MS = 800L
+        /** Finestra del doppio tap sull'orologio degli occhiali (misurati 211-276 ms). */
+        const val DOUBLE_WINDOW_MS = 380L
+        /** Margine per il secondo Select in viaggio verso il telefono. */
+        const val TRANSPORT_MARGIN_MS = 150L
+        const val TOUCHPAD = "CAPTOUCH"
     }
 }

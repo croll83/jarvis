@@ -1,0 +1,51 @@
+package com.jarvis.voice.glasses
+
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Test
+
+/** Fotogrammi dello stream (I420), dimensioni della foto per l'hub, scelta dell'immagine. */
+class CameraFramesTest {
+
+    @Test fun layout_tightForTheMeasuredSizes() {
+        // T4/T5: LOW, MEDIUM, HIGH sempre senza margini
+        assertEquals(360 to 640, CameraFrames.guessLayout(360, 640, 345_600))
+        assertEquals(504 to 896, CameraFrames.guessLayout(504, 896, 677_376))
+        assertEquals(720 to 1280, CameraFrames.guessLayout(720, 1280, 1_382_400))
+        // con margini: stride allineato a 512
+        assertEquals(512 to 896, CameraFrames.guessLayout(504, 896, 512 * 896 * 3 / 2))
+        assertNull(CameraFrames.guessLayout(504, 896, 123))
+    }
+
+    @Test fun i420ToNv21_interleavesVThenU() {
+        // 4x2: Y 8 byte, U 2, V 2
+        val y = ByteArray(8) { it.toByte() }
+        val u = byteArrayOf(100, 101)
+        val v = byteArrayOf(50, 51)
+        val nv21 = CameraFrames.i420ToNv21(y + u + v, 4, 2)!!
+        assertArrayEquals(y + byteArrayOf(50, 100, 51, 101), nv21)
+    }
+
+    @Test fun i420ToNv21_dropsRowPadding() {
+        // 2x2 con stride 4 e slice 2: righe Y di 4 byte, crominanza con passo 2
+        val src = byteArrayOf(1, 2, 0, 0, 3, 4, 0, 0, /* U */ 9, 0, /* V */ 7, 0)
+        val nv21 = CameraFrames.i420ToNv21(src, 2, 2, stride = 4, slice = 2)!!
+        assertArrayEquals(byteArrayOf(1, 2, 3, 4, 7, 9), nv21)
+        assertNull(CameraFrames.i420ToNv21(ByteArray(5), 2, 2, stride = 4, slice = 2))
+    }
+
+    @Test fun scaledSize_longSideAt1024_neverUpscales() {
+        // capturePhoto: HEIC 1440x1080 (T4)
+        assertEquals(1024 to 768, CameraFrames.scaledSize(1440, 1080))
+        assertEquals(768 to 1024, CameraFrames.scaledSize(1080, 1440))
+        assertEquals(504 to 896, CameraFrames.scaledSize(504, 896))
+    }
+
+    @Test fun source_detailPhotoOnlyRightAfterTheCaptureButton() {
+        assertEquals(CameraFrames.Source.STREAM, CameraFrames.source(null))
+        assertEquals(CameraFrames.Source.DETAIL, CameraFrames.source(0))
+        assertEquals(CameraFrames.Source.DETAIL, CameraFrames.source(CameraFrames.DETAIL_TTL_MS - 1))
+        assertEquals(CameraFrames.Source.STREAM, CameraFrames.source(CameraFrames.DETAIL_TTL_MS))
+    }
+}

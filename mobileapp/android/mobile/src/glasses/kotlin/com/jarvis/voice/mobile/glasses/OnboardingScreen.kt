@@ -445,11 +445,11 @@ private fun PermissionsStep(resumeTick: Int) {
         title = "Fotocamera degli occhiali (in Meta AI), facoltativa",
         detail = if (!registered) {
             "Si concede dentro Meta AI dopo la registrazione (passo 3): torna qui dopo. " +
-                "Per ora Jarvis non usa la fotocamera (arriverà con \"guarda\")."
+                "Serve a \"guarda\": nella live Jarvis può chiedere una foto agli occhiali."
         } else {
             (camError?.let { "$it\n" } ?: "") +
                 "Si apre Meta AI: scegli \"Consenti sempre\" (o \"Consenti una volta\") e torna qui. " +
-                "Per ora Jarvis non usa la fotocamera (arriverà con \"guarda\")."
+                "Serve a \"guarda\": nella live Jarvis può chiedere una foto agli occhiali."
         },
     ) {
         OutlinedButton(onClick = { camLauncher.launch(Unit) }, enabled = registered) { Text("Concedi in Meta AI") }
@@ -573,7 +573,7 @@ private fun LensStep() {
 
     Hint(
         "Indossa gli occhiali e tocca \"Mostra sulla lente\": apro una sessione e mando una card di benvenuto. " +
-            "Non toccare il touchpad durante la prova (un tocco mette in pausa la sessione)."
+            "Non toccare il touchpad durante la prova (un tocco chiude la card)."
     )
     CheckCard(
         state = when (phase) {
@@ -700,8 +700,11 @@ private fun SummaryStep(resumeTick: Int) {
             "quando c'è qualcosa da mostrare: senza novità Jarvis la spegne (da sola resterebbe accesa e " +
             "consumerebbe batteria), a fine turno la risposta resta qualche secondo, poi la sessione si chiude " +
             "e gli occhiali tornano a Meta AI. I tempi si cambiano nelle impostazioni degli occhiali. " +
-            "\"Chiudi\" sulla lente chiude la live e spegne la lente. Un tocco singolo sul touchpad mette in " +
-            "pausa la sessione, un tocco prolungato la chiude.",
+            "Un aggiornamento che cambia solo il testo fa lampeggiare la lente, così lo noti. Comandi: un tocco " +
+            "sul touchpad (o un pinch della Neural Band) fa l'azione della card (nel turno \"ho finito\" o " +
+            "\"interrompi\", nella live spegne o riaccende il microfono), un doppio tocco chiude, gli swipe " +
+            "scorrono il testo lungo, il tasto della fotocamera guarda. Il tocco prolungato apre Meta AI e non " +
+            "chiude Jarvis.",
     )
     CheckCard(
         CheckState.INFO, "Orchestrator",
@@ -712,7 +715,9 @@ private fun SummaryStep(resumeTick: Int) {
         CheckState.INFO, "Limiti di oggi",
         "Turni e live partono solo con il servizio di Jarvis acceso col microfono: se Android non lo concede " +
             "(telefono bloccato, servizio avviato da solo) compare \"tocca per parlare\". " +
-            "La fotocamera non è ancora collegata. \"Hey Meta, apri Jarvis\" non funziona sul Display.",
+            "Il tasto della fotocamera non fa ancora rispondere Jarvis da solo: scatta la foto, poi chiedi " +
+            "\"cosa vedi?\". L'avvio a voce (\"Hey Meta, apri Jarvis\") non è disponibile in Developer Mode: " +
+            "restano app, tile, notifica, telecomando e tasto della fotocamera.",
     )
 }
 

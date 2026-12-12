@@ -11,6 +11,7 @@ import com.meta.wearable.dat.display.addDisplay
 import com.meta.wearable.dat.display.removeDisplay
 import com.meta.wearable.dat.display.types.DisplayConfiguration
 import com.meta.wearable.dat.display.types.DisplayState
+import com.meta.wearable.dat.display.views.ActionRole
 import com.meta.wearable.dat.display.views.Alignment
 import com.meta.wearable.dat.display.views.ButtonStyle
 import com.meta.wearable.dat.display.views.ContentScope
@@ -44,29 +45,39 @@ import kotlinx.coroutines.withTimeoutOrNull
 /**
  * Una sessione DAT con la lente: sessione (AutoDeviceSelector) + capability Display, card a tutto
  * schermo con sendContent. Stesse sequenze della lab di fase 0 e di DisplayAccess 1.1.1:
- *  - sessione: start(), attesa di STARTED; PAUSED (tap singolo sul touchpad) si riprende con
- *    resume() senza ricrearla; una sessione STOPPED non riparte, se ne crea una nuova;
+ *  - sessione: start(), attesa di STARTED; PAUSED (tap singolo sul touchpad senza contenuto
+ *    interattivo, cioè a lente spenta) si riprende con resume() senza ricrearla; una sessione
+ *    STOPPED non riparte, se ne crea una nuova;
  *  - lente: parte in STOPPED e passa a STARTING solo dopo il ritorno di addDisplay, quindi
  *    STOPPED vale come "fallita" solo dopo essere uscita da STOPPED (hasStarted dell'esempio);
  *  - una lente ferma resta agganciata: removeDisplay prima di un nuovo addDisplay, altrimenti
  *    CAPABILITY_ALREADY_ADDED.
  * Se la sessione cade mentre serve ancora (occhiali piegati e riaperti, scollegati, un'altra app)
  * si riaggancia da sola appena gli occhiali sono di nuovo collegati e aperti, per [RECONNECT_WINDOW_MS].
+ * Dopo lo stop di uno stream della fotocamera il link fa DISCONNECTED/CONNECTED in circa 0,5 s
+ * senza fermare la sessione (fase 0, T4): attesa del link e [ConnectRetry] lo assorbono.
  *
  * Le sessioni si aprono quando servono e si chiudono subito dopo ([close]): mentre è aperta, il
  * Display è in uso esclusivo e il touchpad mette in pausa invece di servire Meta AI.
  *
  * La lente da sola non si spegne mai (fase 0, T2/T2b): chi la usa la spegne con [close] oppure,
  * se un'altra capability (fotocamera, HFP) usa ancora la sessione, con [releaseDisplay], che toglie
- * solo il Display (stato [Status.LENS_OFF]); [open] la riaccende (addDisplay misurato in 52 ms) e,
- * se la lente non riparte sulla sessione già aperta, riapre da zero. Chi decide quando è
+ * solo il Display (stato [Status.LENS_OFF]); [open] la riaccende e, se la lente non riparte sulla
+ * sessione già aperta, riapre da zero. Riaprire da sessione chiusa costa 0,8-0,9 s (fase 0: il
+ * primo addDisplay di una sessione circa 650 ms; 52 ms solo dopo un altro). Chi decide quando è
  * [LensAutoOff] con [LensPolicy].
  *
  * Comandi degli occhiali ([inputsWanted], capability Inputs, Beta): agganciati a ogni sessione
  * avviata, prima della lente (come BirdSpotter 1.1.1); gli eventi escono come [GlassesInput] da
  * [onInput]. Se Inputs è negata o non c'è, si registra l'errore ([inputsError]) e si va avanti:
  * restano il tasto della card e i comandi del telefono. Con [wearerCloseEnabled] una sessione
- * fermata da chi indossa gli occhiali (tocco prolungato) non si riaggancia: [onEndedByWearer].
+ * fermata da chi indossa gli occhiali (gesto di uscita della Neural Band, Meta AI; NON il tocco
+ * prolungato, che apre Meta AI senza fermare la sessione) non si riaggancia: [onEndedByWearer].
+ * Una pausa con la lente accesa e Inputs ACTIVE vuol dire comandi guasti: si riapre la sessione
+ * (al più [MAX_SESSION_REVIVALS] volte), vedi [GlassesControls.pausedMeansBrokenInputs].
+ *
+ * La fotocamera ([GlassesCamera]) usa la stessa sessione: [withStartedSession] la apre se serve
+ * (anche senza lente) e lo smontaggio la avvisa con [onSessionGone].
  */
 class GlassesSession(private val scope: CoroutineScope) {
 
@@ -102,8 +113,14 @@ class GlassesSession(private val scope: CoroutineScope) {
     /** Ultimo errore, già in italiano; azzerato a ogni apertura riuscita. */
     val error: StateFlow<String?> = _error.asStateFlow()
 
-    /** Tasto "Chiudi" della card toccato sulla lente (touchpad o Neural Band). */
+    /** Tasto "Chiudi" della card toccato sulla lente (onClick: arriva solo senza Inputs attiva). */
     @Volatile var onCloseTapped: (() -> Unit)? = null
+
+    /** Tasto dell'azione della card ([LensCard.actionLabel]) toccato sulla lente (onClick, senza Inputs). */
+    @Volatile var onActionTapped: (() -> Unit)? = null
+
+    /** Sessione smontata (chiusa, caduta, riaperta): chi la usava (fotocamera) la lascia. Sotto il mutex. */
+    @Volatile internal var onSessionGone: (() -> Unit)? = null
 
     /** Chiedere la capability Inputs alla prossima sessione (preferenza "Usa i comandi degli occhiali"). */
     @Volatile var inputsWanted: () -> Boolean = { false }
@@ -114,7 +131,7 @@ class GlassesSession(private val scope: CoroutineScope) {
     /** Una sessione fermata da chi indossa gli occhiali si chiude invece di riagganciarsi. */
     @Volatile var wearerCloseEnabled: () -> Boolean = { false }
 
-    /** Sessione chiusa da chi indossa gli occhiali (tocco prolungato, "Hey Meta", un'altra app). */
+    /** Sessione chiusa da chi indossa gli occhiali (gesto di uscita della band, Meta AI, un'altra app). */
     @Volatile var onEndedByWearer: (() -> Unit)? = null
 
     private val _inputs = MutableStateFlow(InputsStatus.OFF)
@@ -129,7 +146,9 @@ class GlassesSession(private val scope: CoroutineScope) {
     private var inputsJobs: List<Job> = emptyList()
     /** Riattivazioni dei comandi su questa sessione (BirdSpotter: dopo una foto tacciono). */
     private var inputsRevivals = 0
-    /** Ultimo errore di sessione (nome DAT): distingue il tocco prolungato da una caduta. */
+    /** Riaperture della sessione per comandi guasti (pausa con la lente accesa), azzerate da [close]. */
+    @Volatile private var sessionRevivals = 0
+    /** Ultimo errore di sessione (nome DAT): distingue la chiusura di chi indossa da una caduta. */
     @Volatile private var lastSessionError: String? = null
     private var endCheckJob: Job? = null
 
@@ -144,6 +163,13 @@ class GlassesSession(private val scope: CoroutineScope) {
     /** true tra open() e releaseDisplay()/close(): il riaggancio rimette anche la lente. */
     @Volatile private var displayWanted = false
     @Volatile private var lastCard: LensCard? = null
+
+    private val _pausedWithoutLens = MutableStateFlow(false)
+    /**
+     * Sessione in pausa (tap singolo) senza la lente: l'unica pausa "vera" (con la lente accesa la
+     * card è interattiva e il tap dà Select). La live tiene muto il microfono finché dura.
+     */
+    val pausedWithoutLens: StateFlow<Boolean> = _pausedWithoutLens.asStateFlow()
 
     /** Apre (o riprende) sessione e lente. true = pronta per [show]. */
     suspend fun open(): Boolean = mutex.withLock {
@@ -195,6 +221,22 @@ class GlassesSession(private val scope: CoroutineScope) {
         runCatching { s.removeDisplay() }.onFailure { Log.w(tag, "removeDisplay: ${it.message}") }
         Log.i(tag, "lente spenta (removeDisplay in ${SystemClock.elapsedRealtime() - t0} ms), sessione aperta")
         if (_status.value == Status.READY || _status.value == Status.OPENING) _status.value = Status.LENS_OFF
+    }
+
+    /**
+     * Esegue [block] con una sessione avviata, aprendola se serve (senza riaccendere una lente
+     * spenta: a lente spenta la sessione resta LENS_OFF). null = sessione non apribile. Per la
+     * fotocamera: [block] gira sotto il mutex, quindi deve essere breve (addCamera, start).
+     */
+    internal suspend fun <T> withStartedSession(block: (DeviceSession) -> T): T? = mutex.withLock {
+        val current = session
+        val s = if (current != null && wanted && current.state.value == DeviceSessionState.STARTED) {
+            current
+        } else {
+            if (!openLocked()) return@withLock null
+            session ?: return@withLock null
+        }
+        block(s)
     }
 
     private suspend fun ensureSession(): DeviceSession? {
@@ -353,15 +395,25 @@ class GlassesSession(private val scope: CoroutineScope) {
         if (session !== s) return
         Log.i(tag, "sessione $st")
         when (st) {
-            DeviceSessionState.PAUSED -> _status.value = Status.PAUSED
-            DeviceSessionState.STARTED ->
+            DeviceSessionState.PAUSED -> {
+                val lensShown = display != null && displayState == DisplayState.STARTED
+                _pausedWithoutLens.value = display == null
+                _status.value = Status.PAUSED
+                if (GlassesControls.pausedMeansBrokenInputs(lensShown, _inputs.value == InputsStatus.ACTIVE, lastCard != null)) {
+                    reviveSession(s)
+                }
+            }
+            DeviceSessionState.STARTED -> {
+                _pausedWithoutLens.value = false
                 if (_status.value == Status.PAUSED) _status.value = when {
                     display != null -> Status.READY
                     !displayWanted -> Status.LENS_OFF
                     else -> Status.OPENING
                 }
+            }
             DeviceSessionState.STOPPED -> if (wanted && _status.value != Status.OPENING) {
-                // Occhiali piegati, scollegati, tap prolungato, un'altra app: la sessione non riparte
+                // Occhiali piegati, scollegati, gesto di uscita della band, Meta AI, un'altra app:
+                // la sessione non riparte
                 if (wearerCloseEnabled()) checkWearerEnd(s) else scheduleReconnect()
             } else if (!wanted) {
                 _status.value = if (_error.value != null) Status.FAILED else Status.CLOSED
@@ -371,10 +423,33 @@ class GlassesSession(private val scope: CoroutineScope) {
     }
 
     /**
+     * PAUSED con la lente accesa, Inputs ACTIVE e una card (sempre con pulsanti): Inputs non
+     * funziona più (fase 0, `app (3)` fase A: Inputs ACTIVE ma nessun evento, i tap danno la pausa
+     * di sistema). Si riapre la sessione (chiudi, apri, Inputs, lente, ultima card), al più
+     * [MAX_SESSION_REVIVALS] volte fino alla prossima [close].
+     */
+    private fun reviveSession(s: DeviceSession) {
+        if (sessionRevivals >= MAX_SESSION_REVIVALS) {
+            Log.w(tag, "sessione in pausa con la lente accesa e i comandi attivi: comandi guasti, già riaperta $sessionRevivals volte, lascio stare")
+            return
+        }
+        sessionRevivals++
+        Log.w(tag, "sessione in pausa con la lente accesa e i comandi attivi: comandi guasti, riapro la sessione ($sessionRevivals/$MAX_SESSION_REVIVALS)")
+        scope.launch {
+            val ok = mutex.withLock {
+                if (session !== s || !wanted || s.state.value != DeviceSessionState.PAUSED) return@withLock false
+                teardown()
+                openLocked()
+            }
+            if (ok) lastCard?.let { show(it) }
+        }
+    }
+
+    /**
      * Sessione fermata mentre serviva, con i comandi degli occhiali accesi: se l'ha chiusa chi li
      * indossa ([GlassesControls.endedByWearer]: occhiali ancora collegati, aperti e indossati) si
-     * chiude tutto e si avvisa [onEndedByWearer]; altrimenti
-     * riaggancio come sempre. Lo stato della cerniera arriva dopo lo STOPPED: si guarda dopo
+     * chiude tutto e si avvisa [onEndedByWearer]; altrimenti riaggancio come sempre. Cerniera e
+     * indossati arrivano fino a 928 ms dopo l'errore (fase 0, piega): si guarda dopo
      * [WEARER_CHECK_DELAY_MS].
      */
     private fun checkWearerEnd(s: DeviceSession) {
@@ -475,6 +550,7 @@ class GlassesSession(private val scope: CoroutineScope) {
     fun close() {
         wanted = false
         displayWanted = false
+        sessionRevivals = 0
         reconnectJob?.cancel()
         reconnectJob = null
         endCheckJob?.cancel()
@@ -494,6 +570,8 @@ class GlassesSession(private val scope: CoroutineScope) {
     /** Smonta lente e sessione (come closeSession della lab). Sotto [mutex] o prima di ricrearle. */
     private fun teardown() {
         val s = session ?: return
+        _pausedWithoutLens.value = false
+        runCatching { onSessionGone?.invoke() }.onFailure { Log.w(tag, "fotocamera allo smontaggio: ${it.message}") }
         detachInputs(s)
         runCatching { if (display != null) s.removeDisplay() }
         displayJob?.cancel(); displayJob = null
@@ -698,27 +776,56 @@ class GlassesSession(private val scope: CoroutineScope) {
         return false
     }
 
+    /**
+     * Card a tutto schermo. Sempre almeno un pulsante (fase 0, T8: senza contenuto interattivo non
+     * arrivano né Select né Capture): l'azione del tocco singolo, se c'è, con il fuoco iniziale
+     * (ActionRole.PRIMARY, senza fuoco serviva uno swipe in giù), poi "Chiudi". Una card senza
+     * testo né icona ([LensStatus.blank]) lascia solo i pulsanti.
+     */
     private fun ContentScope.render(card: LensCard) {
         flexBox(direction = Direction.COLUMN, gap = 12) {
-            flexBox(padding = 24, background = FlexBoxBackground.CARD) {
-                flexBox(direction = Direction.ROW, gap = 12, crossAlignment = Alignment.CENTER) {
-                    card.icon.iconName()?.let { icon(it) }
-                    text(card.title, style = TextStyle.HEADING)
+            val hasText = card.title.isNotEmpty() || card.body.isNotEmpty() || card.meta.isNotEmpty() || card.icon != LensIcon.NONE
+            if (hasText) {
+                flexBox(padding = 24, background = FlexBoxBackground.CARD) {
+                    if (card.title.isNotEmpty() || card.icon != LensIcon.NONE) {
+                        flexBox(direction = Direction.ROW, gap = 12, crossAlignment = Alignment.CENTER) {
+                            card.icon.iconName()?.let { icon(it) }
+                            if (card.title.isNotEmpty()) text(card.title, style = TextStyle.HEADING)
+                        }
+                    }
+                    if (card.body.isNotEmpty()) text(card.body, style = TextStyle.BODY)
+                    if (card.meta.isNotEmpty()) text(card.meta, style = TextStyle.META, color = TextColor.SECONDARY)
                 }
-                if (card.body.isNotEmpty()) text(card.body, style = TextStyle.BODY)
-                if (card.meta.isNotEmpty()) text(card.meta, style = TextStyle.META, color = TextColor.SECONDARY)
             }
-            if (card.closeLabel.isNotEmpty()) {
-                buttonGroup {
+            val close = LensStatus.closeLabelOf(card)
+            buttonGroup {
+                if (card.actionLabel.isNotEmpty()) {
                     button(
-                        card.closeLabel,
+                        card.actionLabel,
+                        style = ButtonStyle.PRIMARY,
+                        iconName = card.actionIconName(),
+                        onClick = { onActionTapped?.invoke() },
+                        actionRole = ActionRole.PRIMARY,
+                    )
+                    button(close, style = ButtonStyle.SECONDARY, iconName = IconName.X, onClick = { onCloseTapped?.invoke() })
+                } else {
+                    button(
+                        close,
                         style = ButtonStyle.SECONDARY,
                         iconName = IconName.X,
                         onClick = { onCloseTapped?.invoke() },
+                        actionRole = ActionRole.PRIMARY,
                     )
                 }
             }
         }
+    }
+
+    private fun LensCard.actionIconName(): IconName = when (actionLabel) {
+        LensStatus.ACTION_MUTE -> IconName.SPEECH_BUBBLE_OFF
+        LensStatus.ACTION_UNMUTE -> IconName.SPEECH_BUBBLE
+        LensStatus.ACTION_STOP -> IconName.TWO_LINES_PARALLEL
+        else -> IconName.CHECKMARK
     }
 
     private fun LensIcon.iconName(): IconName? = when (this) {
@@ -728,6 +835,8 @@ class GlassesSession(private val scope: CoroutineScope) {
         LensIcon.THINKING -> IconName.STAR_CIRCLE_TRIANGLE_AI
         LensIcon.SPEAKING -> IconName.SPEAKER_WITH_TWO_ARCS
         LensIcon.LIVE -> IconName.FOUR_ARCS_UP_FILLED
+        LensIcon.MUTED -> IconName.SPEECH_BUBBLE_OFF
+        LensIcon.CAMERA -> IconName.EYE
         LensIcon.ERROR -> IconName.EXCLAMATION_TRIANGLE
         LensIcon.CHECK -> IconName.CHECKMARK_CIRCLE
     }
@@ -740,15 +849,22 @@ class GlassesSession(private val scope: CoroutineScope) {
         const val RECONNECT_WINDOW_MS = 90_000L
         const val RECONNECT_FIRST_DELAY_MS = 2_000L
         const val RECONNECT_MAX_DELAY_MS = 15_000L
-        /** Dopo uno STOPPED si aspetta lo stato della cerniera prima di decidere (vedi [checkWearerEnd]). */
+        /**
+         * Dopo uno STOPPED si aspetta lo stato della cerniera prima di decidere (vedi
+         * [checkWearerEnd]). Fase 0: nelle quattro pieghe a 1,5 s c'era già CLOSED (margine 572 ms).
+         */
         const val WEARER_CHECK_DELAY_MS = 1_500L
         const val INPUTS_REVIVE_DELAY_MS = 1_000L
         const val MAX_INPUTS_REVIVALS = 2
+        /** Riaperture della sessione per comandi guasti (pausa con la lente accesa) fino alla prossima chiusura. */
+        const val MAX_SESSION_REVIVALS = 2
 
         /**
          * Touchpad, Neural Band (Nav e Select) e tasto di cattura. Non il trascinamento della band
-         * (ignorato) né il tasto azione (non validato): chiedere una sorgente la toglie al sistema
-         * (doc inputs, "Choose which sources to capture"; BirdSpotter).
+         * (non serve: il pinch dà Select anche senza) né il tasto azione (non ha mai dato eventi in
+         * fase 0): chiedere una sorgente la toglie al sistema (doc inputs, "Choose which sources to
+         * capture"; BirdSpotter). Confermate da T8: CAPTURE_BUTTON (un evento per gesto),
+         * NEURAL_BAND (Nav nelle quattro direzioni, Select col pinch).
          */
         private val INPUT_SOURCES = setOf(InputSource.CAPTOUCH, InputSource.NEURAL_BAND, InputSource.CAPTURE_BUTTON)
     }

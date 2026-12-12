@@ -558,6 +558,7 @@ class JarvisControllerLiveTapTest {
         build()
         c.liveDevice = HubLiveStart.DEVICE_GLASSES
         c.liveVadOverride = HubLiveStart.SPEAKER_NEAR_MIC_VAD
+        c.liveVideo = { true }
         c.requestLive()
         orch.next("hello")
         val ls = orch.next("live_start")
@@ -570,8 +571,16 @@ class JarvisControllerLiveTapTest {
         val offer = hub.json()
         assertEquals("glasses", offer.getString("device"))
         assertEquals("START_SENSITIVITY_LOW", offer.getJSONObject("vad").getString("startOfSpeechSensitivity"))
+        assertTrue(offer.getBoolean("video"))
         hub.send("""{"type":"accept","call_id":"$CALL"}""")
         assertEquals(req, orch.next("live_session_active").getString("req_id"))
+
+        // occhiali in pausa da un tap: l'hub lo sa (offer con video)
+        c.sendLiveVideoState(on = true, paused = true)
+        val video = hub.nextJson()!!
+        assertEquals("video", video.getString("type"))
+        assertEquals(CALL, video.getString("call_id"))
+        assertTrue(video.getBoolean("paused"))
 
         hub.send("""{"type":"transcript","call_id":"$CALL","role":"caller","text":"Ci sei?"}""")
         awaitLiveLine("Ci sei?")
@@ -628,6 +637,7 @@ class JarvisControllerLiveTapTest {
         val offer = acceptHub().json()
         assertFalse(offer.has("device"))
         assertFalse(offer.has("vad"))
+        assertFalse(offer.has("video"))
     }
 
     private companion object {

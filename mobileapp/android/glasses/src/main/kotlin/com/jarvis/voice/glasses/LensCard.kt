@@ -3,12 +3,14 @@ package com.jarvis.voice.glasses
 import com.jarvis.voice.shared.HeadState
 
 /** Icona della card sulla lente (tradotta in IconName del DAT dal renderer). */
-enum class LensIcon { NONE, READY, LISTENING, THINKING, SPEAKING, LIVE, ERROR, CHECK }
+enum class LensIcon { NONE, READY, LISTENING, THINKING, SPEAKING, LIVE, MUTED, CAMERA, ERROR, CHECK }
 
 /**
  * Contenuto di una card a tutto schermo sulla lente (600x600). Ogni invio sostituisce tutto lo
- * schermo, quindi la card porta sempre il tasto [closeLabel]: dalla radice "Back" chiude la
- * sessione, il tasto è il modo pulito per uscire.
+ * schermo. La card è SEMPRE interattiva (fase 0, T8: senza pulsanti non arrivano né Select né
+ * Capture, e il tap dà la pausa di sistema): [actionLabel], se c'è, è il tasto dell'azione del
+ * tocco singolo (con il fuoco iniziale, ActionRole.PRIMARY), [closeLabel] il tasto che chiude.
+ * Il renderer non lascia mai la card senza pulsanti (vedi [LensStatus.closeLabelOf]).
  */
 data class LensCard(
     val title: String,
@@ -16,6 +18,12 @@ data class LensCard(
     val meta: String = "",
     val icon: LensIcon = LensIcon.NONE,
     val closeLabel: String = "Chiudi",
+    /**
+     * Tasto dell'azione non distruttiva (tocco singolo): "Ho finito", "Interrompi", "Muto",
+     * "Riattiva". Vuoto = solo [closeLabel]. Senza Inputs è l'unico modo di farla dalla lente
+     * (l'onClick arriva solo senza Inputs attiva, T8).
+     */
+    val actionLabel: String = "",
     /**
      * Testo intero di [body] prima del taglio a [LensStatus.MAX_BODY_CHARS]; vuoto = [body] è tutto.
      * Con i comandi degli occhiali (Nav su e giù) si legge a pagine, vedi [LensStatus.page].
@@ -33,6 +41,13 @@ object LensStatus {
      * [live] = sessione live sul Voice Live Hub; [line] = ultima frase completata (transcript),
      * [lineFromUser] se l'ha detta l'utente. [error] = messaggio leggibile in stato ERROR.
      */
+    /** Tasti della card: azione del tocco singolo. */
+    const val ACTION_DONE = "Ho finito"
+    const val ACTION_STOP = "Interrompi"
+    const val ACTION_MUTE = "Muto"
+    const val ACTION_UNMUTE = "Riattiva"
+    const val CLOSE = "Chiudi"
+
     fun card(
         state: HeadState,
         live: Boolean,
@@ -53,14 +68,14 @@ object LensStatus {
                 lineFromUser -> "Tu: $text"
                 else -> text
             }
-            return LensCard("Jarvis live", clip(body), meta, LensIcon.LIVE, full = fullOf(body))
+            return LensCard("Jarvis live", clip(body), meta, LensIcon.LIVE, full = fullOf(body), actionLabel = ACTION_MUTE)
         }
         return when (state) {
             HeadState.IDLE -> LensCard("Jarvis", "Pronto", "Avvia dal telefono, dalla notifica o dal tile", LensIcon.READY)
             HeadState.CONNECTING -> LensCard("Jarvis", "Mi collego...", icon = LensIcon.THINKING)
-            HeadState.LISTENING -> LensCard("Jarvis", "Ti ascolto", "Parla pure", LensIcon.LISTENING)
-            HeadState.THINKING -> LensCard("Jarvis", "Sto pensando", icon = LensIcon.THINKING)
-            HeadState.SPEAKING -> LensCard("Jarvis", "Rispondo", icon = LensIcon.SPEAKING)
+            HeadState.LISTENING -> LensCard("Jarvis", "Ti ascolto", "Parla pure", LensIcon.LISTENING, actionLabel = ACTION_DONE)
+            HeadState.THINKING -> LensCard("Jarvis", "Sto pensando", icon = LensIcon.THINKING, actionLabel = ACTION_STOP)
+            HeadState.SPEAKING -> LensCard("Jarvis", "Rispondo", icon = LensIcon.SPEAKING, actionLabel = ACTION_STOP)
             HeadState.ERROR -> {
                 val e = error?.trim()?.takeIf { it.isNotEmpty() } ?: "Qualcosa non va"
                 LensCard("Jarvis", clip(e), icon = LensIcon.ERROR, full = fullOf(e))
@@ -87,6 +102,28 @@ object LensStatus {
         }
         return card(state, live, line, lineFromUser, error)
     }
+
+    /**
+     * Live col microfono spento dagli occhiali (tocco singolo): titolo e icona diversi, così il
+     * cambio si vede; resta l'ultima frase. Il tasto riaccende.
+     */
+    fun muted(card: LensCard?): LensCard = LensCard(
+        "Microfono spento",
+        card?.body?.takeIf { it.isNotEmpty() } ?: "Jarvis non ti sente",
+        "Tocca per riattivare, doppio tocco per chiudere",
+        LensIcon.MUTED,
+        full = card?.full ?: "",
+        actionLabel = ACTION_UNMUTE,
+    )
+
+    /**
+     * Fotogramma "vuoto" per far notare un aggiornamento (vedi [LensEmphasis]): niente testo né
+     * icona, restano i pulsanti (la lente resta interattiva anche per quei 250 ms).
+     */
+    fun blank(card: LensCard): LensCard = card.copy(title = "", body = "", meta = "", icon = LensIcon.NONE, full = "")
+
+    /** Tasto di chiusura mai vuoto: senza pulsanti la lente non dà più comandi (T8). */
+    fun closeLabelOf(card: LensCard): String = card.closeLabel.ifEmpty { CLOSE }
 
     /** Card di prova dell'onboarding ("Prova la lente"). */
     fun welcome(): LensCard = LensCard(

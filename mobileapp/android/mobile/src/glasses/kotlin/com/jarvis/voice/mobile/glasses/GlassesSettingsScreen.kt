@@ -59,6 +59,8 @@ fun GlassesSettingsScreen(resumeTick: Int, onWizard: () -> Unit, onClose: () -> 
     val inputs by GlassesLink.session.inputs.collectAsState()
     val inputsError by GlassesLink.session.inputsError.collectAsState()
     var controls by remember { mutableStateOf(prefs.glassesControls) }
+    var cameraOn by remember { mutableStateOf(prefs.cameraEnabled) }
+    val cameraWarm by GlassesLink.camera.warm.collectAsState()
     var glassesId by remember(resumeTick) { mutableStateOf(config.glassesDeviceId) }
     var idSaved by remember { mutableStateOf(false) }
     var tileMode by remember { mutableStateOf(prefs.tileMode) }
@@ -141,13 +143,13 @@ fun GlassesSettingsScreen(resumeTick: Int, onWizard: () -> Unit, onClose: () -> 
             Column(Modifier.weight(1f)) {
                 Text("Usa i comandi degli occhiali", color = JarvisColors.textPrimary, fontSize = 14.sp)
                 Text(
-                    "Mentre la lente di Jarvis è accesa, e per tutta la live anche a lente spenta: tasto della " +
-                        "fotocamera = a riposo apre una live (guardare non si può ancora: la fotocamera degli occhiali " +
-                        "non è collegata, in live lo dice la lente); doppio tocco o pinch = azione della card (nel " +
-                        "turno come il tap sul volto, nella live la chiude, a riposo chiude la risposta); swipe su e giù " +
-                        "= scorre il testo lungo; swipe laterale = nasconde la card. Il tap singolo è degli occhiali: " +
-                        "mette in pausa e, nella live, spegne il microfono finché non tocchi di nuovo. Il tocco " +
-                        "prolungato chiude la live. Funzione Beta di Meta (Developer Mode).",
+                    "Mentre la lente di Jarvis è accesa (quando si spegne, anche nella live, il touchpad torna a " +
+                        "Meta AI): un tocco sul touchpad o un pinch della Neural Band = azione della card (nel turno " +
+                        "come il tap sul volto, nella live spegne o riaccende il microfono, a riposo chiude la " +
+                        "risposta); doppio tocco = chiude live o turno; swipe = pagine del testo lungo; tasto della " +
+                        "fotocamera = guarda (nella live scatta una foto nitida per la domanda che fai dopo, a riposo " +
+                        "apre una live). Il tocco prolungato apre Meta AI e non chiude Jarvis. Funzione Beta di Meta " +
+                        "(Developer Mode).",
                     color = JarvisColors.textMuted, fontSize = 12.sp,
                 )
                 Text(
@@ -164,6 +166,29 @@ fun GlassesSettingsScreen(resumeTick: Int, onWizard: () -> Unit, onClose: () -> 
             Switch(
                 checked = controls,
                 onCheckedChange = { controls = it; GlassesLink.setGlassesControls(it) },
+                modifier = Modifier.padding(start = 12.dp),
+            )
+        }
+
+        SectionTitle("Fotocamera degli occhiali")
+        Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Jarvis può guardare", color = JarvisColors.textPrimary, fontSize = 14.sp)
+                Text(
+                    "Nella live Jarvis può chiedere una foto agli occhiali (\"cosa vedi?\"): lo stream si apre solo " +
+                        "allora, con il LED acceso, e si chiude 45 secondi dopo l'ultima foto. Serve il permesso " +
+                        "fotocamera concesso in Meta AI (configurazione guidata, passo dei permessi)." +
+                        if (cameraWarm) "\nFotocamera accesa adesso." else "",
+                    color = JarvisColors.textMuted, fontSize = 12.sp,
+                )
+            }
+            Switch(
+                checked = cameraOn,
+                onCheckedChange = {
+                    cameraOn = it
+                    prefs.cameraEnabled = it
+                    if (!it) GlassesLink.camera.stop()
+                },
                 modifier = Modifier.padding(start = 12.dp),
             )
         }
