@@ -19,6 +19,8 @@ import com.jarvis.voice.shared.audio.TtsPlayer
  */
 class LocalLiveAudio(
     private val context: Context,
+    /** Rotta della voce, letta a ogni apertura (occhiali: hook HFP, spento di default). */
+    private val route: () -> LiveAudioRouting.Route = { LiveAudioRouting.Route.DEFAULT },
     private val onMicFrame: (ByteArray) -> Unit,
 ) : LiveAudioPort {
 
@@ -41,7 +43,7 @@ class LocalLiveAudio(
     override fun capture(): Boolean = synchronized(lock) {
         if (mic != null) return true
         if (!hasMicPermission()) return false
-        val r = LiveAudioRouting(context).also { it.enter() }   // prima del record (AEC)
+        val r = LiveAudioRouting(context, route()).also { it.enter() }   // prima del record (AEC)
         val m = MicRecorder(live = true)
         if (!m.start(onMicFrame)) {
             Log.w(tag, "mic live (buffer del comando) non partito")
@@ -61,7 +63,7 @@ class LocalLiveAudio(
 
         // Ordine: prima il modo comms (AEC di piattaforma), poi player e record. Dopo capture()
         // modo comms e mic ci sono già: si aggiunge solo il player.
-        val r = routing ?: LiveAudioRouting(context).also { it.enter() }
+        val r = routing ?: LiveAudioRouting(context, route()).also { it.enter() }
         val p = TtsPlayer(LiveAudio.MODEL_SAMPLE_RATE, live = true).also { it.start() }
         val q = PlaybackPump(LiveAudio.MODEL_SAMPLE_RATE, sink = { p.write(it) }, onLevel = onPlaybackLevel)
             .also { it.start() }

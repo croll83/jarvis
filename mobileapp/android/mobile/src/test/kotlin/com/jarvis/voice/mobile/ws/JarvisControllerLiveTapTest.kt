@@ -3,7 +3,9 @@ package com.jarvis.voice.mobile.ws
 import com.jarvis.voice.mobile.config.ControllerConfig
 import com.jarvis.voice.mobile.live.LiveAudioPort
 import com.jarvis.voice.shared.HeadState
+import com.jarvis.voice.shared.hub.HubClient
 import com.jarvis.voice.shared.hub.HubIpc
+import com.jarvis.voice.shared.hub.HubLiveStart
 import com.jarvis.voice.shared.protocol.EndReason
 import okhttp3.Response
 import okhttp3.WebSocket
@@ -539,6 +541,89 @@ class JarvisControllerLiveTapTest {
         hub.send("""{"type":"accept","call_id":"$CALL"}""")
         assertEquals(req, orch.next("live_session_active").getString("req_id"))
         assertEquals(HeadState.LISTENING, c.state.value)
+    }
+
+    // ── occhiali: live esplicito, offer con device e VAD, transcript, snapshot ──
+
+    private fun awaitLiveLine(text: String) {
+        val until = System.currentTimeMillis() + 3_000
+        while (c.liveLine.value?.text != text) {
+            if (System.currentTimeMillis() > until) fail("liveLine ${c.liveLine.value}, attesa \"$text\"")
+            Thread.sleep(5)
+        }
+    }
+
+    @Test fun requestLive_withoutCachedFlag_sendsLiveStart_glassesOffer() {
+        orch.liveOnWake = false
+        build()
+        c.liveDevice = HubLiveStart.DEVICE_GLASSES
+        c.liveVadOverride = HubLiveStart.SPEAKER_NEAR_MIC_VAD
+        c.requestLive()
+        orch.next("hello")
+        val ls = orch.next("live_start")
+        assertEquals("tap", ls.getString("trigger"))
+        val req = ls.getString("req_id")
+        awaitCall("capture")
+        repeat(25) { c.feedMicFrame(voice()) }
+        orch.send(hubStart(req))
+        val hub = acceptHub()
+        val offer = hub.json()
+        assertEquals("glasses", offer.getString("device"))
+        assertEquals("START_SENSITIVITY_LOW", offer.getJSONObject("vad").getString("startOfSpeechSensitivity"))
+        hub.send("""{"type":"accept","call_id":"$CALL"}""")
+        assertEquals(req, orch.next("live_session_active").getString("req_id"))
+
+        hub.send("""{"type":"transcript","call_id":"$CALL","role":"model","text":"Eccomi."}""")
+        awaitLiveLine("Eccomi.")
+        assertEquals("model", c.liveLine.value!!.role)
+
+        // nessuna fotocamera collegata: l'hub riceve no_video
+        hub.send("""{"type":"snapshot","call_id":"$CALL","req_id":"n1","fresh":true}""")
+        val frame = hub.nextJson()!!
+        assertEquals("frame", frame.getString("type"))
+        assertEquals(HubClient.FRAME_NO_VIDEO, frame.getString("error"))
+
+        // con il provider (hook fotocamera acceso) parte il JPEG
+        val jpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 7)
+        c.snapshotProvider = { HubClient.Snapshot(jpeg, 360, 640) }
+        hub.send("""{"type":"snapshot","call_id":"$CALL","req_id":"n2","fresh":true}""")
+        val shot = hub.nextJson()!!
+        assertEquals("n2", shot.getString("req_id"))
+        assertArrayEquals(jpeg, java.util.Base64.getDecoder().decode(shot.getString("jpeg_b64")))
+
+        c.endLiveSession()
+        assertEquals(EndReason.BUTTON, orch.next("live_session_end").getString("reason"))
+        awaitState(HeadState.IDLE)
+    }
+
+    @Test fun requestLive_declined_startsClassicTurn() {
+        orch.liveOnWake = false
+        build()
+        c.requestLive()
+        val req = orch.next("live_start").getString("req_id")
+        awaitCall("capture")
+        orch.send("""{"type":"live_declined","req_id":"$req","reason":"disabled"}""")
+        orch.next("audio_start")   // turno classico: lì "avvia una sessione live" come oggi
+        awaitCall("stop")
+    }
+
+    @Test fun requestLive_appSwitchOff_isATap() {
+        build()
+        cfg.allowed = false
+        c.requestLive()
+        orch.next("audio_start")
+        orch.assertNone("live_start", 300)
+    }
+
+    @Test fun phoneController_offerUnchanged_withoutGlassesHooks() {
+        build()
+        learnFlag()
+        val req = tapLive()
+        repeat(25) { c.feedMicFrame(voice()) }
+        orch.send(hubStart(req))
+        val offer = acceptHub().json()
+        assertFalse(offer.has("device"))
+        assertFalse(offer.has("vad"))
     }
 
     private companion object {

@@ -123,6 +123,21 @@ class JarvisController(
     /** Livello 0..1 del parlato del modello in sessione hub (corsia JARVIS); amplitude = corsia utente. */
     val jarvisLevel: StateFlow<Float> = _jarvisLevel.asStateFlow()
 
+    private val _liveLine = MutableStateFlow<LiveLine?>(null)
+    /** Ultima frase completata della sessione hub (`transcript` dell'hub), azzerata a ogni sessione nuova. */
+    val liveLine: StateFlow<LiveLine?> = _liveLine.asStateFlow()
+
+    // ── Occhiali Meta (build "glasses"): tutto null/vuoto = comportamento di sempre ──
+    /** VAD dell'offer per questo device, al posto del default (e di quello del watch). */
+    @Volatile var liveVadOverride: Map<String, Any>? = null
+    /** Campo `device` dell'offer ("glasses"); vuoto = non mandato. */
+    @Volatile var liveDevice: String = ""
+    /**
+     * Foto per lo `snapshot` dell'hub (gira su un thread del HubClient, può bloccare).
+     * null = nessuna fotocamera: l'hub riceve `error:"no_video"`.
+     */
+    @Volatile var snapshotProvider: ((fresh: Boolean) -> HubClient.Snapshot?)? = null
+
     private val hubLock = Any()
     @Volatile private var hub: HubClient? = null
     @Volatile private var hubAudioOn = false
@@ -175,18 +190,31 @@ class JarvisController(
     // ─────────────────────────────────────────────────────────────────────────
     fun onTap() {
         touch()
-        scope.launch {
-            // Tap mentre la sessione live chiesta col tap si sta aprendo: l'utente rinuncia.
-            pending?.let { abortPending(it, "tap"); return@launch }
-            // In sessione hub il tap (telefono o watch) chiude la sessione.
-            if (hub != null) { endHubSession(null, EndReason.BUTTON); return@launch }
-            when (_state.value) {
-                // tap su errore = ritenta
-                HeadState.IDLE, HeadState.ERROR -> if (wantsLiveOnTap()) startLiveRequest() else startTurn()
-                HeadState.LISTENING -> flush()          // secondo tap
-                HeadState.THINKING, HeadState.SPEAKING -> bargeStop()
-                HeadState.CONNECTING -> { /* ignora, in transito */ }
-            }
+        scope.launch { tap(forceLive = false) }
+    }
+
+    /**
+     * Come [onTap], ma a riposo chiede SEMPRE la sessione live (live_start), anche senza il flag
+     * live_on_wake in cache: ingresso esplicito "Live" (occhiali). Decide l'orchestrator:
+     * live_declined porta subito al turno classico, dove "avvia una sessione live" funziona come
+     * oggi. Senza lato audio live o con l'interruttore dell'app spento è un tap normale.
+     */
+    fun requestLive() {
+        touch()
+        scope.launch { tap(forceLive = true) }
+    }
+
+    private suspend fun tap(forceLive: Boolean) {
+        // Tap mentre la sessione live chiesta col tap si sta aprendo: l'utente rinuncia.
+        pending?.let { abortPending(it, "tap"); return }
+        // In sessione hub il tap (telefono o watch) chiude la sessione.
+        if (hub != null) { endHubSession(null, EndReason.BUTTON); return }
+        when (_state.value) {
+            // tap su errore = ritenta
+            HeadState.IDLE, HeadState.ERROR -> if (wantsLiveOnTap(forceLive)) startLiveRequest() else startTurn()
+            HeadState.LISTENING -> flush()          // secondo tap
+            HeadState.THINKING, HeadState.SPEAKING -> bargeStop()
+            HeadState.CONNECTING -> { /* ignora, in transito */ }
         }
     }
 
@@ -531,7 +559,9 @@ class JarvisController(
         }
         val events = HubEvents()
         // Watch: VAD meno sensibile all'eco del suo speaker (il telefono resta al default dell'hub).
-        val offerSpec = if (relayMode) spec.copy(vad = HubLiveStart.SPEAKER_NEAR_MIC_VAD) else spec
+        var offerSpec = if (relayMode) spec.copy(vad = HubLiveStart.SPEAKER_NEAR_MIC_VAD) else spec
+        liveVadOverride?.let { offerSpec = offerSpec.copy(vad = it) }
+        if (liveDevice.isNotEmpty()) offerSpec = offerSpec.copy(device = liveDevice)
         // Tap: offer_extra.command dal VAD sul buffer, deciso dopo la connect (il buffer cresce
         // ancora) e al più tardi a [commandWindowMs] dal tap; appena c'è parlato si parte.
         val offer: () -> String = if (p != null) {
@@ -552,6 +582,7 @@ class JarvisController(
             liveAudio?.prepare()   // watch: modalità live (mic AEC) già prima dell'accept
         }
         liveSession = true
+        _liveLine.value = null
         _liveHub.value = true
         setState(HeadState.LISTENING)
         Log.i(tag, "sessione hub ${spec.callId} → ${spec.host}:${spec.port}" +
@@ -721,6 +752,15 @@ class JarvisController(
         }
 
         override fun onEnded(reason: String) = endHubSession(client, reason)
+
+        override fun onTranscript(role: String, text: String) {
+            if (hub === client) _liveLine.value = LiveLine(role, text)
+        }
+
+        override fun onSnapshot(reqId: String, fresh: Boolean): HubClient.Snapshot? {
+            if (hub !== client) return null
+            return snapshotProvider?.invoke(fresh)
+        }
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -733,9 +773,13 @@ class JarvisController(
     // ─────────────────────────────────────────────────────────────────────────
     private fun currentDeviceId(): String = deviceIdOverride ?: config.deviceId
 
-    /** Il tap chiede la sessione live: interruttore dell'app, flag del device in cache, lato audio pronto. */
-    private fun wantsLiveOnTap(): Boolean {
+    /**
+     * Il tap chiede la sessione live: interruttore dell'app, flag del device in cache, lato audio
+     * pronto. [force] = ingresso esplicito "Live" ([requestLive]): il flag in cache non conta.
+     */
+    private fun wantsLiveOnTap(force: Boolean = false): Boolean {
         if (!config.liveOnTapAllowed || liveAudio == null) return false
+        if (force) return true
         val id = currentDeviceId()
         val f = liveFlag
         return if (f != null && f.first == id) f.second else config.cachedLiveOnWake(id)
@@ -999,6 +1043,9 @@ class JarvisController(
         )
     }
 }
+
+/** Frase completata in sessione hub: [role] "user" o "model" (transcript dell'hub). */
+data class LiveLine(val role: String, val text: String)
 
 /** Una coppia di turno conversazione per lo storico (ts = per ordinamento cronologico). */
 data class DialogTurn(
