@@ -57,6 +57,7 @@ class GlassesActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         resumes.intValue++
+        DatGlassesBridge.rearmIfNeeded(this)
     }
 
     override fun onNewIntent(intent: Intent) {

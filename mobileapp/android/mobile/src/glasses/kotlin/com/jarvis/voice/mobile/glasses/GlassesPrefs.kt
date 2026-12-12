@@ -72,6 +72,25 @@ class GlassesPrefs(context: Context) {
         get() = prefs.getInt(KEY_LENS_QUIET_S, (LensAutoOff.DEFAULT_QUIET_MS / 1_000).toInt())
         set(v) = prefs.edit().putInt(KEY_LENS_QUIET_S, v).apply()
 
+    /**
+     * Telecomando degli occhiali (Web App sulla lente, servizio glasses-remote): acceso = i comandi
+     * arrivati dal servizio si eseguono. Spento = il collegamento resta (abbinamento e revoca
+     * funzionano) ma ogni comando risponde "disabled".
+     */
+    var remoteEnabled: Boolean
+        get() = prefs.getBoolean(KEY_REMOTE_ENABLED, false)
+        set(v) = prefs.edit().putBoolean(KEY_REMOTE_ENABLED, v).apply()
+
+    /** WebSocket del servizio glasses-remote, dentro Tailscale. */
+    var remoteUrl: String
+        get() = prefs.getString(KEY_REMOTE_URL, null)?.takeIf { it.isNotBlank() } ?: DEFAULT_REMOTE_URL
+        set(v) = prefs.edit().putString(KEY_REMOTE_URL, v.trim()).apply()
+
+    /** Token del telefono (PHONE_TOKEN nel .env del servizio). Vuoto = nessun collegamento. */
+    var remoteToken: String
+        get() = prefs.getString(KEY_REMOTE_TOKEN, "") ?: ""
+        set(v) = prefs.edit().putString(KEY_REMOTE_TOKEN, v.trim()).apply()
+
     /** Tempi dello spegnimento automatico della lente (valori non validi = default). */
     val lensAutoOff: LensAutoOff.Config get() = LensAutoOff.Config.ofSeconds(lensAfterTurnS, lensQuietS)
 
@@ -83,16 +102,22 @@ class GlassesPrefs(context: Context) {
             .putInt(KEY_ONBOARDING_STEP, 0).apply()
     }
 
-    private companion object {
-        const val KEY_ONBOARDING_DONE = "onboarding_done"
-        const val KEY_ONBOARDING_STEP = "onboarding_step"
-        const val KEY_LENS_CONFIRMED = "lens_confirmed"
-        const val KEY_CHECK_PREFIX = "check_"
-        const val KEY_TILE_MODE = "tile_mode"
-        const val KEY_HFP_ROUTE = "hfp_route"
-        const val KEY_LENS_WAKE_OLD = "lens_wake"
-        const val KEY_LENS_AFTER_TURN_S = "lens_after_turn_s"
-        const val KEY_LENS_QUIET_S = "lens_quiet_s"
-        const val KEY_GLASSES_CONTROLS = "glasses_controls"
+    companion object {
+        /** glasses-remote su CT 100 (jarvis-wagmi), porta privata esposta solo con tailscale serve. */
+        const val DEFAULT_REMOTE_URL = "ws://100.88.84.81:5012/phone"
+
+        private const val KEY_ONBOARDING_DONE = "onboarding_done"
+        private const val KEY_ONBOARDING_STEP = "onboarding_step"
+        private const val KEY_LENS_CONFIRMED = "lens_confirmed"
+        private const val KEY_CHECK_PREFIX = "check_"
+        private const val KEY_TILE_MODE = "tile_mode"
+        private const val KEY_HFP_ROUTE = "hfp_route"
+        private const val KEY_LENS_WAKE_OLD = "lens_wake"
+        private const val KEY_LENS_AFTER_TURN_S = "lens_after_turn_s"
+        private const val KEY_LENS_QUIET_S = "lens_quiet_s"
+        private const val KEY_GLASSES_CONTROLS = "glasses_controls"
+        private const val KEY_REMOTE_ENABLED = "remote_enabled"
+        private const val KEY_REMOTE_URL = "remote_url"
+        private const val KEY_REMOTE_TOKEN = "remote_token"
     }
 }

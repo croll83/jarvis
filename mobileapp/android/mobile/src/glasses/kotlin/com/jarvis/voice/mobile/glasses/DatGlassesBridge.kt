@@ -2,6 +2,7 @@ package com.jarvis.voice.mobile.glasses
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -29,11 +30,15 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.app.NotificationCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleService
 import com.jarvis.voice.glasses.GlassesLinkState
 import com.jarvis.voice.glasses.GlassesSdk
 import com.jarvis.voice.glasses.GlassesSession
 import com.jarvis.voice.glasses.Registration
+import com.jarvis.voice.mobile.glasses.remote.RemoteControl
+import com.jarvis.voice.mobile.service.JarvisForegroundService
 import com.jarvis.voice.mobile.ui.JarvisColors
 import com.jarvis.voice.mobile.ws.DialogTurn
 import com.jarvis.voice.shared.HeadState
@@ -51,6 +56,10 @@ object DatGlassesBridge : GlassesBridge {
 
     override fun onActivityCreate(activity: ComponentActivity, intent: Intent?, firstCreate: Boolean) {
         GlassesLink.init(activity)
+        // App visibile: un service disarmato (riavvio da background) riprende il microfono
+        activity.lifecycle.addObserver(LifecycleEventObserver { _, e ->
+            if (e == Lifecycle.Event.ON_RESUME) rearmIfNeeded(activity)
+        })
         // Registrazione avviata da Meta AI o ritorno arrivato qui invece che in GlassesActivity;
         // solo alla prima creazione, una ricreazione ripresenterebbe lo stesso intent
         if (firstCreate) {
@@ -73,9 +82,37 @@ object DatGlassesBridge : GlassesBridge {
         runCatching { GlassesLink.Mode.valueOf(mode) }.getOrNull()?.let { GlassesLink.startWhenAttached(it) }
     }
 
-    override fun onServiceCreate(service: LifecycleService) = GlassesLink.attach(service)
+    override fun onServiceCreate(service: LifecycleService) {
+        GlassesLink.attach(service)
+        RemoteControl.start(service)
+    }
 
-    override fun onServiceDestroy() = GlassesLink.detach()
+    override fun onServiceDestroy() {
+        RemoteControl.stop()
+        GlassesLink.detach()
+    }
+
+    /**
+     * microphone per gli occhiali e il telecomando; connectedDevice (BLUETOOTH_CONNECT, già dato
+     * per il DAT) tiene vivo il service e il telecomando anche quando Android il microfono non lo
+     * dà (riavvio da background). Solo microphone se BLUETOOTH_CONNECT non c'è ancora (onboarding).
+     */
+    override fun fgsTypeAttempts(): IntArray = intArrayOf(
+        ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
+        ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
+        ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
+    )
+
+    override fun onMicArmed(context: Context, armed: Boolean) {
+        GlassesLink.init(context)
+        GlassesLink.setMicArmed(armed)
+        RemoteControl.onMicArmed(context, armed)
+    }
+
+    /** Solo con il service vivo e disarmato: altrimenti non c'è niente da riarmare. */
+    fun rearmIfNeeded(context: Context) {
+        if (GlassesLink.attached.value && !GlassesLink.micArmed.value) JarvisForegroundService.rearm(context)
+    }
 
     override fun beforePhoneTurn() = GlassesLink.stopForPhone()
 

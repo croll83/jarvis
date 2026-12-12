@@ -1,7 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Build "glasses": occhiali Meta Ray-Ban Display via DAT. Si fonde con src/main/AndroidManifest.xml.
      BLUETOOTH e BLUETOOTH_CONNECT e le <queries> per Meta AI arrivano dal manifest di mwdat-core. -->
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- Telecomando degli occhiali (TELECOMANDO.md): il foreground service è anche
+         connectedDevice, così sopravvive a un riavvio da background senza microfono; riavvio
+         dopo boot e aggiornamenti; approvazione dell'abbinamento con l'impronta; callback
+         della rete predefinita per ricollegarsi subito. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
     <application>
         <!-- DAT: in Developer Mode entrambi "0"; valori veri solo da local.properties
@@ -47,6 +57,31 @@
                 android:name="android.service.quicksettings.ACTIVE_TILE"
                 android:value="false" />
         </service>
+
+        <!-- Foreground service: in questa build anche connectedDevice (vedi
+             DatGlassesBridge.fgsTypeAttempts). Il manifest della standard resta solo microphone. -->
+        <service
+            android:name="com.jarvis.voice.mobile.service.JarvisForegroundService"
+            android:foregroundServiceType="microphone|connectedDevice"
+            tools:replace="android:foregroundServiceType" />
+
+        <!-- Telecomando: approvazione dell'abbinamento (dalla notifica o dalle impostazioni) -->
+        <activity
+            android:name=".glasses.remote.PairApproveActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:launchMode="singleTop"
+            android:theme="@style/Theme.JarvisVoice" />
+
+        <!-- Telecomando: riavvio del service dopo l'accensione e dopo un aggiornamento -->
+        <receiver
+            android:name=".glasses.remote.RemoteBootReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
 
         <!-- Azioni "Occhiali" nella notifica del foreground service -->
         <receiver
