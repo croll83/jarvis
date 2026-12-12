@@ -361,7 +361,8 @@ private fun PermissionsStep(resumeTick: Int) {
             Manifest.permission.RECORD_AUDIO -> "Microfono" to "Per parlare con Jarvis (turni e sessione live)."
             Manifest.permission.BLUETOOTH_CONNECT -> "Dispositivi nelle vicinanze" to
                 "Il DAT lo usa per parlare con gli occhiali: va concesso prima della registrazione."
-            else -> "Notifiche" to "Per la notifica di Jarvis con i comandi \"Occhiali: parla\" e \"Occhiali: live\", e per il telecomando (abbinamento, \"tocca per parlare\")."
+            else -> "Notifiche" to "Per la notifica di Jarvis con i comandi \"Occhiali: parla\" e \"Occhiali: live\" " +
+                "(anche dalla schermata di blocco), e per il telecomando (abbinamento, \"tocca per parlare\")."
         }
         CheckCard(
             state = if (ok) CheckState.OK else CheckState.KO,
@@ -373,6 +374,28 @@ private fun PermissionsStep(resumeTick: Int) {
                 TextButton(onClick = { GlassesChecks.openAppSettings(ctx) }) { Text("Impostazioni app") }
             }
         }
+    }
+
+    // Notifiche sulla schermata di blocco con il contenuto (fase 0, T6b): senza, i pulsanti
+    // "Occhiali: parla" e "Occhiali: live" e "tocca per parlare" non compaiono a telefono bloccato
+    var lockRecheck by remember { mutableIntStateOf(0) }
+    val lockHidden = remember(resumeTick, lockRecheck, granted) { GlassesChecks.lockScreenHidden(ctx) }
+    ManualCheck(
+        id = "lockscreen",
+        title = "Notifiche di Jarvis sulla schermata di blocco, con il contenuto",
+        detail = (lockHidden?.let { "$it\n" } ?: "") +
+            "Serve per avviare Jarvis dal telefono bloccato: le azioni \"Occhiali: parla\" e \"Occhiali: live\" " +
+            "e la notifica \"tocca per parlare\" partono senza sbloccare, ma solo se la schermata di blocco mostra " +
+            "il contenuto delle notifiche. In One UI: Impostazioni, Notifiche, Notifiche schermata di blocco: " +
+            "attive, stile \"Dettagli\" (non \"Solo icone\"), \"Mostra contenuto\" (o \"Nascondi contenuto\" spento) " +
+            "e Jarvis tra le app che possono mostrarle. Poi, in Notifiche di Jarvis, \"Jarvis e occhiali\" con la " +
+            "schermata di blocco su \"Mostra contenuto\". Prova: blocca il telefono, riaccendi lo schermo senza " +
+            "sbloccare e controlla che la notifica di Jarvis abbia i pulsanti.",
+        forceState = if (lockHidden != null) CheckState.KO else null,
+    ) {
+        OutlinedButton(onClick = { GlassesChecks.openLockScreenNotificationSettings(ctx) }) { Text("Notifiche schermata di blocco") }
+        OutlinedButton(onClick = { GlassesChecks.openAppNotificationSettings(ctx) }) { Text("Notifiche di Jarvis") }
+        TextButton(onClick = { lockRecheck++ }) { Text("Riprova") }
     }
 
     // Telecomando degli occhiali (Web App): un comando FCM apre Jarvis per un attimo solo con
@@ -646,7 +669,11 @@ private fun SummaryStep(resumeTick: Int) {
         "Nella schermata principale: \"👓 Live\" apre una sessione live; se l'orchestrator non la concede parte " +
             "il turno classico, dove puoi dire \"avvia sessione live\". \"👓 Parla\" fa un turno classico.",
     )
-    CheckCard(CheckState.INFO, "Dalla notifica di Jarvis", "Azioni \"Occhiali: parla\" e \"Occhiali: live\" (espandi la notifica).")
+    CheckCard(
+        CheckState.INFO, "Dalla notifica di Jarvis",
+        "Azioni \"Occhiali: parla\" e \"Occhiali: live\" (espandi la notifica), anche a telefono bloccato se " +
+            "la schermata di blocco mostra il contenuto delle notifiche (passo 2).",
+    )
     var tileResult by remember { mutableStateOf<String?>(null) }
     CheckCard(
         CheckState.INFO, "Dal tile \"Jarvis occhiali\"",
@@ -683,7 +710,8 @@ private fun SummaryStep(resumeTick: Int) {
     )
     CheckCard(
         CheckState.INFO, "Limiti di oggi",
-        "Microfono e voce passano ancora dal telefono: l'audio dagli occhiali arriva dopo le prove. " +
+        "Turni e live partono solo con il servizio di Jarvis acceso col microfono: se Android non lo concede " +
+            "(telefono bloccato, servizio avviato da solo) compare \"tocca per parlare\". " +
             "La fotocamera non è ancora collegata. \"Hey Meta, apri Jarvis\" non funziona sul Display.",
     )
 }

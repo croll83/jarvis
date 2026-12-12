@@ -2,6 +2,7 @@ package com.jarvis.voice.mobile.glasses
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Notification
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.content.ActivityNotFoundException
@@ -11,6 +12,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import androidx.core.app.NotificationManagerCompat
 import com.jarvis.voice.glasses.GlassesRequirements
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
@@ -25,6 +27,8 @@ object GlassesChecks {
     const val DEVCENTER_URL = "https://wearables.developer.meta.com/devcenter/"
     const val VERIFICATION_URL = "https://wearables.developer.meta.com/docs/develop/verification/"
     const val IDENTITY_URL = "https://wearables.developer.meta.com/docs/develop/verification/identity/"
+    /** Settings.ACTION_NOTIFICATION_SETTINGS è nascosta nell'SDK, l'activity di Impostazioni c'è (anche in One UI). */
+    private const val ACTION_NOTIFICATION_SETTINGS = "android.settings.NOTIFICATION_SETTINGS"
 
     /** Nomi Bluetooth tipici degli occhiali Meta (il nome si può cambiare in Meta AI). */
     private val GLASSES_NAME = Regex("ray-?ban|meta|display|glasses|occhiali", RegexOption.IGNORE_CASE)
@@ -97,6 +101,40 @@ object GlassesChecks {
     }
 
     fun openBluetoothSettings(context: Context) = start(context, Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
+
+    /**
+     * Notifiche di Jarvis nascoste sulla schermata di blocco, per quel che Android lascia leggere:
+     * notifiche dell'app spente, canale del servizio con visibilità PRIVATE o SECRET, oppure (se le
+     * impostazioni di sistema si leggono) notifiche o contenuti nascosti per tutte le app. Il
+     * motivo in italiano; null = niente di nascosto visto (non vuol dire OK: One UI ha impostazioni
+     * sue che un'app non legge, per questo il passo si conferma anche a mano).
+     */
+    fun lockScreenHidden(context: Context): String? {
+        val compat = NotificationManagerCompat.from(context)
+        if (!compat.areNotificationsEnabled()) return "Le notifiche di Jarvis sono spente."
+        GlassesActions.serviceChannel(context)
+        when (compat.getNotificationChannel(GlassesActions.CHANNEL_SERVICE)?.lockscreenVisibility) {
+            Notification.VISIBILITY_SECRET -> return "La notifica \"Jarvis e occhiali\" non compare sulla schermata di blocco."
+            Notification.VISIBILITY_PRIVATE -> return "La notifica \"Jarvis e occhiali\" nasconde il contenuto sulla schermata di blocco."
+        }
+        val cr = context.contentResolver
+        val show = runCatching { Settings.Secure.getInt(cr, "lock_screen_show_notifications", -1) }.getOrDefault(-1)
+        if (show == 0) return "Le notifiche sulla schermata di blocco sono spente per tutte le app."
+        val content = runCatching { Settings.Secure.getInt(cr, "lock_screen_allow_private_notifications", -1) }.getOrDefault(-1)
+        if (content == 0) return "Sulla schermata di blocco le notifiche nascondono il contenuto."
+        return null
+    }
+
+    /** Impostazioni delle notifiche di sistema (One UI: lì c'è "Notifiche schermata di blocco"). */
+    fun openLockScreenNotificationSettings(context: Context) {
+        if (!start(context, Intent(ACTION_NOTIFICATION_SETTINGS))) openAppNotificationSettings(context)
+    }
+
+    /** Notifiche di Jarvis (per app: canali, schermata di blocco). */
+    fun openAppNotificationSettings(context: Context) {
+        val i = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+        if (!start(context, i)) openAppSettings(context)
+    }
 
     fun openAppSettings(context: Context) = start(
         context,

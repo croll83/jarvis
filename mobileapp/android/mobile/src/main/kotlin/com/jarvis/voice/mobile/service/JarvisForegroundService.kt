@@ -119,18 +119,23 @@ class JarvisForegroundService : LifecycleService() {
             PackageManager.PERMISSION_GRANTED
 
     private fun buildNotification(): Notification {
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            nm.createNotificationChannel(
-                NotificationChannel(CHANNEL_ID, "JARVIS", NotificationManager.IMPORTANCE_LOW)
-            )
+        val bridge = GlassesBridgeProvider.bridge
+        // Build "glasses": canale suo, visibile sulla schermata di blocco (azioni da bloccato)
+        val channel = bridge.serviceNotificationChannel(this) ?: CHANNEL_ID.also {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                nm.createNotificationChannel(
+                    NotificationChannel(CHANNEL_ID, "JARVIS", NotificationManager.IMPORTANCE_LOW)
+                )
+            }
         }
-        return NotificationCompat.Builder(this, CHANNEL_ID)
+        return NotificationCompat.Builder(this, channel)
             .setContentTitle("JARVIS attivo")
             .setContentText("Connessione vocale pronta")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setOngoing(true)
-            .apply { GlassesBridgeProvider.bridge.notificationActions(this@JarvisForegroundService).forEach { addAction(it) } }
+            .apply { bridge.notificationActions(this@JarvisForegroundService).forEach { addAction(it) } }
+            .apply { bridge.decorateServiceNotification(this) }
             .build()
     }
 

@@ -95,7 +95,10 @@
 
         <!-- Foreground service: in questa build anche connectedDevice (vedi
              DatGlassesBridge.fgsTypeAttempts). Il manifest della standard resta solo microphone.
-             Lo avvia anche il telecomando, solo per un turno o una live più la finestra calda. -->
+             Lo avvia anche il telecomando, solo per un turno o una live più la finestra calda, e lo
+             avviano le azioni "Occhiali: parla" e "Occhiali: live" della notifica
+             (PendingIntent.getForegroundService, il solo che dà il microfono dalla schermata di
+             blocco, fase 0 T6b; vedi GlassesActions). -->
         <service
             android:name="com.jarvis.voice.mobile.service.JarvisForegroundService"
             android:foregroundServiceType="microphone|connectedDevice"
@@ -123,9 +126,5 @@
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|density"
             android:theme="@style/Theme.JarvisWake" />
 
-        <!-- Azioni "Occhiali" nella notifica del foreground service -->
-        <receiver
-            android:name=".glasses.GlassesActionReceiver"
-            android:exported="false" />
     </application>
 </manifest>

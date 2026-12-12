@@ -860,8 +860,12 @@ object RemoteControl {
         nm.createNotificationChannel(
             NotificationChannel(CHANNEL_PAIR, "Abbinamento telecomando", NotificationManager.IMPORTANCE_HIGH)
         )
+        // "Tocca per parlare" va toccata dalla schermata di blocco (fase 0, T6b). Su un canale già
+        // creato Android ignora il cambio: lì decide la visibilità della notifica (PUBLIC)
         nm.createNotificationChannel(
-            NotificationChannel(CHANNEL_CMD, "Comandi del telecomando", NotificationManager.IMPORTANCE_HIGH)
+            NotificationChannel(CHANNEL_CMD, "Comandi del telecomando", NotificationManager.IMPORTANCE_HIGH).apply {
+                lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
+            }
         )
         nm.createNotificationChannel(
             NotificationChannel(CHANNEL_ALERT, "Avvisi del telecomando", NotificationManager.IMPORTANCE_LOW)

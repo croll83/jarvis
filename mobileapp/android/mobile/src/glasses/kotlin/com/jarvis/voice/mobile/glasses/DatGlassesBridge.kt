@@ -3,6 +3,7 @@ package com.jarvis.voice.mobile.glasses
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -46,6 +47,8 @@ import kotlinx.coroutines.flow.StateFlow
 
 /** Aggancio vero della build "glasses" (vedi [GlassesBridge]). */
 object DatGlassesBridge : GlassesBridge {
+
+    private const val TAG = "DatGlassesBridge"
 
     /** Extra di MainActivity: ingresso occhiali da avviare appena c'è il service (dal tile). */
     const val EXTRA_START = "glasses_start"
@@ -98,9 +101,21 @@ object DatGlassesBridge : GlassesBridge {
         GlassesLink.setMicArmed(false)
     }
 
-    /** Telecomando (WakeActivity, notifica "tocca per parlare") e niente riavvio automatico. */
-    override fun onServiceStart(service: LifecycleService, intent: Intent?): Int =
-        RemoteControl.onServiceStart(service, intent)
+    /**
+     * Telecomando (WakeActivity, notifica "tocca per parlare"), azioni "Occhiali: parla" e
+     * "Occhiali: live" della notifica ([GlassesActions], dopo il riarmo del microfono fatto da
+     * onStartCommand) e niente riavvio automatico.
+     */
+    override fun onServiceStart(service: LifecycleService, intent: Intent?): Int {
+        val result = RemoteControl.onServiceStart(service, intent)
+        GlassesActions.modeOf(intent)?.let { mode ->
+            GlassesActions.cancelTap(service)
+            Log.i(TAG, "ingresso $mode dalla notifica (microfono ${if (GlassesLink.micArmed.value) "armato" else "NON armato"})")
+            // Senza microfono anche dopo il tocco: niente nuova notifica, si ripeterebbe all'infinito
+            if (!GlassesLink.start(mode)) Log.w(TAG, "ingresso $mode dalla notifica non avviato")
+        }
+        return result
+    }
 
     /**
      * microphone per gli occhiali e il telecomando, con connectedDevice (BLUETOOTH_CONNECT, già
@@ -140,7 +155,11 @@ object DatGlassesBridge : GlassesBridge {
     override fun beforePhoneTurn() = GlassesLink.stopForPhone()
 
     override fun notificationActions(context: Context): List<NotificationCompat.Action> =
-        GlassesActionReceiver.actions(context)
+        GlassesActions.actions(context)
+
+    override fun serviceNotificationChannel(context: Context): String = GlassesActions.serviceChannel(context)
+
+    override fun decorateServiceNotification(builder: NotificationCompat.Builder) = GlassesActions.decorate(builder)
 
     @Composable
     override fun HomeActions(modifier: Modifier) {
@@ -153,6 +172,8 @@ object DatGlassesBridge : GlassesBridge {
         val lensError by GlassesLink.session.error.collectAsState()
         val attached by GlassesLink.attached.collectAsState()
         val micMuted by GlassesLink.micMuted.collectAsState()
+        val armed by GlassesLink.micArmed.collectAsState()
+        val audioWarning by GlassesLink.audioWarning.collectAsState()
 
         Column(modifier.padding(horizontal = 28.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             if (registration != Registration.REGISTERED) {
@@ -169,11 +190,12 @@ object DatGlassesBridge : GlassesBridge {
                         colors = ButtonDefaults.buttonColors(containerColor = JarvisColors.red),
                     ) { Text(if (live) "Chiudi live occhiali" else "Ferma occhiali") }
                 } else {
-                    OutlinedButton(onClick = { GlassesLink.start(GlassesLink.Mode.TURN) }, enabled = attached) {
+                    // Servizio senza microfono: si riarma (app visibile) e l'ingresso parte subito dopo
+                    OutlinedButton(onClick = { startFromApp(context, GlassesLink.Mode.TURN) }, enabled = attached) {
                         Text("👓 Parla")
                     }
                     Button(
-                        onClick = { GlassesLink.start(GlassesLink.Mode.LIVE) },
+                        onClick = { startFromApp(context, GlassesLink.Mode.LIVE) },
                         enabled = attached,
                         colors = ButtonDefaults.buttonColors(containerColor = JarvisColors.cyan),
                     ) { Text("👓 Live") }
@@ -181,8 +203,8 @@ object DatGlassesBridge : GlassesBridge {
             }
             Spacer(Modifier.height(6.dp))
             Text(
-                text = lensLine(lens, lensError, attached, micMuted),
-                color = if (lens == GlassesSession.Status.FAILED) JarvisColors.red else JarvisColors.textMuted,
+                text = audioWarning ?: lensLine(lens, lensError, attached, armed, micMuted),
+                color = if (audioWarning != null || lens == GlassesSession.Status.FAILED) JarvisColors.red else JarvisColors.textMuted,
                 fontSize = 12.sp,
                 textAlign = TextAlign.Center,
             )
@@ -219,8 +241,15 @@ object DatGlassesBridge : GlassesBridge {
         }
     }
 
-    private fun lensLine(lens: GlassesSession.Status, error: String?, attached: Boolean, micMuted: Boolean): String = when {
+    /** Pulsanti della home: con il servizio disarmato prima il riarmo, poi l'ingresso. */
+    private fun startFromApp(context: Context, mode: GlassesLink.Mode) {
+        rearmIfNeeded(context)
+        GlassesLink.startWhenAttached(mode)
+    }
+
+    private fun lensLine(lens: GlassesSession.Status, error: String?, attached: Boolean, armed: Boolean, micMuted: Boolean): String = when {
         !attached -> "Occhiali in attesa del microfono (concedi il permesso)"
+        !armed -> "Servizio senza microfono: riapro il microfono..."
         micMuted -> "In pausa: microfono della live spento. Tocca il touchpad degli occhiali per riprendere"
         lens == GlassesSession.Status.READY -> "Lente accesa"
         lens == GlassesSession.Status.LENS_OFF -> "Lente spenta: si riaccende alla prossima novità"

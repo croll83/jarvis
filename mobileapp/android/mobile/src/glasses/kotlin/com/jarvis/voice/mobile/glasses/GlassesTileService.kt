@@ -20,9 +20,10 @@ import kotlinx.coroutines.launch
  * Tile "Jarvis occhiali" nelle Impostazioni rapide. Un tocco avvia la live (o il turno classico,
  * da impostazioni) sugli occhiali; con una live o un turno in corso vale come un tap (li chiude).
  *
- * Con il foreground service già attivo parte subito; altrimenti apre l'app, perché Android
- * concede il microfono a un service avviato da un'app visibile. Dal telefono bloccato Android
- * chiede di sbloccare.
+ * Con il foreground service già attivo e con il microfono parte subito; altrimenti apre l'app,
+ * perché Android concede il microfono a un service avviato da un'app visibile, e l'ingresso parte
+ * appena il microfono è armato. Dal telefono bloccato Android chiede di sbloccare: da bloccato
+ * servono le azioni della notifica ([GlassesActions]).
  * TODO(fase 4 DAT, DAT-FASE0.md T6/T6b): avvio a telefono bloccato (activity sopra la schermata
  * di blocco come BirdSpotter), da decidere con le misure.
  */
