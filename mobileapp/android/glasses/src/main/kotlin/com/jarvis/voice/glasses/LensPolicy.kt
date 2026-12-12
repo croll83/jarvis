@@ -19,7 +19,7 @@ object LensPolicy {
     enum class OffAction {
         /** Niente: sessione già chiusa, oppure un'apertura in corso decide quando finisce. */
         NONE,
-        /** Togliere solo la capability Display: la sessione serve ancora (fotocamera, HFP). */
+        /** Togliere solo la capability Display: la sessione serve ancora (fotocamera). */
         RELEASE_DISPLAY,
         /** Chiudere tutta la sessione: gli occhiali tornano a Meta AI. */
         CLOSE,
@@ -38,25 +38,23 @@ object LensPolicy {
 
     /**
      * Niente da mostrare con la sessione in [status]; [busy] = turno o live in corso,
-     * [keepSession] = una capability diversa dalla lente usa la sessione (fotocamera degli
-     * occhiali, audio HFP, comandi Inputs attivi durante una live). Senza, la sessione si chiude
-     * anche a turno in corso: tenerla aperta toglierebbe solo il touchpad a Meta AI, e riaprirla
-     * costa circa 190 ms (fase 0).
+     * [keepSession] = una capability diversa dalla lente usa la sessione (oggi solo la fotocamera
+     * degli occhiali tenuta calda per "guarda"; l'HFP è Bluetooth classico e non la usa). Senza, la
+     * sessione si chiude anche a turno o live in corso: tenerla aperta toglierebbe il touchpad a
+     * Meta AI, e riaprirla costa 0,8-0,9 s (fase 0, primo addDisplay circa 650 ms).
      * Una sessione FAILED si chiude sempre: potrebbe avere ancora una lente in partenza.
-     * [holdPaused] = una sessione in pausa (tap singolo) non si chiude finché il turno o la live
-     * sono in corso: la pausa tiene muto il microfono della live e si toglie con un altro tap.
+     * Anche una sessione in pausa (tap singolo a lente spenta) si chiude: la pausa tiene muto il
+     * microfono della live solo finché la sessione resta aperta per altro (fotocamera), decisione
+     * del 12/12 sul punto (a)9 di DAT-FASE0.md.
      */
     fun whenOff(
         status: GlassesSession.Status,
         busy: Boolean,
         keepSession: Boolean,
-        holdPaused: Boolean = false,
     ): OffAction = when (status) {
         GlassesSession.Status.CLOSED -> OffAction.NONE
         GlassesSession.Status.OPENING, GlassesSession.Status.WAITING_DEVICE -> OffAction.NONE
         GlassesSession.Status.FAILED -> OffAction.CLOSE
-        GlassesSession.Status.PAUSED -> if (busy && holdPaused) OffAction.NONE
-            else if (busy && keepSession) OffAction.RELEASE_DISPLAY else OffAction.CLOSE
         else -> if (busy && keepSession) OffAction.RELEASE_DISPLAY else OffAction.CLOSE
     }
 }

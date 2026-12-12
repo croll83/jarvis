@@ -14,8 +14,8 @@ package com.jarvis.voice.glasses
  *    l'ultima card ("Rispondo", "Ti ascolto") non sarebbe più vera.
  *  - [dismiss] ("Chiudi", turno passato al telefono, prova della lente): spenta subito e niente
  *    riaccensione fino al prossimo ingresso dell'utente ([arm]).
- *  - [hide] (swipe laterale sugli occhiali): spenta subito, si riaccende alla novità successiva;
- *    [extend] (scorrimento della card) fa ripartire il tempo.
+ *  - [hide] (Back degli occhiali, mai arrivato in fase 0): spenta subito, si riaccende alla novità successiva;
+ *    [extend] (scorrimento della card, swipe) fa ripartire il tempo.
  *
  * Solo la decisione: aprire, rimuovere il display o chiudere la sessione tocca a chi la usa.
  * Nessun tipo DAT né Android: testabile in JVM con un orologio finto.
@@ -98,7 +98,7 @@ class LensAutoOff(
     }
 
     /**
-     * Comando "nascondi" degli occhiali (swipe laterale): spenta subito, ma a differenza di
+     * Comando "nascondi" degli occhiali (Back): spenta subito, ma a differenza di
      * [dismiss] la novità successiva (chiave diversa) la riaccende. Niente da mostrare = no-op.
      */
     @Synchronized

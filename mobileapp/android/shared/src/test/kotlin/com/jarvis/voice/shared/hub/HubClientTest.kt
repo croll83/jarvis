@@ -300,6 +300,12 @@ class HubClientTest {
         assertEquals("glasses", glasses.getString("device"))
     }
 
+    @Test fun offer_carriesVideoOnlyWithCamera() {
+        val base = HubLiveStart.Start(CALL, "p", "n", "", "", "", emptyList(), "127.0.0.1", 1)
+        assertTrue(!JSONObject(base.offerJson()).has("video"))
+        assertTrue(JSONObject(base.copy(video = true).offerJson()).getBoolean("video"))
+    }
+
     private companion object {
         const val CALL = "a1b2c3d4"
     }

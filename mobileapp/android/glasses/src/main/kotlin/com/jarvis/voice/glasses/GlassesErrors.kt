@@ -13,7 +13,7 @@ object GlassesErrors {
             "Nessun paio di occhiali disponibile: accendili, indossali e controlla in Meta AI che siano collegati."
         "DEVICE_DISCONNECTED" -> "Gli occhiali si sono scollegati dal telefono."
         "SESSION_ENDED_BY_DEVICE" ->
-            "Gli occhiali hanno chiuso la sessione: tocco prolungato sul touchpad, \"Hey Meta\" o un'altra app."
+            "Gli occhiali hanno chiuso la sessione: gesto di uscita della Neural Band, \"Hey Meta\", un'altra app oppure occhiali piegati."
         "SESSION_ALREADY_EXISTS" -> "C'è già una sessione aperta con gli occhiali: chiudila e riprova."
         "SESSION_ALREADY_STOPPED", "SESSION_IDLE" -> "La sessione con gli occhiali non è attiva: riprova."
         "THERMAL_CRITICAL", "THERMAL_EMERGENCY" -> "Gli occhiali sono troppo caldi: toglili e lasciali raffreddare."

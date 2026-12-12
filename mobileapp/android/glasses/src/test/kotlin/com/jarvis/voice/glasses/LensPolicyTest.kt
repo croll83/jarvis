@@ -46,20 +46,17 @@ class LensPolicyTest {
         }
     }
 
-    @Test fun off_cameraOrHfp_releasesDisplayOnlyDuringTurn() {
+    @Test fun off_camera_releasesDisplayOnlyDuringTurn() {
         for (st in listOf(Status.READY, Status.LENS_OFF, Status.PAUSED, Status.RECONNECTING)) {
             assertEquals(st.name, OffAction.RELEASE_DISPLAY, LensPolicy.whenOff(st, busy = true, keepSession = true))
             assertEquals(st.name, OffAction.CLOSE, LensPolicy.whenOff(st, busy = false, keepSession = true))
         }
     }
 
-    @Test fun off_pausedDuringTurnHeldWithControls() {
-        for (keep in listOf(false, true)) {
-            assertEquals(OffAction.NONE, LensPolicy.whenOff(Status.PAUSED, busy = true, keepSession = keep, holdPaused = true))
-            // A riposo la sessione in pausa si chiude comunque
-            assertEquals(OffAction.CLOSE, LensPolicy.whenOff(Status.PAUSED, busy = false, keepSession = keep, holdPaused = true))
-        }
-        // Gli altri stati non cambiano
-        assertEquals(OffAction.CLOSE, LensPolicy.whenOff(Status.READY, busy = true, keepSession = false, holdPaused = true))
+    @Test fun off_pausedIsNotHeldAnyMore() {
+        // Decisione (a)9: la pausa non tiene aperta la sessione; solo la fotocamera la tiene
+        assertEquals(OffAction.CLOSE, LensPolicy.whenOff(Status.PAUSED, busy = true, keepSession = false))
+        assertEquals(OffAction.RELEASE_DISPLAY, LensPolicy.whenOff(Status.PAUSED, busy = true, keepSession = true))
+        assertEquals(OffAction.CLOSE, LensPolicy.whenOff(Status.PAUSED, busy = false, keepSession = true))
     }
 }

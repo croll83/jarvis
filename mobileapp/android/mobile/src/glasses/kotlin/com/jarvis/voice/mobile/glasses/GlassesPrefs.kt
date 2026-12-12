@@ -59,14 +59,23 @@ class GlassesPrefs(context: Context) {
         set(v) = prefs.edit().putBoolean(KEY_HFP_ROUTE, v).apply()
 
     /**
-     * "Usa i comandi degli occhiali": capability Inputs (Beta) sulla sessione, tasto di cattura =
-     * guarda, doppio tocco = azione della card, swipe = scorri o nascondi; tap singolo (pausa) =
-     * microfono della live muto; tocco prolungato = live chiusa invece del riaggancio.
-     * Spento = come la 0.5.0 (solo il tasto "Chiudi" della card).
+     * "Usa i comandi degli occhiali": capability Inputs (Beta) sulla sessione. Tocco singolo =
+     * azione non distruttiva (turno: come il tap sul volto; live: microfono muto o acceso), doppio
+     * tocco = chiude, pinch della band = tocco singolo, swipe = pagine della card, tasto di cattura =
+     * guarda; sessione chiusa da chi indossa gli occhiali = live chiusa invece del riaggancio.
+     * Spento = solo i tasti della card e i comandi del telefono.
      */
     var glassesControls: Boolean
         get() = prefs.getBoolean(KEY_GLASSES_CONTROLS, true)
         set(v) = prefs.edit().putBoolean(KEY_GLASSES_CONTROLS, v).apply()
+
+    /**
+     * "Fotocamera degli occhiali": con il permesso concesso in Meta AI l'offer della live dichiara
+     * `video` e l'hub può guardare (strumento `guarda`); lo stream si apre solo a richiesta.
+     */
+    var cameraEnabled: Boolean
+        get() = prefs.getBoolean(KEY_CAMERA, true)
+        set(v) = prefs.edit().putBoolean(KEY_CAMERA, v).apply()
 
     /** Secondi in cui la risposta finale resta sulla lente dopo il ritorno a riposo. */
     var lensAfterTurnS: Int
@@ -145,6 +154,7 @@ class GlassesPrefs(context: Context) {
         private const val KEY_LENS_AFTER_TURN_S = "lens_after_turn_s"
         private const val KEY_LENS_QUIET_S = "lens_quiet_s"
         private const val KEY_GLASSES_CONTROLS = "glasses_controls"
+        private const val KEY_CAMERA = "camera_enabled"
         private const val KEY_REMOTE_ENABLED = "remote_enabled"
         /** URL della WebSocket della 0.6.0, tolto all'avvio. */
         private const val KEY_REMOTE_URL_WS_OLD = "remote_url"
