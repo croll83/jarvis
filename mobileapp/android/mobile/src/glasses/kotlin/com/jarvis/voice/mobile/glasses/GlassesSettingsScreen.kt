@@ -139,8 +139,9 @@ fun GlassesSettingsScreen(resumeTick: Int, onWizard: () -> Unit, onClose: () -> 
             Column(Modifier.weight(1f)) {
                 Text("Usa i comandi degli occhiali", color = JarvisColors.textPrimary, fontSize = 14.sp)
                 Text(
-                    "Mentre la lente di Jarvis è accesa: tasto della fotocamera = guarda (in live chiede a Jarvis di " +
-                        "guardare, a riposo apre una live che guarda); doppio tocco o pinch = azione della card (nel " +
+                    "Mentre la lente di Jarvis è accesa, e per tutta la live anche a lente spenta: tasto della " +
+                        "fotocamera = a riposo apre una live (guardare non si può ancora: la fotocamera degli occhiali " +
+                        "non è collegata, in live lo dice la lente); doppio tocco o pinch = azione della card (nel " +
                         "turno come il tap sul volto, nella live la chiude, a riposo chiude la risposta); swipe su e giù " +
                         "= scorre il testo lungo; swipe laterale = nasconde la card. Il tap singolo è degli occhiali: " +
                         "mette in pausa e, nella live, spegne il microfono finché non tocchi di nuovo. Il tocco " +

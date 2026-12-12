@@ -39,8 +39,9 @@ object LensPolicy {
     /**
      * Niente da mostrare con la sessione in [status]; [busy] = turno o live in corso,
      * [keepSession] = una capability diversa dalla lente usa la sessione (fotocamera degli
-     * occhiali, audio HFP). Senza, la sessione si chiude anche a turno in corso: tenerla aperta
-     * toglierebbe solo il touchpad a Meta AI, e riaprirla costa circa 190 ms (fase 0).
+     * occhiali, audio HFP, comandi Inputs attivi durante una live). Senza, la sessione si chiude
+     * anche a turno in corso: tenerla aperta toglierebbe solo il touchpad a Meta AI, e riaprirla
+     * costa circa 190 ms (fase 0).
      * Una sessione FAILED si chiude sempre: potrebbe avere ancora una lente in partenza.
      * [holdPaused] = una sessione in pausa (tap singolo) non si chiude finché il turno o la live
      * sono in corso: la pausa tiene muto il microfono della live e si toglie con un altro tap.

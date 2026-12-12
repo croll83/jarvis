@@ -16,11 +16,11 @@ class GlassesControlsTest {
     private val select = GlassesInput.Select("CAPTOUCH", 1)
     private fun nav(d: Direction) = GlassesInput.Nav(d, "CAPTOUCH", 1)
 
-    @Test fun capture_looksInLive_startsLiveAtRest_ignoredInTurn() {
-        assertEquals(Action.LOOK, GlassesControls.decide(capture(), live = true, state = HeadState.LISTENING))
-        assertEquals(Action.LOOK, GlassesControls.decide(capture(CapturePress.HOLD), live = true, state = HeadState.SPEAKING))
-        assertEquals(Action.START_LOOK, GlassesControls.decide(capture(), live = false, state = HeadState.IDLE))
-        assertEquals(Action.START_LOOK, GlassesControls.decide(capture(), live = false, state = HeadState.ERROR))
+    @Test fun capture_noCameraNoticeInLive_startsLiveAtRest_ignoredInTurn() {
+        assertEquals(Action.NO_CAMERA, GlassesControls.decide(capture(), live = true, state = HeadState.LISTENING))
+        assertEquals(Action.NO_CAMERA, GlassesControls.decide(capture(CapturePress.HOLD), live = true, state = HeadState.SPEAKING))
+        assertEquals(Action.START_LIVE, GlassesControls.decide(capture(), live = false, state = HeadState.IDLE))
+        assertEquals(Action.START_LIVE, GlassesControls.decide(capture(), live = false, state = HeadState.ERROR))
         assertEquals(Action.NONE, GlassesControls.decide(capture(), live = false, state = HeadState.THINKING))
         assertEquals(Action.NONE, GlassesControls.decide(capture(CapturePress.DOUBLE_PRESS), live = true, state = HeadState.LISTENING))
     }
@@ -43,14 +43,22 @@ class GlassesControlsTest {
         assertEquals(Action.NONE, GlassesControls.decide(GlassesInput.Drag("MOVE", 0f, 0f, 1f, 1f, "NEURAL_BAND_DRAG", 1), false, HeadState.IDLE))
     }
 
-    @Test fun endedByWearer_errorOrStillConnectedAndOpen() {
-        assertTrue(GlassesControls.endedByWearer("SESSION_ENDED_BY_DEVICE", null, null))
-        assertTrue(GlassesControls.endedByWearer(null, GlassesLinkState.CONNECTED, true))
-        // Piegati, scollegati o cerniera sconosciuta: riaggancio come prima
-        assertFalse(GlassesControls.endedByWearer(null, GlassesLinkState.CONNECTED, false))
-        assertFalse(GlassesControls.endedByWearer(null, GlassesLinkState.CONNECTED, null))
-        assertFalse(GlassesControls.endedByWearer(null, GlassesLinkState.DISCONNECTED, true))
-        assertFalse(GlassesControls.endedByWearer("DEVICE_DISCONNECTED", GlassesLinkState.CONNECTING, true))
+    @Test fun endedByWearer_onlyConnectedOpenAndWorn() {
+        val ended = "SESSION_ENDED_BY_DEVICE"
+        assertTrue(GlassesControls.endedByWearer(null, GlassesLinkState.CONNECTED, true, worn = true))
+        assertTrue(GlassesControls.endedByWearer(ended, GlassesLinkState.CONNECTED, true, worn = true))
+        // Indossati sconosciuto: basta solo con SESSION_ENDED_BY_DEVICE
+        assertTrue(GlassesControls.endedByWearer(ended, GlassesLinkState.CONNECTED, true, worn = null))
+        assertFalse(GlassesControls.endedByWearer(null, GlassesLinkState.CONNECTED, true, worn = null))
+        // L'errore da solo non basta (non misurato a occhiali piegati): riaggancio come nella 0.5.0
+        assertFalse(GlassesControls.endedByWearer(ended, null, null, null))
+        assertFalse(GlassesControls.endedByWearer(ended, GlassesLinkState.CONNECTED, false, worn = true))
+        assertFalse(GlassesControls.endedByWearer(ended, GlassesLinkState.CONNECTED, true, worn = false))
+        // Piegati, scollegati o cerniera sconosciuta
+        assertFalse(GlassesControls.endedByWearer(null, GlassesLinkState.CONNECTED, false, worn = true))
+        assertFalse(GlassesControls.endedByWearer(null, GlassesLinkState.CONNECTED, null, worn = true))
+        assertFalse(GlassesControls.endedByWearer(null, GlassesLinkState.DISCONNECTED, true, worn = true))
+        assertFalse(GlassesControls.endedByWearer("DEVICE_DISCONNECTED", GlassesLinkState.CONNECTING, true, worn = true))
     }
 
     @Test fun selectDedupe_dropsTheTwinOfTheOtherKind() {

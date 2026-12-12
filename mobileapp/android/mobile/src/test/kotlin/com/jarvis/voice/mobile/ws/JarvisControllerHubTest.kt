@@ -392,10 +392,9 @@ class JarvisControllerHubTest {
         awaitState(HeadState.IDLE)
     }
 
-    // ── occhiali: pausa (mic muto) e "guarda" (announce all'hub) ─────────────
+    // ── occhiali: pausa (mic muto) ─────────────────────────────────────────
 
     @Test fun mutedMic_sendsSilenceOfTheSameLength_resetBySessionStart() {
-        assertFalse(c.sendHubAnnounce("x"))   // nessuna sessione hub
         val hub = openActiveSession()
         c.liveMicMuted = true
         c.feedMicFrame(ByteArray(640) { 7 })
@@ -405,28 +404,6 @@ class JarvisControllerHubTest {
         c.liveMicMuted = false
         c.feedMicFrame(ByteArray(640) { 7 })
         assertTrue((hub.read() as HubIpc.Frame.Audio).pcm.all { it == 7.toByte() })
-    }
-
-    @Test fun hubAnnounce_onlyAfterAccept() {
-        connect()
-        orch.send(hubStart())
-        hubServer.soTimeout = 3_000
-        val hub = HubPeer(hubServer.accept().also { it.soTimeout = 3_000 })
-        hub.json()   // offer
-        assertFalse(c.sendHubAnnounce("guarda"))   // prima dell'accept
-        hub.send("""{"type":"accept","call_id":"$CALL"}""")
-        awaitCall("start")
-        // hubAccepted si accende subito dopo start() del lato audio, sullo stesso thread dell'hub
-        val until = System.currentTimeMillis() + 2_000
-        while (!c.sendHubAnnounce("guarda")) {
-            if (System.currentTimeMillis() > until) fail("announce non inviato dopo l'accept")
-            Thread.sleep(10)
-        }
-        val msg = hub.nextJson()!!
-        assertEquals("announce", msg.getString("type"))
-        assertEquals(CALL, msg.getString("call_id"))
-        assertEquals("guarda", msg.getString("text"))
-        assertFalse(msg.getBoolean("urgent"))
     }
 
     private companion object {
