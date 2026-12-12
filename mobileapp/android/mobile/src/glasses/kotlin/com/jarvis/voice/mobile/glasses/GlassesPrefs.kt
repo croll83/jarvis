@@ -5,7 +5,7 @@ import com.jarvis.voice.glasses.LensAutoOff
 
 /**
  * Preferenze degli occhiali (build "glasses"). Gli occhiali sono sempre attivi: qui solo lo stato
- * dell'onboarding, il gesto del tile, i tempi di spegnimento della lente e gli hook sperimentali
+ * dell'onboarding, il gesto del tile, i tempi di spegnimento della lente, i comandi degli occhiali e gli hook sperimentali
  * che la fase 0 deve ancora tarare.
  */
 class GlassesPrefs(context: Context) {
@@ -52,6 +52,16 @@ class GlassesPrefs(context: Context) {
         get() = prefs.getBoolean(KEY_HFP_ROUTE, false)
         set(v) = prefs.edit().putBoolean(KEY_HFP_ROUTE, v).apply()
 
+    /**
+     * "Usa i comandi degli occhiali": capability Inputs (Beta) sulla sessione, tasto di cattura =
+     * guarda, doppio tocco = azione della card, swipe = scorri o nascondi; tap singolo (pausa) =
+     * microfono della live muto; tocco prolungato = live chiusa invece del riaggancio.
+     * Spento = come la 0.5.0 (solo il tasto "Chiudi" della card).
+     */
+    var glassesControls: Boolean
+        get() = prefs.getBoolean(KEY_GLASSES_CONTROLS, true)
+        set(v) = prefs.edit().putBoolean(KEY_GLASSES_CONTROLS, v).apply()
+
     /** Secondi in cui la risposta finale resta sulla lente dopo il ritorno a riposo. */
     var lensAfterTurnS: Int
         get() = prefs.getInt(KEY_LENS_AFTER_TURN_S, (LensAutoOff.DEFAULT_AFTER_TURN_MS / 1_000).toInt())
@@ -83,5 +93,6 @@ class GlassesPrefs(context: Context) {
         const val KEY_LENS_WAKE_OLD = "lens_wake"
         const val KEY_LENS_AFTER_TURN_S = "lens_after_turn_s"
         const val KEY_LENS_QUIET_S = "lens_quiet_s"
+        const val KEY_GLASSES_CONTROLS = "glasses_controls"
     }
 }

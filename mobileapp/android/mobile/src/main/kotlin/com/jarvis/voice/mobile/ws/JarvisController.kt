@@ -137,6 +137,12 @@ class JarvisController(
      * null = nessuna fotocamera: l'hub riceve `error:"no_video"`.
      */
     @Volatile var snapshotProvider: ((fresh: Boolean) -> HubClient.Snapshot?)? = null
+    /**
+     * Microfono della live muto (occhiali in pausa col tap singolo): all'hub va silenzio della
+     * stessa durata invece del mic, così la VAD chiude la frase e la sessione resta viva.
+     * Si azzera a ogni sessione hub nuova.
+     */
+    @Volatile var liveMicMuted: Boolean = false
 
     private val hubLock = Any()
     @Volatile private var hub: HubClient? = null
@@ -256,6 +262,11 @@ class JarvisController(
         if (h != null) {
             // Sessione hub: mic continuo verso l'hub, anche mentre il modello parla.
             if (hubAudioOn) {
+                if (liveMicMuted) {
+                    h.sendAudio(ByteArray(frame.size))
+                    _amplitude.value = 0f
+                    return
+                }
                 h.sendAudio(frame)
                 // Mic live senza gain x8: stessa curva, riportata in scala per la corsia utente.
                 _amplitude.value = frameLevel(frame, LiveAudio.LIVE_LEVEL_BOOST)
@@ -269,11 +280,11 @@ class JarvisController(
             synchronized(hubLock) {
                 if (hub === h) {
                     val p = pending
-                    if (hubAudioOn) { h.sendAudio(frame); used = true }
+                    if (hubAudioOn) { h.sendAudio(if (liveMicMuted) ByteArray(frame.size) else frame); used = true }
                     else if (p != null && p.phase == Phase.HUB) { p.buffer.add(frame); used = true }
                 }
             }
-            if (used) _amplitude.value = frameLevel(frame, LiveAudio.LIVE_LEVEL_BOOST)
+            if (used) _amplitude.value = if (liveMicMuted) 0f else frameLevel(frame, LiveAudio.LIVE_LEVEL_BOOST)
             return
         }
         val p = pending
@@ -582,6 +593,7 @@ class JarvisController(
             liveAudio?.prepare()   // watch: modalità live (mic AEC) già prima dell'accept
         }
         liveSession = true
+        liveMicMuted = false
         _liveLine.value = null
         _liveHub.value = true
         setState(HeadState.LISTENING)
@@ -941,6 +953,18 @@ class JarvisController(
         msg.put("call_id", h.callId)
         if (h.sendControl(msg.toString())) Log.i(tag, "announce inoltrato all'hub (call ${h.callId})")
         else Log.w(tag, "announce non inoltrato: sessione hub non attiva")
+    }
+
+    /**
+     * Nota del device per il modello della live in corso (messaggio `announce` dell'hub, lo stesso
+     * degli annunci dell'orchestrator): occhiali, tasto di cattura = "guarda". false = nessuna
+     * sessione hub accettata, non inviata.
+     */
+    fun sendHubAnnounce(text: String, urgent: Boolean = false): Boolean {
+        val h = hub ?: return false
+        if (!hubAccepted) return false
+        val msg = JSONObject().put("type", "announce").put("call_id", h.callId).put("text", text).put("urgent", urgent)
+        return h.sendControl(msg.toString())
     }
 
     private fun newReqId(): String = java.util.UUID.randomUUID().toString().replace("-", "").take(16)

@@ -92,6 +92,7 @@ object DatGlassesBridge : GlassesBridge {
         val lens by GlassesLink.session.status.collectAsState()
         val lensError by GlassesLink.session.error.collectAsState()
         val attached by GlassesLink.attached.collectAsState()
+        val micMuted by GlassesLink.micMuted.collectAsState()
 
         Column(modifier.padding(horizontal = 28.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             if (registration != Registration.REGISTERED) {
@@ -120,7 +121,7 @@ object DatGlassesBridge : GlassesBridge {
             }
             Spacer(Modifier.height(6.dp))
             Text(
-                text = lensLine(lens, lensError, attached),
+                text = lensLine(lens, lensError, attached, micMuted),
                 color = if (lens == GlassesSession.Status.FAILED) JarvisColors.red else JarvisColors.textMuted,
                 fontSize = 12.sp,
                 textAlign = TextAlign.Center,
@@ -158,8 +159,9 @@ object DatGlassesBridge : GlassesBridge {
         }
     }
 
-    private fun lensLine(lens: GlassesSession.Status, error: String?, attached: Boolean): String = when {
+    private fun lensLine(lens: GlassesSession.Status, error: String?, attached: Boolean, micMuted: Boolean): String = when {
         !attached -> "Occhiali in attesa del microfono (concedi il permesso)"
+        micMuted -> "In pausa: microfono della live spento. Tocca il touchpad degli occhiali per riprendere"
         lens == GlassesSession.Status.READY -> "Lente accesa"
         lens == GlassesSession.Status.LENS_OFF -> "Lente spenta: si riaccende alla prossima novità"
         lens == GlassesSession.Status.WAITING_DEVICE -> "Aspetto che gli occhiali si colleghino..."

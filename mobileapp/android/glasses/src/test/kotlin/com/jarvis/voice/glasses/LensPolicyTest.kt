@@ -52,4 +52,14 @@ class LensPolicyTest {
             assertEquals(st.name, OffAction.CLOSE, LensPolicy.whenOff(st, busy = false, keepSession = true))
         }
     }
+
+    @Test fun off_pausedDuringTurnHeldWithControls() {
+        for (keep in listOf(false, true)) {
+            assertEquals(OffAction.NONE, LensPolicy.whenOff(Status.PAUSED, busy = true, keepSession = keep, holdPaused = true))
+            // A riposo la sessione in pausa si chiude comunque
+            assertEquals(OffAction.CLOSE, LensPolicy.whenOff(Status.PAUSED, busy = false, keepSession = keep, holdPaused = true))
+        }
+        // Gli altri stati non cambiano
+        assertEquals(OffAction.CLOSE, LensPolicy.whenOff(Status.READY, busy = true, keepSession = false, holdPaused = true))
+    }
 }

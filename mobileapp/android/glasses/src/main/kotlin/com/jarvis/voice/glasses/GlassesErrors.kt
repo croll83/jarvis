@@ -69,6 +69,22 @@ object GlassesErrors {
         else -> "La lente non ha accettato il contenuto ($name)."
     }
 
+    /**
+     * Errori della capability Inputs (InputsError dell'SDK 1.1.1) e del suo addInputs
+     * (DeviceSessionError). Senza comandi restano il tasto della card e i comandi del telefono.
+     */
+    fun inputs(name: String): String = when (name) {
+        "PERMISSION_DENIED", "CAPABILITY_DENIED" ->
+            "Meta non permette a Jarvis di ricevere i comandi degli occhiali (Inputs è Beta: serve la Developer Mode)."
+        "CONNECTION_CLOSED", "DEVICE_DISCONNECTED" ->
+            "Comandi degli occhiali interrotti: tornano alla prossima apertura della lente."
+        "ACTIVATION_TIMEOUT" -> "Gli occhiali non hanno attivato i comandi entro 10 secondi."
+        "ACTIVATION_FAILED" -> "Gli occhiali hanno rifiutato i comandi: forse il firmware non li supporta."
+        "COMMUNICATION_ERROR" -> "Errore di comunicazione sui comandi degli occhiali."
+        "UNAVAILABLE" -> "Comandi degli occhiali non disponibili in questa versione del DAT."
+        else -> "Comandi degli occhiali non disponibili ($name)."
+    }
+
     fun permission(name: String): String = when (name) {
         "NO_DEVICE", "NO_DEVICE_WITH_CONNECTION" -> "Occhiali non collegati: accendili e riprova."
         "META_AI_NOT_INSTALLED" -> "L'app Meta AI non è installata sul telefono."

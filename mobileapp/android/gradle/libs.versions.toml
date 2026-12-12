@@ -52,6 +52,7 @@ guava = { module = "com.google.guava:guava", version = "33.6.0-android" }
 mwdat-core = { module = "com.meta.wearable:mwdat-core", version.ref = "mwdat" }
 mwdat-camera = { module = "com.meta.wearable:mwdat-camera", version.ref = "mwdat" }
 mwdat-display = { module = "com.meta.wearable:mwdat-display", version.ref = "mwdat" }
+mwdat-inputs = { module = "com.meta.wearable:mwdat-inputs", version.ref = "mwdat" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

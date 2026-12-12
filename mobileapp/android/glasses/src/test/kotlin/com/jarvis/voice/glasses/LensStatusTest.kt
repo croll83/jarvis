@@ -59,4 +59,30 @@ class LensStatusTest {
         assertTrue(long.startsWith(body.removeSuffix("...")))
         assertEquals("breve", LensStatus.clip("breve"))
     }
+
+    @Test fun longText_readByPages() {
+        val long = (1..80).joinToString(" ") { "parola$it" }
+        val c = LensStatus.content(HeadState.IDLE, live = false, answer = long)!!
+        assertEquals(long, c.full)
+        val n = LensStatus.pageCount(c)
+        assertTrue(n >= 4)
+        val pages = (0 until n).map { LensStatus.page(c, it) }
+        assertEquals(long, pages.joinToString(" ") { it.body })
+        for (p in pages) assertTrue(p.body.length <= LensStatus.MAX_BODY_CHARS)
+        assertEquals("1/$n", pages[0].meta)
+        assertEquals("$n/$n", pages.last().meta)
+        // Indice fuori intervallo: ultima pagina, non un errore
+        assertEquals(pages.last(), LensStatus.page(c, 99))
+        // Live: il meta di stato resta davanti
+        val live = LensStatus.card(HeadState.SPEAKING, live = true, line = long)
+        assertEquals("Rispondo · 2/${LensStatus.pageCount(live)}", LensStatus.page(live, 1).meta)
+    }
+
+    @Test fun shortText_noPages() {
+        val c = LensStatus.content(HeadState.IDLE, live = false, answer = "Sono le 15.")!!
+        assertEquals("", c.full)
+        assertEquals(1, LensStatus.pageCount(c))
+        assertEquals(c, LensStatus.page(c, 3))
+        assertEquals(listOf("x".repeat(LensStatus.MAX_BODY_CHARS), "y"), LensStatus.pages("x".repeat(LensStatus.MAX_BODY_CHARS) + "y"))
+    }
 }
