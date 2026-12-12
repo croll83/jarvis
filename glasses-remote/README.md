@@ -207,7 +207,9 @@ in corso un turno o una live (non nella Web App Stop) e **Abbina** senza chiave.
 Quando manda il comando:
 - **all'apertura** (caricamento, anche dopo Restart) e al ritorno dalla cache
   avanti/indietro (`pageshow` con `persisted`), **salvo** un invio dello stesso comando
-  negli ultimi 20 s: allora dice "Live avviata, 5 s fa. Riprova per mandarlo di nuovo";
+  negli ultimi 20 s senza un altro comando dopo: allora dice "Live avviata, 5 s fa.
+  Riprova per mandarlo di nuovo". Live, Stop e di nuovo Live entro 20 s mandano tutti e
+  tre; la Web App Stop manda sempre (lo stop si può ripetere senza danni);
 - **mai** su Resume o quando la pagina torna visibile (`visibilitychange`): lì aggiorna
   solo lo stato. Il ritorno in primo piano non si distingue dal ritorno dopo la sessione
   della lente, e una live non voluta è peggio di un tocco su Riprova (che ha già il
@@ -216,7 +218,10 @@ Quando manda il comando:
 Contro i doppi invii, due livelli:
 1. **Marcatore** `jr.auto.<cmd>` (`{"t":<ms>,"txt":"<esito>"}`) scritto prima dell'invio
    e aggiornato con l'esito, in `localStorage` e in `sessionStorage` (se `localStorage`
-   è pieno o negato), e in memoria; vale il più recente.
+   è pieno o negato), e in memoria; vale il più recente. `jr.auto.last`
+   (`{"t":<ms>,"cmd":"<cmd>"}`) ricorda l'ultimo comando mandato da qualunque pagina: un
+   marcatore più vecchio di un comando diverso non blocca.
+   Isolato per Web App (vedi sotto), questo controllo non vede i comandi delle altre icone.
 2. **`once` sul servizio**: la pagina sceglie un `once` per ogni intenzione. Dopo un
    errore di rete ripete la richiesta una volta, dopo 1 s, con lo stesso `once` e firma
    e nonce nuovi; se la prima era arrivata, il servizio risponde con il suo esito senza

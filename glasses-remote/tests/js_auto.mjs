@@ -206,4 +206,31 @@ const local = memStore({ 'jr.dev': dev });
   await settle();
   if (els.status.textContent !== 'Jarvis è già attivo') fail(`doppione: "${els.status.textContent}"`);
 }
+// 12) Live, poi Stop, poi di nuovo Live entro la finestra: un altro comando dopo il marcatore
+//     lo annulla, e lo Stop riaperto entro la finestra manda di nuovo (sempre sicuro)
+{
+  const st = memStore({ 'jr.dev': dev });
+  const stopped = { status: 200, body: { ok: true, result: 'stopped',
+    state: { phone: 'registered', remote_on: true, mode: 'idle' } } };
+  const live1 = makeCtx({ cmd: 'live', replies: [started()], local: st });
+  await settle();
+  if (live1.calls.length !== 1) fail('live-stop-live: prima live non inviata');
+  const stop1 = makeCtx({ cmd: 'stop', replies: [stopped], local: st });
+  await settle();
+  if (stop1.calls.length !== 1 || parse(stop1.calls[0]).cmd !== 'stop') fail('live-stop-live: stop non inviato');
+  const live2 = makeCtx({ cmd: 'live', replies: [started()], local: st });
+  await settle();
+  if (live2.calls.length !== 1 || parse(live2.calls[0]).cmd !== 'live') fail('live-stop-live: seconda live bloccata');
+  const stop2 = makeCtx({ cmd: 'stop', replies: [stopped], local: st });
+  await settle();
+  if (stop2.calls.length !== 1 || parse(stop2.calls[0]).cmd !== 'stop') fail('stop di nuovo entro la finestra: non inviato');
+  if (stop2.els.status.textContent !== 'Fermato') fail(`stop di nuovo: "${stop2.els.status.textContent}"`);
+  // Ricarica della live subito dopo la sua apertura (nessun altro comando): resta bloccata
+  const live3 = makeCtx({ cmd: 'live', replies: [started()], local: st });
+  await settle();
+  if (live3.calls.length !== 1) fail('live dopo stop: non inviata');
+  const reload = makeCtx({ cmd: 'live', local: st });
+  await settle();
+  if (reload.calls.length !== 0) fail('ricarica della live: comando rimandato');
+}
 console.log('ok');
