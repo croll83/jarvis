@@ -1,7 +1,13 @@
 'use strict';
 // Telecomando Jarvis per Meta Ray-Ban Display. Firma: vedi glasses_remote/auth.py.
+// Due usi: la pagina con i pulsanti (/) e le Web App a un'icona per azione (/chiedi/,
+// /live/, /stop/, <body data-cmd>), che mandano il comando appena si aprono.
 var DEV_KEY = 'jr.dev';
 var SKEW_KEY = 'jr.skew';
+// marcatore dell'ultimo invio di ogni comando: niente secondo invio automatico entro
+// AUTO_MS (Restart, ricarica, ritorno dalla cache), solo col pulsante Riprova
+var MARK_KEY = 'jr.auto.';
+var AUTO_MS = 20000;
 var enc = new TextEncoder();
 
 function b64u(buf) {
@@ -29,6 +35,7 @@ async function signCmd(key, ts, nonce, body) {
 }
 
 var dev = null, skew = 0, busy = false, polling = false, needPair = false;
+var AUTO = autoCmd();
 var state = null, fastUntil = 0, holdUntil = 0, timer = 0;
 
 var REASONS = {
@@ -42,6 +49,12 @@ var REASONS = {
 var DONE = { ask: 'Parla pure', live: 'Live avviata', stop: 'Fermato' };
 
 function $(id) { return document.getElementById(id); }
+function show(id, on) { var e = $(id); if (e) e.hidden = !on; }
+function autoCmd() {
+  var b = typeof document !== 'undefined' && document.body;
+  var c = b && b.getAttribute ? b.getAttribute('data-cmd') : '';
+  return c === 'ask' || c === 'live' || c === 'stop' ? c : '';
+}
 function say(t) { $('status').textContent = t; }
 function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
 
@@ -55,6 +68,32 @@ function loadSkew() {
   var v = Number(localStorage.getItem(SKEW_KEY));
   skew = isFinite(v) ? v : 0;
 }
+// Marcatore in localStorage (condiviso tra le Web App dello stesso host, sopravvive al
+// Restart) e in sessionStorage (se localStorage è pieno o negato); in memoria come ultima
+// risorsa. Vale il più recente.
+var memMark = {};
+function stores() {
+  var out = [];
+  try { if (typeof localStorage !== 'undefined') out.push(localStorage); } catch (e) { /* negato */ }
+  try { if (typeof sessionStorage !== 'undefined') out.push(sessionStorage); } catch (e) { /* negato */ }
+  return out;
+}
+function markGet(cmd) {
+  var best = memMark[cmd] || null;
+  stores().forEach((s) => {
+    try {
+      var m = JSON.parse(s.getItem(MARK_KEY + cmd) || 'null');
+      if (m && typeof m.t === 'number' && (!best || m.t > best.t)) best = m;
+    } catch (e) { /* illeggibile */ }
+  });
+  return best;
+}
+function markSet(cmd, m) {
+  memMark[cmd] = m;
+  var v = JSON.stringify(m);
+  stores().forEach((s) => { try { s.setItem(MARK_KEY + cmd, v); } catch (e) { /* pieno */ } });
+}
+
 // chiave rifiutata (revocata): si dimentica, altrimenti ogni apertura conta per il blocco dell'IP
 function forgetKey() {
   try { localStorage.removeItem(DEV_KEY); } catch (e) { /* niente */ }
@@ -74,10 +113,12 @@ function describe(s) {
 
 function render() {
   var active = !!state && (state.mode === 'turn' || state.mode === 'live');
-  $('ask').hidden = !dev || needPair;
-  $('live').hidden = !dev || needPair;
-  $('stop').hidden = !dev || needPair || !active;
-  $('pair').hidden = !!dev && !needPair;
+  var ok = !!dev && !needPair;
+  show('ask', ok);
+  show('live', ok);
+  show('retry', ok);
+  show('stop', ok && active && AUTO !== 'stop');
+  show('pair', !ok);
   var a = document.activeElement;
   if (!a || a === document.body || a.hidden) {
     var b = document.querySelector('button:not([hidden])');
@@ -106,8 +147,10 @@ async function post(path, body, headers) {
   } finally { clearTimeout(to); }
 }
 
-async function sendCmd(cmd, retried) {
-  var body = JSON.stringify({ cmd: cmd });
+// once: id dell'intenzione (un'apertura o un tocco). Si riusa solo per ripetere la stessa
+// richiesta dopo un errore di rete: il servizio non la manda due volte al telefono.
+async function sendCmd(cmd, retried, once) {
+  var body = JSON.stringify(once ? { cmd: cmd, once: once } : { cmd: cmd });
   var ts = String(Math.round(Date.now() + skew));
   var nonce = b64u(crypto.getRandomValues(new Uint8Array(16)));
   var sig = await signCmd(dev.key, ts, nonce, body);
@@ -116,7 +159,7 @@ async function sendCmd(cmd, retried) {
   if (r.status === 401) {
     var tsErr = r.data && r.data.err === 'ts';
     // orologio: un solo nuovo tentativo con lo scarto corretto
-    if (tsErr && !retried) return sendCmd(cmd, true);
+    if (tsErr && !retried) return sendCmd(cmd, true, once);
     if (!tsErr) forgetKey();
     render();
   }
@@ -133,19 +176,46 @@ function failText(r) {
 async function act(cmd) {
   if (busy || !dev) return;
   busy = true;
+  var once = b64u(crypto.getRandomValues(new Uint8Array(16)));
+  var mine = cmd === AUTO;
+  if (mine) markSet(cmd, { t: Date.now(), txt: '' });
   say(cmd === 'stop' ? 'Inviato' : 'Inviato, sveglio il telefono');
+  var txt;
   try {
-    var r = await sendCmd(cmd, false);
+    var r;
+    try { r = await sendCmd(cmd, false, once); } catch (e) {
+      // rete: stessa intenzione con firma e nonce nuovi, il telefono la riceve una volta
+      say('Rete instabile, riprovo');
+      await sleep(1000);
+      r = await sendCmd(cmd, false, once);
+    }
     if (r.status === 200 && r.data) {
       if (r.data.state) state = r.data.state;
-      say(r.data.ok ? DONE[cmd] : (REASONS[r.data.reason] || 'Errore'));
-    } else say(failText(r));
-  } catch (e) { say('Rete non disponibile'); }
+      txt = r.data.ok ? DONE[cmd] : (REASONS[r.data.reason] || 'Errore');
+    } else txt = failText(r);
+  } catch (e) { txt = 'Rete non disponibile'; }
+  say(txt);
+  if (mine) markSet(cmd, { t: Date.now(), txt: txt });
   busy = false;
   holdUntil = Date.now() + 4000;
   fastUntil = Date.now() + 30000;
   render();
   schedule();
+}
+
+// Web App a un'icona: comando all'apertura, salvo un invio negli ultimi AUTO_MS
+async function autoRun() {
+  if (!AUTO || !dev || needPair || busy) return false;
+  var m = markGet(AUTO), age = m ? Date.now() - m.t : Infinity;
+  if (age >= 0 && age < AUTO_MS) {
+    var s = Math.max(1, Math.round(age / 1000)) + ' s fa';
+    say((m.txt ? m.txt + ', ' + s : 'Già inviato ' + s) + '. Riprova per mandarlo di nuovo');
+    holdUntil = Date.now() + 6000;
+    fastUntil = Date.now() + 30000;
+    return false;
+  }
+  await act(AUTO);
+  return true;
 }
 
 async function refresh() {
@@ -221,16 +291,29 @@ async function pair() {
 
 async function init() {
   if (!window.crypto || !crypto.subtle) { say('Browser senza WebCrypto'); return; }
-  ['ask', 'live', 'stop'].forEach((c) => $(c).addEventListener('click', () => act(c)));
+  ['ask', 'live', 'stop'].forEach((c) => { if ($(c)) $(c).addEventListener('click', () => act(c)); });
+  if ($('retry')) $('retry').addEventListener('click', () => act(AUTO));
   $('pair').addEventListener('click', pair);
+  // Resume dal menu universale (la pagina non si ricarica) o ritorno dopo la sessione
+  // della lente: solo lo stato, mai un comando (una live non voluta è peggio di un tocco)
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) clearTimeout(timer);
     else refresh().then(schedule);
   });
+  // ritorno dalla cache avanti/indietro: è una nuova apertura, con il marcatore
+  if (AUTO && typeof window !== 'undefined' && window.addEventListener) {
+    window.addEventListener('pageshow', (e) => {
+      if (e && e.persisted) autoRun().then((sent) => { if (!sent) render(); schedule(); });
+    });
+  }
   try { loadSkew(); } catch (e) { skew = 0; }
   try { await loadDev(); } catch (e) { dev = null; }
   render();
   if (!dev) { say('Non abbinato: premi Abbina'); return; }
+  if (AUTO) {
+    if (!(await autoRun())) { render(); schedule(); }
+    return;
+  }
   say('Collegamento');
   await refresh();
   schedule();

@@ -142,3 +142,13 @@ def test_web_app_401_flow():
         capture_output=True, text=True, timeout=30)
     assert out.returncode == 0, out.stderr
     assert out.stdout.strip() == "ok"
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node non installato")
+def test_web_app_action_flow():
+    """Web App a un'icona: un comando all'apertura, marcatore, once, Riprova."""
+    out = subprocess.run(
+        ["node", str(HERE / "js_auto.mjs"), str(HERE.parent / "web" / "app.js")],
+        capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.strip() == "ok"

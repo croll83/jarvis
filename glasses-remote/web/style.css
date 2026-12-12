@@ -10,3 +10,4 @@ button:focus { outline: 4px solid #6c8ff0; outline-offset: 4px; border-color: #6
 #stop { border-color: #c55; }
 .code { margin: 0; font-size: 3.4rem; font-weight: 700; letter-spacing: .08em; text-align: center; }
 .status { margin: 0; font-size: 1.15rem; line-height: 1.35; color: #ddd; min-block-size: 2.7em; }
+.status.big { font-size: 1.6rem; color: #fff; min-block-size: 3em; }

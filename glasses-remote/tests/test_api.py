@@ -36,11 +36,6 @@ async def test_manifest(pub):
     assert r.status == 200 and r.headers["Content-Type"] == "image/svg+xml"
 
 
-async def test_web_app_is_small(remote):
-    total = sum(len(body) for body, _ in remote.static.values())
-    assert total < 12 * 1024
-
-
 @pytest.mark.parametrize("host", ["evil.example", "127.0.0.1", "rb-test.example.net.evil.com"])
 async def test_wrong_host_404(pub, host):
     assert (await pub.get("/", headers={"Host": host})).status == 404

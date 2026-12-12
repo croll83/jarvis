@@ -92,7 +92,8 @@ const settle = () => new Promise((r) => setTimeout(r, 300));
   if (!els.stop.hidden) fail('stato: Stop visibile senza turno');
   els.ask.listeners.click();
   await settle();
-  if (calls[1].body !== '{"cmd":"ask"}') fail('comando: corpo sbagliato');
+  const sent = JSON.parse(calls[1].body);
+  if (sent.cmd !== 'ask' || !/^[A-Za-z0-9_-]{22}$/.test(sent.once || '')) fail(`comando: corpo sbagliato ${calls[1].body}`);
   if (!els.status.said.includes('Inviato, sveglio il telefono')) fail('comando: niente "Inviato"');
   if (els.status.textContent !== 'Tocca la notifica sul telefono') fail(`comando: "${els.status.textContent}"`);
 }
