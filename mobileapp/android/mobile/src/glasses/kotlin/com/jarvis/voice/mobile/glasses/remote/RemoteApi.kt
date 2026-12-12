@@ -1,0 +1,121 @@
+package com.jarvis.voice.mobile.glasses.remote
+
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
+import java.io.IOException
+import java.util.concurrent.TimeUnit
+
+/**
+ * Canale HTTP del telefono verso glasses-remote (TELECOMANDO.md, sezione 11.4): porta privata
+ * esposta solo alla tailnet, `Authorization: Bearer <PHONE_TOKEN>`, corpi JSON piccoli. Prende il
+ * posto della WebSocket persistente: il servizio raggiunge il telefono solo con FCM, il telefono
+ * risponde e si registra con queste chiamate.
+ *
+ * Chiamate bloccanti (OkHttp sincrono, timeout di 3 s): mai dal thread principale. Nessuna
+ * dipendenza Android: si prova con MockWebServer.
+ */
+class RemoteApi(
+    private val client: OkHttpClient,
+    private val endpoint: () -> Endpoint?,
+) {
+    /** [baseUrl] senza barra finale, per esempio `http://100.88.84.81:5012`. */
+    data class Endpoint(val baseUrl: String, val token: String)
+
+    sealed interface Result<out T> {
+        data class Ok<T>(val value: T) : Result<T>
+        /** 401/403: token del telefono sbagliato. */
+        data object Unauthorized : Result<Nothing>
+        /** Rete, HTTP diverso da 2xx, risposta non leggibile, oppure token o indirizzo mancanti. */
+        data class Failed(val why: String) : Result<Nothing>
+
+        fun valueOrNull(): T? = (this as? Ok<T>)?.value
+    }
+
+    /** POST /phone/fcm-token: FID di questa installazione (onRegistered), versione, interruttore. */
+    fun registerFid(fid: String, app: String, remoteOn: Boolean): Result<Unit> =
+        post("/phone/fcm-token", JSONObject().put("fid", fid).put("app", app).put("remote_on", remoteOn)) { }
+
+    /** POST /phone/ack. Ok(true) = il comando vale ancora (`keep`); Ok(false) = chiudilo subito. */
+    fun ack(ack: RemoteAck): Result<Boolean> = post("/phone/ack", ack.toJson()) { it?.optBoolean("keep", false) == true }
+
+    /** POST /phone/state, solo con il foreground service acceso. */
+    fun state(state: RemoteState): Result<Unit> = post("/phone/state", state.toJson()) { }
+
+    /** POST /phone/config: interruttore "Telecomando attivo" (spento = il servizio risponde `disabled`). */
+    fun config(remoteOn: Boolean): Result<Unit> = post("/phone/config", JSONObject().put("remote_on", remoteOn)) { }
+
+    /** POST /phone/pair/window: apre (5 minuti) o chiude la finestra di abbinamento. */
+    fun pairWindow(open: Boolean): Result<Unit> = post("/phone/pair/window", JSONObject().put("open", open)) { }
+
+    /** GET /phone/pair/pending: la richiesta in sospeso, null se non ce n'è (204). */
+    fun pairPending(): Result<PairRequest?> = get("/phone/pair/pending") { it?.let(PairRequest::parse) }
+
+    /** Da chiamare solo dopo BiometricPrompt riuscito. Ok(false) = richiesta assente o scaduta. */
+    fun pairApprove(pairId: String, name: String): Result<Boolean> =
+        post("/phone/pair/approve", JSONObject().put("pair_id", pairId).put("name", name)) { it?.optBoolean("ok", false) == true }
+
+    fun pairDeny(pairId: String): Result<Boolean> =
+        post("/phone/pair/deny", JSONObject().put("pair_id", pairId)) { it?.optBoolean("ok", false) == true }
+
+    fun devices(): Result<List<PairedDevice>> = get("/phone/devices") { PairedDevice.parseList(it ?: JSONObject()) }
+
+    /** POST /phone/devices/revoke: risponde con la lista aggiornata. */
+    fun revoke(deviceId: String): Result<List<PairedDevice>> =
+        post("/phone/devices/revoke", JSONObject().put("device_id", deviceId)) { PairedDevice.parseList(it ?: JSONObject()) }
+
+    /** POST /phone/test: il servizio manda un messaggio `test`. Ok(null) = inviato, Ok(errore) = non inviato. */
+    fun test(): Result<String?> = post("/phone/test", JSONObject()) { body ->
+        if (body?.optBoolean("ok", false) == true) null else body?.optString("err", "")?.ifEmpty { null } ?: "errore"
+    }
+
+    // ── interno ─────────────────────────────────────────────────────────────
+
+    private fun <T> post(path: String, body: JSONObject, parse: (JSONObject?) -> T): Result<T> =
+        call(path, parse) { it.post(body.toString().toRequestBody(JSON)) }
+
+    private fun <T> get(path: String, parse: (JSONObject?) -> T): Result<T> = call(path, parse) { it.get() }
+
+    private fun <T> call(path: String, parse: (JSONObject?) -> T, method: (Request.Builder) -> Request.Builder): Result<T> {
+        val ep = endpoint() ?: return Result.Failed("token o indirizzo mancanti")
+        val req = try {
+            method(Request.Builder().url(ep.baseUrl.trimEnd('/') + path))
+                .header("Authorization", "Bearer ${ep.token}")
+                .build()
+        } catch (e: IllegalArgumentException) {
+            return Result.Failed("indirizzo non valido")
+        }
+        return try {
+            client.newCall(req).execute().use { resp ->
+                when {
+                    resp.code == 401 || resp.code == 403 -> Result.Unauthorized
+                    !resp.isSuccessful -> Result.Failed("HTTP ${resp.code}")
+                    else -> {
+                        val text = resp.body?.string().orEmpty()
+                        val json = if (resp.code == 204 || text.isBlank()) null else JSONObject(text)
+                        Result.Ok(parse(json))
+                    }
+                }
+            }
+        } catch (e: IOException) {
+            Result.Failed(e.javaClass.simpleName + (e.message?.let { ": $it" } ?: ""))
+        } catch (e: org.json.JSONException) {
+            Result.Failed("risposta non valida")
+        }
+    }
+
+    companion object {
+        private val JSON = "application/json; charset=utf-8".toMediaType()
+
+        /** Tutto entro 3 s: un ack in ritardo vale comunque `keep:false`, meglio sapere presto. */
+        fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
+            .connectTimeout(3, TimeUnit.SECONDS)
+            .readTimeout(3, TimeUnit.SECONDS)
+            .writeTimeout(3, TimeUnit.SECONDS)
+            .callTimeout(3, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(false)
+            .build()
+    }
+}

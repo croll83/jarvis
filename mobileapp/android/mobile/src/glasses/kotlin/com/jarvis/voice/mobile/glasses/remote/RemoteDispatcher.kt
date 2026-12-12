@@ -1,26 +1,29 @@
 package com.jarvis.voice.mobile.glasses.remote
 
 import android.util.Log
-import org.json.JSONObject
 
 /**
- * Esegue i `cmd` del servizio glasses-remote: filtro ([RemoteCommandGate]), wakelock, controlli e
- * avvio sul thread principale, ack. Le dipendenze Android stanno dietro [Target] e alle lambda,
- * così la logica si prova sulla JVM.
+ * Esegue i comandi del telecomando dentro il foreground service: controlli e avvio sul thread
+ * principale, ack in HTTP su un altro thread, chiusura se il servizio risponde `keep:false` o
+ * non risponde. Il filtro dei messaggi (firma, id, scadenza) lo fa prima [RemotePushGate]; la
+ * scelta tra servizio già acceso, [WakeActivity] e notifica la fa [RemoteWake].
+ *
+ * Le dipendenze Android stanno dietro [Target] e alle lambda, così la logica si prova sulla JVM.
  */
 class RemoteDispatcher(
     private val target: Target,
-    private val gate: RemoteCommandGate,
     /** Esegue sul thread principale (GlassesLink e i controller si usano da lì). */
     private val runOnMain: (() -> Unit) -> Unit,
-    /** Wakelock parziale breve: il processo resta sveglio finché il turno parte. */
-    private val wake: () -> Unit,
-    private val ack: (JSONObject) -> Unit,
+    /** Esegue fuori dal thread principale (HTTP). */
+    private val runIo: (() -> Unit) -> Unit,
+    /** POST /phone/ack: true = il comando vale ancora; false o null (rete) = da chiudere. */
+    private val ack: (RemoteAck) -> Boolean?,
+    /** Rifiuto per microfono negato: si mostra la notifica "tocca per parlare". */
+    private val onMicDenied: (RemotePush.Cmd) -> Unit = {},
     private val clock: () -> Long = System::currentTimeMillis,
 ) {
-    /** Ultimo comando avviato (solo thread principale): un suo `cancel` lo chiude. */
+    /** Ultimo comando avviato (solo thread principale): un `keep:false` lo chiude. */
     private var lastStartedId: String? = null
-    private var lastStartedAt = 0L
 
     /** Quello che serve dagli occhiali (in produzione GlassesLink, GlassesSdk e le preferenze). */
     interface Target {
@@ -38,74 +41,69 @@ class RemoteDispatcher(
         fun stop()
     }
 
-    /** Un messaggio `cmd` arrivato dal servizio (da qualunque thread). */
-    fun onCmd(msg: JSONObject) {
-        when (val v = gate.check(msg)) {
-            RemoteCommandGate.Verdict.Drop -> Log.i(TAG, "cmd senza id valido o ripetuto: scartato")
-            is RemoteCommandGate.Verdict.Reject -> {
-                Log.w(TAG, "cmd ${v.id} rifiutato: ${v.reason}")
-                ack(RemoteMsg.ackFail(v.id, v.reason))
-            }
-            is RemoteCommandGate.Verdict.Accept -> {
-                wake()
-                runOnMain { ack(execute(v.id, v.cmd, v.exp)) }
+    /**
+     * Un comando da eseguire (da qualunque thread).
+     *  - [tapped]: Marco ha toccato la notifica "tocca per parlare". Parte anche oltre `exp`
+     *    (è un suo gesto esplicito) e senza ack: il servizio ha già avuto `tap_needed`.
+     *  - [checkGlasses]: solo con il processo già caldo; dopo un avvio da freddo il DAT non sa
+     *    ancora degli occhiali, e la sessione aspetta comunque il loro collegamento.
+     */
+    fun dispatch(cmd: RemotePush.Cmd, meta: PushMeta?, tapped: Boolean = false, checkGlasses: Boolean = true) {
+        runOnMain {
+            val result = execute(cmd, tapped, checkGlasses)
+            if (tapped) return@runOnMain
+            if (!result.ok && result.reason == RemoteReason.MIC_DENIED) onMicDenied(cmd)
+            val started = result.ok && result.result == RemoteAck.RESULT_STARTED
+            val out = if (result.ok) RemoteAck.ok(cmd.id, result.result!!, meta) else RemoteAck.fail(cmd.id, result.reason!!, meta)
+            runIo {
+                val keep = ack(out)
+                if (started && keep != true) {
+                    // Ack arrivato dopo che la lente ha detto "il telefono non risponde", oppure
+                    // servizio irraggiungibile: niente microfono acceso senza che Marco lo sappia
+                    runOnMain {
+                        if (lastStartedId == cmd.id) {
+                            lastStartedId = null
+                            Log.w(TAG, "cmd ${cmd.id}: " + (if (keep == null) "ack non consegnato" else "keep:false") + ", chiuso")
+                            target.stop()
+                        }
+                    }
+                }
             }
         }
     }
 
-    /**
-     * `cancel` dal servizio (da qualunque thread): il servizio ha già risposto "il telefono non
-     * risponde". Un comando ancora in coda sul thread principale non parte ([RemoteCommandGate.stillValid]);
-     * uno appena avviato si chiude. I messaggi arrivano in ordine sulla stessa WebSocket, quindi
-     * nessun comando successivo può essere partito prima di questo cancel.
-     */
-    fun onCancel(msg: JSONObject) {
-        val id = msg.optString("id", "")
-        if (id.isEmpty()) return
-        gate.cancel(id)
-        runOnMain {
-            if (lastStartedId == id && clock() - lastStartedAt < CANCEL_WINDOW_MS) {
-                lastStartedId = null
-                Log.w(TAG, "cmd $id annullato dal servizio dopo l'avvio: chiuso")
-                target.stop()
-            }
-        }
-    }
+    private data class Outcome(val ok: Boolean, val result: String? = null, val reason: String? = null)
 
     /** Decisione ed esecuzione, sul thread principale. */
-    private fun execute(id: String, cmd: RemoteCmd, exp: Long): JSONObject {
+    private fun execute(cmd: RemotePush.Cmd, tapped: Boolean, checkGlasses: Boolean): Outcome {
         // Stop sempre permesso: spegnere il microfono non è mai un rischio
-        if (cmd == RemoteCmd.STOP) {
+        if (cmd.cmd == RemoteCmd.STOP) {
             target.stop()
-            Log.i(TAG, "cmd $id stop: chiuso")
-            return RemoteMsg.ackOk(id, RESULT_STOPPED)
+            lastStartedId = null
+            Log.i(TAG, "cmd ${cmd.id} stop: chiuso")
+            return Outcome(true, result = RemoteAck.RESULT_STOPPED)
         }
         val reason = when {
-            // Il thread principale può arrivare tardi: scaduto o annullato non parte più
-            !gate.stillValid(id, exp) -> RemoteReason.EXPIRED
+            // Il thread principale può arrivare tardi: scaduto non parte più
+            !tapped && cmd.exp <= clock() -> RemoteReason.EXPIRED
             !target.remoteOn() -> RemoteReason.DISABLED
             target.busy() -> RemoteReason.BUSY
-            !target.micArmed() -> RemoteReason.MIC_NOT_ARMED
-            target.glasses() == RemoteState.GLASSES_DISCONNECTED -> RemoteReason.GLASSES_DISCONNECTED
-            !target.start(cmd) -> RemoteReason.MIC_NOT_ARMED
+            !target.micArmed() -> RemoteReason.MIC_DENIED
+            checkGlasses && target.glasses() == RemoteState.GLASSES_DISCONNECTED -> RemoteReason.GLASSES_DISCONNECTED
+            !target.start(cmd.cmd) -> RemoteReason.MIC_DENIED
             else -> null
         }
         return if (reason == null) {
-            lastStartedId = id
-            lastStartedAt = clock()
-            Log.i(TAG, "cmd $id ${cmd.wire}: avviato")
-            RemoteMsg.ackOk(id, RESULT_STARTED)
+            lastStartedId = cmd.id
+            Log.i(TAG, "cmd ${cmd.id} ${cmd.cmd.wire}: avviato" + if (tapped) " (dalla notifica)" else "")
+            Outcome(true, result = RemoteAck.RESULT_STARTED)
         } else {
-            Log.w(TAG, "cmd $id ${cmd.wire}: $reason")
-            RemoteMsg.ackFail(id, reason)
+            Log.w(TAG, "cmd ${cmd.id} ${cmd.cmd.wire}: $reason")
+            Outcome(false, reason = reason)
         }
     }
 
     companion object {
         private const val TAG = "RemoteDispatcher"
-        const val RESULT_STARTED = "started"
-        const val RESULT_STOPPED = "stopped"
-        /** Il cancel arriva al più qualche secondo dopo l'avvio; oltre, non si tocca nulla. */
-        const val CANCEL_WINDOW_MS = 30_000L
     }
 }

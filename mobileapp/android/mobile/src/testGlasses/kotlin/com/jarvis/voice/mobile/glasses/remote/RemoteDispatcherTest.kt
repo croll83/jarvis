@@ -1,6 +1,5 @@
 package com.jarvis.voice.mobile.glasses.remote
 
-import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -26,135 +25,153 @@ class RemoteDispatcherTest {
     /** Thread principale finto: con [queueMain] i blocchi restano in coda fino a [drainMain]. */
     private var queueMain = false
     private val mainQueue = ArrayDeque<() -> Unit>()
+    /** HTTP finto: con [queueIo] gli ack restano in coda fino a [drainIo]. */
+    private var queueIo = false
+    private val ioQueue = ArrayDeque<() -> Unit>()
+    /** Risposta del servizio per un id preciso (altrimenti [keep]). */
+    private val keepFor = mutableMapOf<String, Boolean?>()
     private val target = FakeTarget()
-    private val acks = mutableListOf<JSONObject>()
-    private val onMain = mutableListOf<String>()
-    private var wakes = 0
+    private val acks = mutableListOf<RemoteAck>()
+    /** Risposta del servizio all'ack: true = keep, false = chiudi, null = rete giù. */
+    private var keep: Boolean? = true
+    private val micDenied = mutableListOf<String>()
     private val d = RemoteDispatcher(
         target = target,
-        gate = RemoteCommandGate({ now }),
-        runOnMain = { onMain += "main"; if (queueMain) mainQueue.addLast(it) else it() },
-        wake = { wakes++ },
-        ack = { acks += it },
+        runOnMain = { if (queueMain) mainQueue.addLast(it) else it() },
+        runIo = { if (queueIo) ioQueue.addLast(it) else it() },
+        ack = { acks += it; if (it.id in keepFor) keepFor[it.id] else keep },
+        onMicDenied = { micDenied += it.id },
         clock = { now },
     )
+    private val meta = PushMeta(PushMeta.HIGH, 300)
 
     private fun drainMain() { while (mainQueue.isNotEmpty()) mainQueue.removeFirst()() }
+    private fun drainIo() { while (ioQueue.isNotEmpty()) ioQueue.removeFirst()() }
     private var n = 0
 
-    private fun send(cmd: String, exp: Long = now + 10_000): JSONObject {
-        d.onCmd(JSONObject().put("t", "cmd").put("id", "id${++n}").put("cmd", cmd).put("exp", exp))
-        return acks.last()
+    private fun cmd(c: RemoteCmd, exp: Long = now + 4_000) = RemotePush.Cmd("id${++n}", c, exp)
+
+    private fun send(c: RemoteCmd, exp: Long = now + 4_000, tapped: Boolean = false, checkGlasses: Boolean = true): RemoteAck? {
+        val before = acks.size
+        d.dispatch(cmd(c, exp), meta, tapped = tapped, checkGlasses = checkGlasses)
+        return acks.drop(before).lastOrNull()
     }
 
-    private fun assertFail(reason: String, ack: JSONObject) {
-        assertEquals(false, ack.getBoolean("ok"))
-        assertEquals(reason, ack.getString("reason"))
+    private fun assertFail(reason: String, ack: RemoteAck?) {
+        assertEquals(false, ack!!.ok)
+        assertEquals(reason, ack.reason)
     }
 
-    @Test fun `ask avvia il turno sul thread principale`() {
-        val a = send("ask")
-        assertEquals("ack", a.getString("t"))
-        assertEquals("id1", a.getString("id"))
-        assertEquals(true, a.getBoolean("ok"))
-        assertEquals("started", a.getString("result"))
+    @Test fun `ask avvia il turno e manda l'ack con priorita e latenza`() {
+        val a = send(RemoteCmd.ASK)!!
+        assertEquals("id1", a.id)
+        assertEquals(true, a.ok)
+        assertEquals(RemoteAck.RESULT_STARTED, a.result)
+        assertEquals("high", a.prio)
+        assertEquals(300L, a.latMs)
         assertEquals(listOf("start:ask"), target.calls)
-        assertEquals(1, wakes)
-        assertEquals(listOf("main"), onMain)
     }
 
     @Test fun `live avvia la live`() {
-        assertEquals("started", send("live").getString("result"))
+        assertEquals(RemoteAck.RESULT_STARTED, send(RemoteCmd.LIVE)!!.result)
         assertEquals(listOf("start:live"), target.calls)
     }
 
     @Test fun `occupato`() {
         target.isBusy = true
-        assertFail(RemoteReason.BUSY, send("ask"))
+        assertFail(RemoteReason.BUSY, send(RemoteCmd.ASK))
         assertTrue(target.calls.isEmpty())
     }
 
-    @Test fun `microfono disarmato`() {
+    @Test fun `microfono negato propone la notifica`() {
         target.armed = false
-        assertFail(RemoteReason.MIC_NOT_ARMED, send("live"))
+        assertFail(RemoteReason.MIC_DENIED, send(RemoteCmd.LIVE))
         assertTrue(target.calls.isEmpty())
+        assertEquals(listOf("id1"), micDenied)
     }
 
     @Test fun `telecomando spento`() {
         target.on = false
-        assertFail(RemoteReason.DISABLED, send("ask"))
+        assertFail(RemoteReason.DISABLED, send(RemoteCmd.ASK))
         assertTrue(target.calls.isEmpty())
     }
 
-    @Test fun `occhiali scollegati, ma non se lo stato non si sa`() {
+    @Test fun `occhiali scollegati, ma non se lo stato non si sa o il processo e freddo`() {
         target.glassesState = RemoteState.GLASSES_DISCONNECTED
-        assertFail(RemoteReason.GLASSES_DISCONNECTED, send("ask"))
+        assertFail(RemoteReason.GLASSES_DISCONNECTED, send(RemoteCmd.ASK))
+        assertEquals(true, send(RemoteCmd.ASK, checkGlasses = false)!!.ok)
         target.glassesState = RemoteState.GLASSES_UNKNOWN
-        assertEquals(true, send("ask").getBoolean("ok"))
+        target.calls.clear()
+        target.isBusy = false
+        assertEquals(true, send(RemoteCmd.ASK)!!.ok)
     }
 
     @Test fun `service non attivo`() {
         target.startOk = false
-        assertFail(RemoteReason.MIC_NOT_ARMED, send("ask"))
+        assertFail(RemoteReason.MIC_DENIED, send(RemoteCmd.ASK))
     }
 
     @Test fun `stop sempre permesso`() {
         target.on = false
         target.armed = false
         target.isBusy = true
-        val a = send("stop")
-        assertEquals(true, a.getBoolean("ok"))
-        assertEquals("stopped", a.getString("result"))
+        val a = send(RemoteCmd.STOP)!!
+        assertEquals(true, a.ok)
+        assertEquals(RemoteAck.RESULT_STOPPED, a.result)
         assertEquals(listOf("stop"), target.calls)
-    }
-
-    @Test fun `scaduto non sveglia e non esegue`() {
-        assertFail(RemoteReason.EXPIRED, send("ask", exp = now - 1))
-        assertEquals(0, wakes)
-        assertTrue(target.calls.isEmpty())
-        assertTrue(onMain.isEmpty())
-    }
-
-    @Test fun `ripetuto non risponde`() {
-        val m = JSONObject().put("t", "cmd").put("id", "same").put("cmd", "ask").put("exp", now + 10_000)
-        d.onCmd(m)
-        d.onCmd(JSONObject(m.toString()))
-        assertEquals(1, acks.size)
-        assertEquals(listOf("start:ask"), target.calls)
-    }
-
-    @Test fun `annullato prima dell'esecuzione non parte`() {
-        queueMain = true
-        d.onCmd(JSONObject().put("t", "cmd").put("id", "c1").put("cmd", "ask").put("exp", now + 4_000))
-        d.onCancel(JSONObject().put("t", "cancel").put("id", "c1"))
-        drainMain()
-        assertFail(RemoteReason.EXPIRED, acks.single())
-        assertTrue(target.calls.isEmpty())
     }
 
     @Test fun `scaduto mentre aspettava il thread principale non parte`() {
         queueMain = true
-        d.onCmd(JSONObject().put("t", "cmd").put("id", "c2").put("cmd", "live").put("exp", now + 4_000))
+        d.dispatch(cmd(RemoteCmd.LIVE, exp = now + 4_000), meta)
         now += 4_000
         drainMain()
         assertFail(RemoteReason.EXPIRED, acks.single())
         assertTrue(target.calls.isEmpty())
     }
 
-    @Test fun `annullato dopo l'avvio si chiude`() {
-        assertEquals(true, send("ask").getBoolean("ok"))
-        d.onCancel(JSONObject().put("t", "cancel").put("id", "id1"))
-        assertEquals(listOf("start:ask", "stop"), target.calls)
-        // un secondo cancel, o quello di un altro comando, non tocca nulla
-        d.onCancel(JSONObject().put("t", "cancel").put("id", "id1"))
-        d.onCancel(JSONObject().put("t", "cancel").put("id", "altro"))
+    @Test fun `keep false chiude il comando appena avviato`() {
+        keep = false
+        assertEquals(true, send(RemoteCmd.ASK)!!.ok)
         assertEquals(listOf("start:ask", "stop"), target.calls)
     }
 
-    @Test fun `cancel di un comando rifiutato non chiude nulla`() {
+    @Test fun `ack non consegnato chiude il comando`() {
+        keep = null
+        assertEquals(true, send(RemoteCmd.LIVE)!!.ok)
+        assertEquals(listOf("start:live", "stop"), target.calls)
+    }
+
+    @Test fun `keep false su un rifiuto non chiude nulla`() {
+        keep = false
         target.isBusy = true
-        assertFail(RemoteReason.BUSY, send("ask"))
-        d.onCancel(JSONObject().put("t", "cancel").put("id", "id1"))
+        assertFail(RemoteReason.BUSY, send(RemoteCmd.ASK))
         assertTrue(target.calls.isEmpty())
+    }
+
+    @Test fun `keep false di un comando vecchio non chiude quello nuovo`() {
+        queueIo = true
+        keepFor["id1"] = false
+        d.dispatch(cmd(RemoteCmd.ASK), meta)
+        // prima che arrivi la risposta all'ack Marco ferma e riparte con una live
+        d.dispatch(cmd(RemoteCmd.STOP), meta)
+        d.dispatch(cmd(RemoteCmd.LIVE), meta)
+        drainIo()
+        assertEquals(listOf("start:ask", "stop", "start:live"), target.calls)
+        assertEquals(listOf("id1", "id2", "id3"), acks.map { it.id })
+    }
+
+    @Test fun `dalla notifica parte anche scaduto e senza ack`() {
+        val a = send(RemoteCmd.ASK, exp = now - 30_000, tapped = true)
+        assertEquals(null, a)
+        assertEquals(listOf("start:ask"), target.calls)
+    }
+
+    @Test fun `dalla notifica a telecomando spento non parte`() {
+        target.on = false
+        send(RemoteCmd.ASK, tapped = true)
+        assertTrue(target.calls.isEmpty())
+        assertTrue(acks.isEmpty())
+        assertTrue(micDenied.isEmpty())
     }
 }

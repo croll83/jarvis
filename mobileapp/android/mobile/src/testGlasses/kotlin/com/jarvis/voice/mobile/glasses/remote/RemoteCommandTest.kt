@@ -10,30 +10,33 @@ import org.junit.Test
 
 class RemoteCommandTest {
 
-    private var now = 1_000_000L
-    private val gate = RemoteCommandGate(clock = { now }, capacity = 4)
-
-    private fun cmd(id: String?, cmd: String = "ask", exp: Long? = now + 10_000): JSONObject =
-        JSONObject().put("t", "cmd").apply {
-            if (id != null) put("id", id)
-            put("cmd", cmd)
-            if (exp != null) put("exp", exp)
-        }
-
-    @Test fun `comando valido accettato`() {
-        assertEquals(RemoteCommandGate.Verdict.Accept("a1", RemoteCmd.ASK, now + 10_000), gate.check(cmd("a1")))
-        assertEquals(RemoteCommandGate.Verdict.Accept("a2", RemoteCmd.LIVE, now + 10_000), gate.check(cmd("a2", "live")))
-        assertEquals(RemoteCommandGate.Verdict.Accept("a3", RemoteCmd.STOP, now + 10_000), gate.check(cmd("a3", "stop")))
+    @Test fun `comandi ammessi`() {
+        assertEquals(RemoteCmd.ASK, RemoteCmd.of("ask"))
+        assertEquals(RemoteCmd.LIVE, RemoteCmd.of("live"))
+        assertEquals(RemoteCmd.STOP, RemoteCmd.of("stop"))
+        assertNull(RemoteCmd.of("status"))
+        assertNull(RemoteCmd.of("ASK"))
+        assertNull(RemoteCmd.of(null))
     }
 
-    @Test fun `annullato o scaduto non piu valido all'esecuzione`() {
-        val exp = now + 4_000
-        assertTrue(gate.stillValid("v1", exp))
-        gate.cancel("v1")
-        assertFalse(gate.stillValid("v1", exp))
-        assertTrue(gate.stillValid("v2", exp))
-        now = exp
-        assertFalse(gate.stillValid("v2", exp))
+    @Test fun `ack per il servizio`() {
+        val ok = RemoteAck.ok("i1", RemoteAck.RESULT_STARTED, PushMeta(PushMeta.HIGH, 420)).toJson()
+        assertEquals("i1", ok.getString("id"))
+        assertTrue(ok.getBoolean("ok"))
+        assertEquals("started", ok.getString("result"))
+        assertEquals("high", ok.getString("prio"))
+        assertEquals(420L, ok.getLong("lat_ms"))
+        assertFalse(ok.has("reason"))
+        assertFalse(ok.has("t"))
+
+        val ko = RemoteAck.fail("i2", RemoteReason.TAP_NEEDED, null).toJson()
+        assertFalse(ko.getBoolean("ok"))
+        assertEquals("tap_needed", ko.getString("reason"))
+        assertFalse(ko.has("result"))
+        assertFalse(ko.has("prio"))
+        assertFalse(ko.has("lat_ms"))
+        // latenza negativa (orologi): mai sotto zero
+        assertEquals(0L, RemoteAck.fail("i3", RemoteReason.EXPIRED, PushMeta(PushMeta.NORMAL, -50)).toJson().getLong("lat_ms"))
     }
 
     @Test fun `codice di abbinamento scritto`() {
@@ -43,44 +46,6 @@ class RemoteCommandTest {
         assertFalse(PairCode.matches("01234", "012345"))
         assertFalse(PairCode.matches("", "012345"))
         assertEquals("012345", PairCode.normalize("0a1 2-3456789"))
-    }
-
-    @Test fun `scaduto rifiutato`() {
-        assertEquals(RemoteCommandGate.Verdict.Reject("e1", RemoteReason.EXPIRED), gate.check(cmd("e1", exp = now)))
-        assertEquals(RemoteCommandGate.Verdict.Reject("e2", RemoteReason.EXPIRED), gate.check(cmd("e2", exp = now - 1)))
-        assertEquals(RemoteCommandGate.Verdict.Reject("e3", RemoteReason.EXPIRED), gate.check(cmd("e3", exp = null)))
-    }
-
-    @Test fun `scadenza troppo nel futuro rifiutata`() {
-        val far = now + RemoteCommandGate.MAX_FUTURE_MS + 1
-        assertEquals(RemoteCommandGate.Verdict.Reject("f1", RemoteReason.EXPIRED), gate.check(cmd("f1", exp = far)))
-    }
-
-    @Test fun `id ripetuto scartato senza risposta`() {
-        gate.check(cmd("d1"))
-        assertEquals(RemoteCommandGate.Verdict.Drop, gate.check(cmd("d1")))
-        // Anche se la prima volta era stato rifiutato
-        gate.check(cmd("d2", exp = 0))
-        assertEquals(RemoteCommandGate.Verdict.Drop, gate.check(cmd("d2")))
-    }
-
-    @Test fun `id dimenticati oltre la capacita`() {
-        for (i in 1..5) gate.check(cmd("c$i"))
-        // c1 è uscito dagli ultimi 4
-        assertEquals(RemoteCommandGate.Verdict.Accept("c1", RemoteCmd.ASK, now + 10_000), gate.check(cmd("c1")))
-        assertEquals(RemoteCommandGate.Verdict.Drop, gate.check(cmd("c5")))
-    }
-
-    @Test fun `senza id o id troppo lungo scartato`() {
-        assertEquals(RemoteCommandGate.Verdict.Drop, gate.check(cmd(null)))
-        assertEquals(RemoteCommandGate.Verdict.Drop, gate.check(cmd("")))
-        assertEquals(RemoteCommandGate.Verdict.Drop, gate.check(cmd("x".repeat(65))))
-    }
-
-    @Test fun `comando sconosciuto rifiutato`() {
-        assertEquals(RemoteCommandGate.Verdict.Reject("u1", RemoteReason.UNKNOWN_CMD), gate.check(cmd("u1", "status")))
-        assertEquals(RemoteCommandGate.Verdict.Reject("u2", RemoteReason.UNKNOWN_CMD), gate.check(cmd("u2", "ASK")))
-        assertEquals(RemoteCommandGate.Verdict.Reject("u3", RemoteReason.UNKNOWN_CMD), gate.check(cmd("u3", "turn on lights")))
     }
 
     @Test fun `stato degli occhiali`() {
@@ -96,7 +61,7 @@ class RemoteCommandTest {
 
     @Test fun `messaggio di stato`() {
         val s = RemoteState(micArmed = false, glasses = "connected", audioOnGlasses = true, mode = RemoteState.modeOf(true, true), remoteOn = true).toJson()
-        assertEquals("state", s.getString("t"))
+        assertFalse(s.has("t"))
         assertEquals("not_armed", s.getString("mic"))
         assertEquals("glasses", s.getString("audio"))
         assertEquals("live", s.getString("mode"))
@@ -105,8 +70,15 @@ class RemoteCommandTest {
         assertEquals("idle", RemoteState.modeOf(false, false))
     }
 
+    @Test fun `stato finale alla chiusura del service`() {
+        val s = RemoteState.closed(remoteOn = true).toJson()
+        assertEquals("not_armed", s.getString("mic"))
+        assertEquals("idle", s.getString("mode"))
+        assertEquals(true, s.getBoolean("remote_on"))
+    }
+
     @Test fun `richiesta di abbinamento`() {
-        val ok = JSONObject("""{"t":"pair_request","pair_id":"p1","code":"012345","ua":"Chrome","ip":"1.2.3.4","exp":5}""")
+        val ok = JSONObject("""{"pair_id":"p1","code":"012345","ua":"Chrome","ip":"1.2.3.4","exp":5}""")
         assertEquals(PairRequest("p1", "012345", "Chrome", "1.2.3.4", 5), PairRequest.parse(ok))
         assertNull(PairRequest.parse(JSONObject("""{"pair_id":"p1","code":"12345"}""")))
         assertNull(PairRequest.parse(JSONObject("""{"pair_id":"p1","code":"12345a"}""")))
@@ -114,8 +86,8 @@ class RemoteCommandTest {
     }
 
     @Test fun `lista degli occhiali abbinati`() {
-        val m = JSONObject("""{"t":"devices","list":[{"device_id":"d1","name":"RB","created":1,"last_used":2},{"name":"senza id"}]}""")
+        val m = JSONObject("""{"list":[{"device_id":"d1","name":"RB","created":1,"last_used":2},{"name":"senza id"}]}""")
         assertEquals(listOf(PairedDevice("d1", "RB", 1, 2)), PairedDevice.parseList(m))
-        assertEquals(emptyList<PairedDevice>(), PairedDevice.parseList(JSONObject("""{"t":"devices"}""")))
+        assertEquals(emptyList<PairedDevice>(), PairedDevice.parseList(JSONObject("""{}""")))
     }
 }

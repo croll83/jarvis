@@ -6,9 +6,9 @@ import org.json.JSONObject
 import java.security.MessageDigest
 
 /**
- * Protocollo del canale telefono <-> glasses-remote (TELECOMANDO.md, sezione 3.3): comandi
- * ammessi, controllo di scadenza e duplicati, messaggi in uscita e in entrata. Logica pura,
- * testabile senza Android.
+ * Protocollo tra telefono e glasses-remote (TELECOMANDO.md, sezione 11): comandi ammessi, motivi
+ * di rifiuto, stato, ack, abbinamento. Logica pura, testabile senza Android. I messaggi FCM in
+ * arrivo li valida [RemotePush], le chiamate HTTP le fa [RemoteApi].
  */
 
 /** Comandi che il servizio può mandare al telefono. Lista chiusa: niente testo libero. */
@@ -22,17 +22,24 @@ enum class RemoteCmd(val wire: String) {
     }
 }
 
-/** Motivi di rifiuto mandati nell'ack (gli altri della sezione 3.2 li decide il servizio). */
+/**
+ * Motivi di rifiuto mandati nell'ack (quelli che il servizio accetta dal telefono; gli altri,
+ * `no_phone`, `push_failed`, `phone_timeout`, `rate`, li decide il servizio).
+ */
 object RemoteReason {
     const val BUSY = "busy"
-    const val MIC_NOT_ARMED = "mic_not_armed"
+    /** Android ha rifiutato il microfono al foreground service, anche aperto da un'activity. */
+    const val MIC_DENIED = "mic_denied"
     const val GLASSES_DISCONNECTED = "glasses_disconnected"
     const val DISABLED = "disabled"
     const val EXPIRED = "expired"
+    /** Il telefono ha mostrato la notifica "tocca per parlare": il comando parte al tocco. */
+    const val TAP_NEEDED = "tap_needed"
+    /** Comando fuori dalla lista: per il servizio diventa `phone_error`. */
     const val UNKNOWN_CMD = "unknown_cmd"
 }
 
-/** Stato che il telefono manda al servizio a ogni cambio (la lente lo mostra). */
+/** Stato che il telefono manda al servizio mentre il foreground service è acceso (POST /phone/state). */
 data class RemoteState(
     val micArmed: Boolean,
     /** connected | disconnected | unknown, vedi [glassesOf]. */
@@ -44,7 +51,6 @@ data class RemoteState(
     val remoteOn: Boolean,
 ) {
     fun toJson(): JSONObject = JSONObject()
-        .put("t", "state")
         .put("mic", if (micArmed) "armed" else "not_armed")
         .put("glasses", glasses)
         .put("audio", if (audioOnGlasses) "glasses" else "phone")
@@ -73,64 +79,55 @@ data class RemoteState(
             busy -> "turn"
             else -> "idle"
         }
+
+        /** Stato finale alla chiusura del foreground service: niente microfono, niente turno. */
+        fun closed(remoteOn: Boolean) =
+            RemoteState(micArmed = false, glasses = GLASSES_UNKNOWN, audioOnGlasses = false, mode = "idle", remoteOn = remoteOn)
     }
 }
 
 /**
- * Filtro dei `cmd` in arrivo: id già visti (ultimi [capacity]) scartati senza risposta, comandi
- * scaduti o sconosciuti rifiutati con un ack. Un comando arrivato tardi non deve mai accendere il
- * microfono: `exp` è l'orario del servizio + 4 s, il servizio aspetta l'ack 5 s e poi manda
- * `cancel` ([cancel]); [stillValid] ricontrolla entrambe le cose al momento dell'esecuzione.
- * Si assume l'orologio del telefono allineato a quello del server entro circa 1 s (NTP).
+ * Esito di un comando, per POST /phone/ack. [prio] è la priorità con cui FCM ha consegnato il
+ * messaggio (`high` o `normal`: `normal` = declassato), [latMs] il ritardo tra l'invio a FCM e
+ * l'arrivo sul telefono.
  */
-class RemoteCommandGate(
-    private val clock: () -> Long,
-    private val capacity: Int = 64,
+data class RemoteAck(
+    val id: String,
+    val ok: Boolean,
+    /** started | stopped, solo con [ok]. */
+    val result: String? = null,
+    /** Uno di [RemoteReason], solo senza [ok]. */
+    val reason: String? = null,
+    val prio: String? = null,
+    val latMs: Long? = null,
 ) {
-    sealed interface Verdict {
-        data class Accept(val id: String, val cmd: RemoteCmd, val exp: Long) : Verdict
-        data class Reject(val id: String, val reason: String) : Verdict
-        /** Senza id valido o già visto: nessuna risposta. */
-        data object Drop : Verdict
+    fun toJson(): JSONObject = JSONObject().put("id", id).put("ok", ok).apply {
+        if (ok) put("result", result ?: RESULT_STARTED) else put("reason", reason ?: RemoteReason.UNKNOWN_CMD)
+        prio?.let { put("prio", it) }
+        latMs?.let { put("lat_ms", it.coerceAtLeast(0L)) }
     }
-
-    private val seen = LinkedHashSet<String>()
-    private val cancelled = LinkedHashSet<String>()
-
-    @Synchronized
-    fun check(msg: JSONObject): Verdict {
-        val id = msg.optString("id", "")
-        if (id.isEmpty() || id.length > MAX_ID_LEN) return Verdict.Drop
-        if (!seen.add(id)) return Verdict.Drop
-        while (seen.size > capacity) seen.remove(seen.first())
-        val now = clock()
-        val exp = msg.optLong("exp", 0L)
-        // Scaduto, oppure troppo nel futuro (orologio del servizio sballato): mai eseguire
-        if (exp <= now || exp > now + MAX_FUTURE_MS) return Verdict.Reject(id, RemoteReason.EXPIRED)
-        val cmd = RemoteCmd.of(msg.optString("cmd", "")) ?: return Verdict.Reject(id, RemoteReason.UNKNOWN_CMD)
-        return Verdict.Accept(id, cmd, exp)
-    }
-
-    /** `cancel` del servizio: l'ack non è arrivato in tempo, la lente ha già detto "non risponde". */
-    @Synchronized
-    fun cancel(id: String) {
-        if (id.isEmpty() || id.length > MAX_ID_LEN) return
-        cancelled.add(id)
-        while (cancelled.size > capacity) cancelled.remove(cancelled.first())
-    }
-
-    /** Da chiamare subito prima di eseguire: non annullato e non ancora scaduto. */
-    @Synchronized
-    fun stillValid(id: String, exp: Long): Boolean = id !in cancelled && exp > clock()
 
     companion object {
-        const val MAX_ID_LEN = 64
-        /** Il servizio manda exp = ora + 4 s: oltre 15 s l'orologio di uno dei due è sbagliato. */
-        const val MAX_FUTURE_MS = 15_000L
+        const val RESULT_STARTED = "started"
+        const val RESULT_STOPPED = "stopped"
+
+        fun ok(id: String, result: String, meta: PushMeta?) =
+            RemoteAck(id, true, result = result, prio = meta?.prio, latMs = meta?.latMs)
+
+        fun fail(id: String, reason: String, meta: PushMeta?) =
+            RemoteAck(id, false, reason = reason, prio = meta?.prio, latMs = meta?.latMs)
     }
 }
 
-/** Richiesta di abbinamento arrivata dal servizio (la lente mostra lo stesso codice). */
+/** Come è arrivato un messaggio FCM: priorità di consegna e ritardo misurato. */
+data class PushMeta(val prio: String, val latMs: Long?) {
+    companion object {
+        const val HIGH = "high"
+        const val NORMAL = "normal"
+    }
+}
+
+/** Richiesta di abbinamento, da GET /phone/pair/pending (la lente mostra lo stesso codice). */
 data class PairRequest(val pairId: String, val code: String, val ua: String, val ip: String, val exp: Long) {
     companion object {
         private val CODE = Regex("^[0-9]{6}$")
@@ -139,7 +136,7 @@ data class PairRequest(val pairId: String, val code: String, val ua: String, val
         fun parse(msg: JSONObject): PairRequest? {
             val id = msg.optString("pair_id", "")
             val code = msg.optString("code", "")
-            if (id.isEmpty() || id.length > RemoteCommandGate.MAX_ID_LEN || !CODE.matches(code)) return null
+            if (id.isEmpty() || id.length > MAX_ID_LEN || !CODE.matches(code)) return null
             return PairRequest(
                 pairId = id,
                 code = code,
@@ -149,6 +146,7 @@ data class PairRequest(val pairId: String, val code: String, val ua: String, val
             )
         }
 
+        const val MAX_ID_LEN = 64
         private const val MAX_TEXT = 200
     }
 }
@@ -170,7 +168,7 @@ object PairCode {
     }
 }
 
-/** Occhiali abbinati, dalla lista del servizio. */
+/** Occhiali abbinati, dalla lista del servizio (`{"list":[...]}`). */
 data class PairedDevice(val deviceId: String, val name: String, val created: Long, val lastUsed: Long) {
     companion object {
         fun parseList(msg: JSONObject): List<PairedDevice> {
@@ -183,28 +181,4 @@ data class PairedDevice(val deviceId: String, val name: String, val created: Lon
             }
         }
     }
-}
-
-/** Messaggi dal telefono al servizio. */
-object RemoteMsg {
-    const val PROTOCOL_VERSION = 1
-
-    fun hello(app: String): JSONObject = JSONObject().put("t", "hello").put("v", PROTOCOL_VERSION).put("app", app)
-
-    fun ackOk(id: String, result: String): JSONObject =
-        JSONObject().put("t", "ack").put("id", id).put("ok", true).put("result", result)
-
-    fun ackFail(id: String, reason: String): JSONObject =
-        JSONObject().put("t", "ack").put("id", id).put("ok", false).put("reason", reason)
-
-    fun pairWindow(): JSONObject = JSONObject().put("t", "pair_window").put("open", true)
-
-    fun pairApprove(pairId: String, name: String): JSONObject =
-        JSONObject().put("t", "pair_approve").put("pair_id", pairId).put("name", name)
-
-    fun pairDeny(pairId: String): JSONObject = JSONObject().put("t", "pair_deny").put("pair_id", pairId)
-
-    fun devicesGet(): JSONObject = JSONObject().put("t", "devices_get")
-
-    fun revoke(deviceId: String): JSONObject = JSONObject().put("t", "revoke").put("device_id", deviceId)
 }
