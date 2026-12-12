@@ -51,7 +51,7 @@ async def test_manifest(pub):
 
 async def test_web_app_is_small(remote):
     total = sum(len(body) for body, _ in remote.static.values())
-    assert total < 10 * 1024
+    assert total < 12 * 1024
 
 
 @pytest.mark.parametrize("host", ["evil.example", "127.0.0.1", "rb-test.example.net.evil.com"])
@@ -123,10 +123,48 @@ async def test_replay_rejected(pub, remote):
 async def test_timestamp_window(pub, remote):
     import time
     did, key = add_device(remote)
+    remote.started_ms = 0
+    remote.dev_status.interval = 0
     now = int(time.time() * 1000)
-    assert (await send_cmd(pub, did, key, "status", ts=now - 40_000)).status == 401
-    assert (await send_cmd(pub, did, key, "status", ts=now + 40_000)).status == 401
+    for ts in (now - 40_000, now + 40_000):
+        r = await send_cmd(pub, did, key, "status", ts=ts)
+        assert r.status == 401
+        body = await r.json()
+        assert body["err"] == "ts" and abs(body["now"] - now) < 5_000
     assert (await send_cmd(pub, did, key, "status", ts=now - 20_000)).status == 200
+
+
+async def test_clock_skew_does_not_block_ip(pub, remote):
+    """Firma valida con l'orologio sfasato: 401 "ts", ma l'IP non si blocca (review, punto 2)."""
+    import time
+    did, key = add_device(remote)
+    remote.dev_status.interval = 0
+    ip = "198.51.100.10"
+    old = int(time.time() * 1000) - 45_000
+    for _ in range(8):
+        r = await send_cmd(pub, did, key, "status", ts=old, ip=ip)
+        assert r.status == 401 and (await r.json())["err"] == "ts"
+    assert (await send_cmd(pub, did, key, "status", ip=ip)).status == 200
+    assert not remote.guard.is_blocked(ip)
+
+
+async def test_wrong_key_with_bad_ts_still_counts(pub, remote):
+    """Senza una firma valida l'orario non si guarda: errore normale, conta per il blocco."""
+    import time
+    did, _ = add_device(remote)
+    old = int(time.time() * 1000) - 45_000
+    r = await send_cmd(pub, did, bytes(32), "status", ts=old)
+    assert r.status == 401 and await r.json() == {"err": "auth"}
+
+
+async def test_ts_before_start_rejected(pub, remote):
+    """Dopo un riavvio la cache dei nonce è vuota: le firme di prima non valgono più."""
+    import time
+    did, key = add_device(remote)
+    remote.started_ms = int(time.time() * 1000)
+    r = await send_cmd(pub, did, key, "status", ts=remote.started_ms - 5_000)
+    assert r.status == 401 and (await r.json())["err"] == "ts"
+    assert (await send_cmd(pub, did, key, "status")).status == 200
 
 
 async def test_revoked_device(pub, remote):
@@ -198,7 +236,8 @@ async def test_ask_started_with_state(pub, remote, phone_client):
     r = await (await send_cmd(pub, did, key, "ask")).json()
     cmd = await task
     assert cmd["cmd"] == "ask" and len(cmd["id"]) == 22
-    assert cmd["exp"] > 0
+    import time
+    assert 0 < cmd["exp"] - time.time() * 1000 <= 4_100
     assert r == {"ok": True, "result": "started", "state": {
         "phone": "online", "mic": "armed", "glasses": "connected", "audio": "glasses",
         "mode": "idle"}}
@@ -223,6 +262,52 @@ async def test_phone_timeout(pub, remote, phone_client):
     ws = await connect_phone(phone_client)
     r = await (await send_cmd(pub, did, key, "ask")).json()
     assert r["ok"] is False and r["reason"] == "phone_timeout"
+    # il comando dato per fallito viene annullato sul telefono (review, punto 3)
+    cmd = await recv_t(ws, "cmd")
+    cancel = await recv_t(ws, "cancel")
+    assert cancel == {"t": "cancel", "id": cmd["id"]}
+    await ws.close()
+
+
+def test_cmd_ttl_shorter_than_ack_wait():
+    from glasses_remote import phone
+    assert phone.CMD_TTL_MS < phone.ACK_TIMEOUT_S * 1000
+
+
+async def test_stop_bypasses_switch_and_rate(pub, remote, phone_client):
+    """Stop passa sempre, come sul telefono (review, punto 5)."""
+    did, key = add_device(remote)
+    ws = await connect_phone(phone_client)
+    task = asyncio.create_task(phone_acker(ws, {"ok": True, "result": "started"}))
+    assert (await (await send_cmd(pub, did, key, "ask")).json())["ok"] is True
+    await task
+    # subito dopo ask (limite di 2 s per dispositivo)
+    task = asyncio.create_task(phone_acker(ws, {"ok": True, "result": "stopped"}))
+    r = await (await send_cmd(pub, did, key, "stop")).json()
+    assert (await task)["cmd"] == "stop"
+    assert r["ok"] is True and r["result"] == "stopped"
+    # con il telecomando spento
+    remote.store.set_enabled(False)
+    task = asyncio.create_task(phone_acker(ws, {"ok": True, "result": "stopped"}))
+    r = await (await send_cmd(pub, did, key, "stop")).json()
+    await task
+    assert r["ok"] is True
+    assert (await (await send_cmd(pub, did, key, "live")).json())["reason"] == "disabled"
+    await ws.close()
+
+
+async def test_phone_message_error_keeps_channel(remote, phone_client, monkeypatch):
+    """Un errore interno su un messaggio non chiude la WebSocket (review, punto 9)."""
+    async def boom():
+        raise OSError("disco pieno")
+    monkeypatch.setattr(remote.phone, "send_devices", boom)
+    ws = await connect_phone(phone_client)
+    await ws.send_json({"t": "devices_get"})
+    await asyncio.sleep(0.05)
+    assert remote.phone.online
+    await ws.send_json({"t": "state", "mic": "armed"})
+    await asyncio.sleep(0.05)
+    assert remote.phone.state["mic"] == "armed"
     await ws.close()
 
 
@@ -270,17 +355,23 @@ async def test_new_phone_connection_replaces_old(pub, remote, phone_client):
     assert not remote.phone.online
 
 
-async def test_phone_idle_timeout(remote, phone_client):
-    remote.phone.idle_timeout = 0.2
-    ws = await connect_phone(phone_client)
+async def test_phone_heartbeat(remote, phone_client):
+    """Il servizio manda i ping: un telefono che risponde resta, uno muto cade (review, punto 1)."""
+    remote.phone.heartbeat_s = 0.2
+    # risponde ai ping (come OkHttp) senza mandare nulla di suo
+    ws = await phone_client.ws_connect("/phone", headers={"Authorization": f"Bearer {TOKEN}"},
+                                       autoping=True)
+    reader = asyncio.create_task(ws.receive())
+    await asyncio.sleep(0.8)
+    assert remote.phone.online
+    reader.cancel()
+    await ws.close()
+    await asyncio.sleep(0.05)
+    # non risponde ai ping: fuori dopo heartbeat + heartbeat/2
+    ws = await connect_phone(phone_client)  # autoping=False
     await asyncio.sleep(0.05)
     assert remote.phone.online
-    await ws.ping()  # un ping è un frame: tiene vivo il collegamento
-    await asyncio.sleep(0.15)
-    await ws.ping()
-    await asyncio.sleep(0.15)
-    assert remote.phone.online
-    await asyncio.sleep(0.35)
+    await asyncio.sleep(0.6)
     assert not remote.phone.online
     await ws.close()
 

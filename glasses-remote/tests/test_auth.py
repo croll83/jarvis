@@ -133,3 +133,12 @@ def test_alerts_aggregate(clock):
     assert a.due() == [("bad_sig", 1)]
     a.record("unknown_kind")
     assert ("unknown_kind", 1) not in a.due()
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node non installato")
+def test_web_app_401_flow():
+    out = subprocess.run(
+        ["node", str(HERE / "js_flow.mjs"), str(HERE.parent / "web" / "app.js")],
+        capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.strip() == "ok"

@@ -20,9 +20,15 @@ from .store import Store
 
 log = logging.getLogger("glasses_remote.phone")
 
-ACK_TIMEOUT_S = 4.0
-IDLE_TIMEOUT_S = 200.0
-CMD_TTL_MS = 10_000
+# Un comando vale CMD_TTL_MS sull'orologio del servizio; l'ack si aspetta un po' di più, così
+# un comando che il telefono esegue ancora in tempo non viene dato per fallito. Allo scadere
+# dell'attesa il telefono riceve comunque un `cancel` (vedi PhoneHub.command).
+CMD_TTL_MS = 4_000
+ACK_TIMEOUT_S = 5.0
+# Keepalive deciso dal servizio: ping ogni HEARTBEAT_S, telefono assente se il pong non arriva
+# entro HEARTBEAT_S / 2. I pacchetti in arrivo svegliano il telefono e OkHttp risponde da solo;
+# i timer del telefono invece si fermano mentre la CPU dorme (review, punto 1).
+HEARTBEAT_S = 60.0
 MAX_MSG = 16 * 1024
 
 STATE_FIELDS: dict[str, tuple[str, ...]] = {
@@ -42,7 +48,7 @@ def _wall_ms() -> int:
 
 class PhoneHub:
     def __init__(self, token: str, store: Store, pairing: Pairing, alerts: Alerts,
-                 ack_timeout: float = ACK_TIMEOUT_S, idle_timeout: float = IDLE_TIMEOUT_S,
+                 ack_timeout: float = ACK_TIMEOUT_S, heartbeat_s: float = HEARTBEAT_S,
                  cmd_ttl_ms: int = CMD_TTL_MS,
                  wall_ms: Callable[[], int] = _wall_ms) -> None:
         if not token:
@@ -52,7 +58,7 @@ class PhoneHub:
         self.pairing = pairing
         self.alerts = alerts
         self.ack_timeout = ack_timeout
-        self.idle_timeout = idle_timeout
+        self.heartbeat_s = heartbeat_s
         self.cmd_ttl_ms = cmd_ttl_ms
         self.wall_ms = wall_ms
         self.ws: web.WebSocketResponse | None = None
@@ -103,6 +109,9 @@ class PhoneHub:
                 return {"ok": False, "reason": "phone_offline"}
             return await asyncio.wait_for(fut, self.ack_timeout)
         except asyncio.TimeoutError:
+            # La lente dirà "il telefono non risponde": il comando non deve partire dopo.
+            # Il telefono scarta un cmd non ancora eseguito e chiude quello appena avviato.
+            await self.send({"t": "cancel", "id": cid})
             return {"ok": False, "reason": "phone_timeout"}
         finally:
             self._acks.pop(cid, None)
@@ -128,7 +137,8 @@ class PhoneHub:
         if not self._authorized(request):
             log.warning("telefono: token non valido da %s", request.remote)
             raise web.HTTPUnauthorized(text="auth")
-        ws = web.WebSocketResponse(autoping=False, max_msg_size=MAX_MSG)
+        ws = web.WebSocketResponse(autoping=True, heartbeat=self.heartbeat_s,
+                                   max_msg_size=MAX_MSG)
         await ws.prepare(request)
         old = self.ws
         self.ws = ws
@@ -140,19 +150,17 @@ class PhoneHub:
         log.info("telefono collegato")
         try:
             while True:
-                try:
-                    msg = await ws.receive(timeout=self.idle_timeout)
-                except asyncio.TimeoutError:
-                    log.info("telefono: nessun frame da %.0f s, chiudo", self.idle_timeout)
-                    break
-                if msg.type == WSMsgType.PING:
-                    await ws.pong(msg.data)
-                elif msg.type == WSMsgType.PONG:
-                    pass
-                elif msg.type == WSMsgType.TEXT:
-                    await self._on_text(msg.data)
+                # Nessun timeout qui: l'assenza la decide il heartbeat (pong mancato)
+                msg = await ws.receive()
+                if msg.type == WSMsgType.TEXT:
+                    try:
+                        await self._on_text(msg.data)
+                    except Exception:  # noqa: BLE001 - un errore interno non chiude il canale
+                        log.exception("telefono: errore nel messaggio")
                 elif msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSING,
                                   WSMsgType.CLOSED, WSMsgType.ERROR):
+                    if msg.type == WSMsgType.ERROR:
+                        log.info("telefono: collegamento perso (%s)", ws.exception())
                     break
                 # BINARY: ignorato
         finally:
