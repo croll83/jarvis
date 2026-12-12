@@ -14,6 +14,19 @@
 #   KEYSTORE_B64      → base64 del keystore:  base64 -i jarvis-release.keystore | pbcopy
 #   KEYSTORE_PASSWORD → password (storePassword = keyPassword, alias "jarvis")
 # Senza secrets il workflow si limita a segnalarlo, non fallisce.
+#
+# Solo per la build "glasses" (telecomando degli occhiali con Firebase Cloud
+# Messaging), facoltativi: i quattro valori del progetto Firebase, gli stessi
+# di local.properties (vedi mobileapp/android/GLASSES.md, "Firebase"):
+#   FCM_PROJECT_ID     → project_info.project_id di google-services.json
+#   FCM_SENDER_ID      → project_info.project_number
+#   FCM_APPLICATION_ID → client[0].client_info.mobilesdk_app_id (1:<numero>:android:<hex>)
+#   FCM_API_KEY        → client[0].api_key[0].current_key
+# Finiscono nell'APK glasses pubblicato: non sono segreti veri (vanno limitati
+# nella console Google Cloud), ma il repo è pubblico e qui non si scrivono.
+# Senza, la glasses si builda lo stesso con il telecomando spento (::warning::).
+# La standard e il watch non li leggono. Il JSON del service account FCM NON va
+# mai qui: serve solo al servizio glasses-remote.
 
 name: mobile-release
 
@@ -96,6 +109,25 @@ jobs:
           fi
           gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
             "jarvis-mobile-v${VERSION}.apk" "jarvis-wear-v${VERSION}.apk"
+
+      - name: Valori Firebase per la build occhiali
+        env:
+          FCM_PROJECT_ID: ${{ secrets.FCM_PROJECT_ID }}
+          FCM_SENDER_ID: ${{ secrets.FCM_SENDER_ID }}
+          FCM_APPLICATION_ID: ${{ secrets.FCM_APPLICATION_ID }}
+          FCM_API_KEY: ${{ secrets.FCM_API_KEY }}
+        run: |
+          if [ -n "$FCM_PROJECT_ID" ] && [ -n "$FCM_SENDER_ID" ] && [ -n "$FCM_APPLICATION_ID" ] && [ -n "$FCM_API_KEY" ]; then
+            {
+              echo "fcm_project_id=$FCM_PROJECT_ID"
+              echo "fcm_sender_id=$FCM_SENDER_ID"
+              echo "fcm_application_id=$FCM_APPLICATION_ID"
+              echo "fcm_api_key=$FCM_API_KEY"
+            } >> local.properties
+            echo "Valori Firebase aggiunti a local.properties."
+          else
+            echo "::warning::Secret FCM_* mancanti: APK occhiali senza Firebase, telecomando degli occhiali spento."
+          fi
 
       - name: Build APK occhiali (flavor glasses)
         id: glasses
