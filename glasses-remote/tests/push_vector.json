@@ -1,0 +1,67 @@
+{
+ "phone_token": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+ "label": "jr-push-v1",
+ "k_push_hex": "2cdbd18bdb836d11937ff7facd593160b3b8db9eee244ea089fcb28ee2536a69",
+ "cases": [
+  {
+   "a": "ask",
+   "canonical": "jrp1\ncmd\nask\nZGVmZ2hpamtsbW5vcHFycw\n1765540804000",
+   "data": {
+    "t": "cmd",
+    "v": "1",
+    "id": "ZGVmZ2hpamtsbW5vcHFycw",
+    "exp": "1765540804000",
+    "cmd": "ask",
+    "sig": "N2e2z1_rfF57F5A6nSmzJMhc7rwE6esKvX26JN7L55s"
+   }
+  },
+  {
+   "a": "stop",
+   "canonical": "jrp1\ncmd\nstop\nAAAAAAAAAAAAAAAAAAAAAA\n1765540804000",
+   "data": {
+    "t": "cmd",
+    "v": "1",
+    "id": "AAAAAAAAAAAAAAAAAAAAAA",
+    "exp": "1765540804000",
+    "cmd": "stop",
+    "sig": "AXriryrKnEfG9t7-7fYQRytWkqVVtoYFGK2X7Mgx3T0"
+   }
+  },
+  {
+   "a": "",
+   "canonical": "jrp1\npair\n\ncGFpcmlkcGFpcmlkcGFpcg\n1765540920000",
+   "data": {
+    "t": "pair",
+    "v": "1",
+    "id": "cGFpcmlkcGFpcmlkcGFpcg",
+    "exp": "1765540920000",
+    "pair_id": "cGFpcmlkcGFpcmlkcGFpcg",
+    "sig": "ml1K5J3IZDH_W4FCa2tUkiFDXZY5lYdIhwO0J2VlvqA"
+   }
+  },
+  {
+   "a": "",
+   "canonical": "jrp1\ntest\n\ndGVzdGlkdGVzdGlkdGVzdA\n1765540810000",
+   "data": {
+    "t": "test",
+    "v": "1",
+    "id": "dGVzdGlkdGVzdGlkdGVzdA",
+    "exp": "1765540810000",
+    "sig": "hG5E7vCHgd1qcg7cYq9_gxKQiN77kbKY502ihQLqn9c"
+   }
+  },
+  {
+   "a": "bad_sig",
+   "canonical": "jrp1\nalert\nbad_sig\nYWxlcnRpZGFsZXJ0aWRhbA\n1765627200000",
+   "data": {
+    "t": "alert",
+    "v": "1",
+    "id": "YWxlcnRpZGFsZXJ0aWRhbA",
+    "exp": "1765627200000",
+    "kind": "bad_sig",
+    "n": "3",
+    "sig": "KYMZRYVBP_zJ79_2dtMHC_84EjJNF_0S1MMxkPRaEFk"
+   }
+  }
+ ]
+}

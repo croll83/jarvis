@@ -17,7 +17,7 @@ import os
 import sys
 import time
 
-from .store import Store
+from .store import PhoneStore, Store
 
 
 def _fmt(ms: int | None) -> str:
@@ -41,6 +41,12 @@ def main(argv: list[str] | None = None) -> int:
     store = Store(args.data)
     if args.cmd == "list":
         print(f"telecomando: {'attivo' if store.enabled else 'SPENTO'}")
+        ph = PhoneStore(args.data)
+        if ph.fid:
+            print(f"telefono: registrato (app {ph.app or '?'}, aggiornato {_fmt(ph.updated)}), "
+                  f"telecomando sul telefono {'attivo' if ph.remote_on else 'spento'}")
+        else:
+            print("telefono: nessuna registrazione FCM")
         devs = store.list_devices(include_revoked=True)
         if not devs:
             print("nessun dispositivo abbinato")

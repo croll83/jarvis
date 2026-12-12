@@ -2,7 +2,10 @@
 
 - PUBLIC_PORT (5011), dietro il tunnel Cloudflare: statici, /api/pair/start,
   /api/pair/poll, /api/v1/cmd.
-- PHONE_PORT (5012), solo tailnet via `tailscale serve --tcp`: WS /phone.
+- PHONE_PORT (5012), solo tailnet via `tailscale serve --tcp`: /phone/* in HTTP con
+  `Authorization: Bearer <PHONE_TOKEN>` (registrazione FCM, ack, stato, abbinamento).
+
+Il servizio sveglia il telefono con Firebase Cloud Messaging (fcm.py), niente WebSocket.
 
 Configurazione da variabili d'ambiente (vedi .env.example).
 """
@@ -24,13 +27,15 @@ from aiohttp import web
 
 from . import auth
 from .auth import Alerts, IpGuard, MinInterval, NonceCache
+from .fcm import FcmSender
 from .pairing import Pairing
 from .phone import PhoneHub
-from .store import Store
+from .store import PhoneStore, Store
 
 log = logging.getLogger("glasses_remote")
 
 MAX_BODY = 512
+PHONE_MAX_BODY = 2048
 COMMANDS = ("ask", "live", "stop", "status")
 
 STATIC_FILES: dict[str, tuple[str, str]] = {
@@ -80,6 +85,11 @@ class Config:
     phone_port: int = 5012
     ip_rate_per_min: int = 20
     public_origin: str = ""  # vuoto: https://<public_host>
+    fcm_credentials: str = ""  # JSON del service account; vuoto: push_failed
+    fcm_project_id: str = ""  # vuoto: project_id del JSON
+    fcm_target_field: str = "fid"  # fid | token (campo del messaggio HTTP v1)
+    fcm_package: str = "com.jarvis.voice"
+    fcm_endpoint: str = "https://fcm.googleapis.com"
 
     def __post_init__(self) -> None:
         if not self.public_origin:
@@ -108,6 +118,13 @@ class Config:
         # solo per le prove in locale (http://localhost:5011); in produzione resta vuoto
         if e.get("PUBLIC_ORIGIN"):
             cfg.public_origin = e["PUBLIC_ORIGIN"].rstrip("/")
+        cfg.fcm_credentials = (e.get("FCM_CREDENTIALS") or "").strip()
+        cfg.fcm_project_id = (e.get("FCM_PROJECT_ID") or "").strip()
+        target = (e.get("FCM_TARGET_FIELD") or "").strip().lower()
+        if target:
+            if target not in ("fid", "token"):
+                raise SystemExit("FCM_TARGET_FIELD deve essere fid o token")
+            cfg.fcm_target_field = target
         return cfg
 
 
@@ -123,6 +140,8 @@ class Remote:
     dev_status: MinInterval = field(init=False)
     alerts: Alerts = field(init=False)
     pairing: Pairing = field(init=False)
+    phone_store: PhoneStore = field(init=False)
+    fcm: FcmSender = field(init=False)
     phone: PhoneHub = field(init=False)
     static: dict[str, tuple[bytes, str]] = field(init=False)
     # ts più vecchi dell'avvio rifiutati: la cache dei nonce riparte vuota a ogni avvio
@@ -137,15 +156,20 @@ class Remote:
         self.dev_status = MinInterval(1.0)
         self.alerts = Alerts()
         self.pairing = Pairing(self.store)
-        self.phone = PhoneHub(self.cfg.phone_token, self.store, self.pairing, self.alerts)
+        self.phone_store = PhoneStore(self.cfg.data_dir)
+        self.fcm = FcmSender(self.cfg.fcm_credentials or None, self.cfg.fcm_project_id or None,
+                             package=self.cfg.fcm_package,
+                             target_field=self.cfg.fcm_target_field,
+                             endpoint=self.cfg.fcm_endpoint)
+        self.phone = PhoneHub(self.cfg.phone_token, self.store, self.phone_store, self.pairing,
+                              self.alerts, self.fcm)
         self.static = {}
         base = Path(self.cfg.web_dir)
         for path, (name, ctype) in STATIC_FILES.items():
             self.static[path] = ((base / name).read_bytes(), ctype)
 
     def enabled(self) -> bool:
-        return (self.cfg.remote_enabled and self.store.enabled
-                and (not self.phone.online or self.phone.remote_on))
+        return self.cfg.remote_enabled and self.store.enabled and self.phone.remote_on
 
     def prune(self) -> None:
         self.guard.prune()
@@ -245,7 +269,8 @@ async def pair_start(request: web.Request) -> web.Response:
     r: Remote = request.app[REMOTE_KEY]
     ip = client_ip(request)
     await read_json(request)
-    if (not r.cfg.remote_enabled or not r.store.enabled or not r.phone.online
+    # la finestra la apre solo il telefono, con il suo token: basta a dire che c'è
+    if (not r.cfg.remote_enabled or not r.store.enabled
             or not r.pairing.window_open()):
         r.alerts.record("pair_attempt")
         _flush_alerts_later(r)
@@ -260,7 +285,8 @@ async def pair_start(request: web.Request) -> web.Response:
     if res == "busy":
         return jerr(409, "busy")
     assert not isinstance(res, str)
-    await r.phone.send(res.to_phone())
+    # notifica FCM in background: la pagina mostra subito il codice
+    r.phone.pair_request_later(res.pair_id, res.exp_ms)
     log.info("abbinamento: richiesta da %s", ip)
     return web.json_response({"pair_id": res.pair_id, "poll_secret": res.poll_secret,
                               "code": res.code, "ttl_s": int(r.pairing.ttl_s)})
@@ -350,8 +376,10 @@ async def _housekeeping(app: web.Application):
                 log.exception("housekeeping")
 
     task = asyncio.get_running_loop().create_task(loop())
+    await r.fcm.start()
     yield
     task.cancel()
+    await r.fcm.close()
 
 
 def build_public_app(r: Remote) -> web.Application:
@@ -368,16 +396,14 @@ def build_public_app(r: Remote) -> web.Application:
 
 
 def build_phone_app(r: Remote) -> web.Application:
-    app = web.Application(client_max_size=1024)
+    app = web.Application(middlewares=[r.phone.middleware], client_max_size=PHONE_MAX_BODY)
     app[REMOTE_KEY] = r
-    app.router.add_get("/phone", r.phone.handler, allow_head=False)
+    r.phone.add_routes(app)
 
-    async def on_shutdown(_app: web.Application) -> None:
-        ws = r.phone.ws
-        if ws is not None and not ws.closed:
-            await ws.close(code=1001, message=b"shutdown")
+    async def on_cleanup(_app: web.Application) -> None:
+        await r.fcm.close()
 
-    app.on_shutdown.append(on_shutdown)
+    app.on_cleanup.append(on_cleanup)
     return app
 
 
@@ -393,6 +419,10 @@ async def serve(cfg: Config) -> None:
     log.info("glasses-remote in ascolto su %s:%d (pubblica) e %s:%d (telefono), "
              "telecomando %s", cfg.bind, cfg.public_port, cfg.bind, cfg.phone_port,
              "attivo" if cfg.remote_enabled else "SPENTO (REMOTE_ENABLED=0)")
+    if r.fcm.configured:
+        log.info("fcm: progetto %s, campo %s", r.fcm.project_id, cfg.fcm_target_field)
+    else:
+        log.error("fcm: credenziali assenti o non valide, i comandi rispondono push_failed")
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):

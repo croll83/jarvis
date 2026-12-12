@@ -1,7 +1,18 @@
-"""Canale del telefono: WebSocket /phone sulla porta privata (solo tailnet).
+"""Canale del telefono: HTTP sulla porta privata (solo tailnet) e risveglio con FCM.
 
-Una sola connessione valida, una nuova sostituisce la vecchia. Messaggi JSON con
-il campo `t` (TELECOMANDO.md, sezione 3.3).
+TELECOMANDO.md, sezione 11. Niente connessione persistente:
+
+- il servizio raggiunge il telefono solo con un messaggio FCM ad alta priorità
+  (`t` = `cmd`, `pair`, `test`) o normale (`alert`), firmato con una chiave derivata
+  da `PHONE_TOKEN`;
+- il telefono chiama il servizio in HTTP, dentro Tailscale, con
+  `Authorization: Bearer <PHONE_TOKEN>`: registrazione del FID, ack, stato,
+  abbinamento, dispositivi.
+
+Un comando aspetta l'ack per al massimo `ack_timeout` secondi. La risposta all'ack dice al
+telefono se il comando vale ancora (`keep`): un ack arrivato dopo che la lente ha già detto
+"il telefono non risponde" riceve `keep:false` e il telefono chiude il comando appena
+avviato. Prende il posto del `cancel` della WebSocket.
 """
 
 from __future__ import annotations
@@ -9,27 +20,32 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
+import secrets
 import time
 from typing import Any, Callable
 
-from aiohttp import WSMsgType, web
+from aiohttp import web
 
-from .auth import Alerts, tokens_equal
+from . import fcm
+from .auth import Alerts, b64u, tokens_equal
+from .fcm import FcmSender
 from .pairing import Pairing
-from .store import Store
+from .store import PhoneStore, Store
 
 log = logging.getLogger("glasses_remote.phone")
 
-# Un comando vale CMD_TTL_MS sull'orologio del servizio; l'ack si aspetta un po' di più, così
-# un comando che il telefono esegue ancora in tempo non viene dato per fallito. Allo scadere
-# dell'attesa il telefono riceve comunque un `cancel` (vedi PhoneHub.command).
+# Un comando vale CMD_TTL_MS sull'orologio del servizio (`exp`); l'ack si aspetta per
+# ACK_TIMEOUT_S dall'arrivo del comando, invio FCM compreso. Tra consegna e ack ci sono
+# WakeActivity, la creazione del foreground service e una richiesta HTTP in tailnet.
 CMD_TTL_MS = 4_000
-ACK_TIMEOUT_S = 5.0
-# Keepalive deciso dal servizio: ping ogni HEARTBEAT_S, telefono assente se il pong non arriva
-# entro HEARTBEAT_S / 2. I pacchetti in arrivo svegliano il telefono e OkHttp risponde da solo;
-# i timer del telefono invece si fermano mentre la CPU dorme (review, punto 1).
-HEARTBEAT_S = 60.0
-MAX_MSG = 16 * 1024
+ACK_TIMEOUT_S = 6.0
+PUSH_TTL_S = 10
+TEST_TTL_S = 10
+# lo stato mandato dal telefono vale solo mentre il suo FGS è acceso: oltre, `idle`
+STATE_FRESH_S = 30.0
+MAX_BODY = 2048
+TEST_IDS_MAX = 16
 
 STATE_FIELDS: dict[str, tuple[str, ...]] = {
     "mic": ("armed", "not_armed"),
@@ -38,199 +54,17 @@ STATE_FIELDS: dict[str, tuple[str, ...]] = {
     "mode": ("idle", "turn", "live"),
 }
 # motivi di rifiuto che il telefono può mandare nell'ack
-PHONE_REASONS = ("mic_not_armed", "glasses_disconnected", "busy", "disabled", "expired")
+PHONE_REASONS = ("glasses_disconnected", "busy", "disabled", "expired", "tap_needed",
+                 "mic_denied")
 ACK_RESULTS = ("started", "stopped")
+PRIORITIES = ("high", "normal")
+# FID (22 caratteri) o token di registrazione FCM (più lungo, con ':'), mai altro
+RE_FID = re.compile(r"^[A-Za-z0-9_:.\-]{16,1024}$")
+RE_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
 def _wall_ms() -> int:
     return int(time.time() * 1000)
-
-
-class PhoneHub:
-    def __init__(self, token: str, store: Store, pairing: Pairing, alerts: Alerts,
-                 ack_timeout: float = ACK_TIMEOUT_S, heartbeat_s: float = HEARTBEAT_S,
-                 cmd_ttl_ms: int = CMD_TTL_MS,
-                 wall_ms: Callable[[], int] = _wall_ms) -> None:
-        if not token:
-            raise ValueError("PHONE_TOKEN vuoto")
-        self.token = token
-        self.store = store
-        self.pairing = pairing
-        self.alerts = alerts
-        self.ack_timeout = ack_timeout
-        self.heartbeat_s = heartbeat_s
-        self.cmd_ttl_ms = cmd_ttl_ms
-        self.wall_ms = wall_ms
-        self.ws: web.WebSocketResponse | None = None
-        self.app_version: str | None = None
-        self.state: dict[str, Any] = {}
-        self._acks: dict[str, asyncio.Future[dict[str, Any]]] = {}
-
-    # ---- stato -------------------------------------------------------------
-    @property
-    def online(self) -> bool:
-        return self.ws is not None and not self.ws.closed
-
-    @property
-    def remote_on(self) -> bool:
-        """Interruttore "Telecomando attivo" dell'app (vero finché non dice altro)."""
-        return bool(self.state.get("remote_on", True))
-
-    def public_state(self) -> dict[str, Any]:
-        if not self.online:
-            return {"phone": "offline"}
-        out: dict[str, Any] = {"phone": "online"}
-        for k in STATE_FIELDS:
-            out[k] = self.state.get(k, "unknown")
-        return out
-
-    # ---- invio ---------------------------------------------------------------
-    async def send(self, msg: dict[str, Any]) -> bool:
-        ws = self.ws
-        if ws is None or ws.closed:
-            return False
-        try:
-            await ws.send_str(json.dumps(msg, separators=(",", ":")))
-            return True
-        except (ConnectionError, RuntimeError) as e:
-            log.warning("invio al telefono fallito: %s", e)
-            return False
-
-    async def command(self, cmd: str, cid: str) -> dict[str, Any]:
-        """Manda un comando e aspetta l'ack per al massimo `ack_timeout` secondi."""
-        if not self.online:
-            return {"ok": False, "reason": "phone_offline"}
-        fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
-        self._acks[cid] = fut
-        try:
-            sent = await self.send({"t": "cmd", "id": cid, "cmd": cmd,
-                                    "exp": self.wall_ms() + self.cmd_ttl_ms})
-            if not sent:
-                return {"ok": False, "reason": "phone_offline"}
-            return await asyncio.wait_for(fut, self.ack_timeout)
-        except asyncio.TimeoutError:
-            # La lente dirà "il telefono non risponde": il comando non deve partire dopo.
-            # Il telefono scarta un cmd non ancora eseguito e chiude quello appena avviato.
-            await self.send({"t": "cancel", "id": cid})
-            return {"ok": False, "reason": "phone_timeout"}
-        finally:
-            self._acks.pop(cid, None)
-
-    async def flush_alerts(self) -> None:
-        if not self.online:
-            return
-        for kind, n in self.alerts.due():
-            if await self.send({"t": "alert", "kind": kind, "n": n}):
-                self.alerts.mark_sent(kind)
-
-    async def send_devices(self) -> None:
-        await self.send({"t": "devices", "list": self.store.list_devices()})
-
-    # ---- WebSocket ---------------------------------------------------------
-    def _authorized(self, request: web.Request) -> bool:
-        auth = request.headers.get("Authorization", "")
-        if not auth.startswith("Bearer "):
-            return False
-        return tokens_equal(auth[7:].strip(), self.token)
-
-    async def handler(self, request: web.Request) -> web.StreamResponse:
-        if not self._authorized(request):
-            log.warning("telefono: token non valido da %s", request.remote)
-            raise web.HTTPUnauthorized(text="auth")
-        ws = web.WebSocketResponse(autoping=True, heartbeat=self.heartbeat_s,
-                                   max_msg_size=MAX_MSG)
-        await ws.prepare(request)
-        old = self.ws
-        self.ws = ws
-        self.state = {}
-        self.app_version = None
-        if old is not None and not old.closed:
-            log.info("telefono: nuova connessione, chiudo la vecchia")
-            await old.close(code=4000, message=b"replaced")
-        log.info("telefono collegato")
-        try:
-            while True:
-                # Nessun timeout qui: l'assenza la decide il heartbeat (pong mancato)
-                msg = await ws.receive()
-                if msg.type == WSMsgType.TEXT:
-                    try:
-                        await self._on_text(msg.data)
-                    except Exception:  # noqa: BLE001 - un errore interno non chiude il canale
-                        log.exception("telefono: errore nel messaggio")
-                elif msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSING,
-                                  WSMsgType.CLOSED, WSMsgType.ERROR):
-                    if msg.type == WSMsgType.ERROR:
-                        log.info("telefono: collegamento perso (%s)", ws.exception())
-                    break
-                # BINARY: ignorato
-        finally:
-            if not ws.closed:
-                await ws.close()
-            if self.ws is ws:
-                self.ws = None
-                self.state = {}
-                for fut in self._acks.values():
-                    if not fut.done():
-                        fut.set_result({"ok": False, "reason": "phone_offline"})
-                log.info("telefono scollegato")
-        return ws
-
-    async def _on_text(self, data: str) -> None:
-        try:
-            m = json.loads(data)
-        except ValueError:
-            return
-        if not isinstance(m, dict) or not isinstance(m.get("t"), str):
-            return
-        t = m["t"]
-        if t == "hello":
-            app = m.get("app")
-            self.app_version = app[:40] if isinstance(app, str) else None
-            log.info("telefono: hello v=%s app=%s", m.get("v"), self.app_version)
-            # una richiesta in sospeso durante un buco di rete si rimanda
-            pending = self.pairing.pending()
-            if pending is not None:
-                await self.send(pending.to_phone())
-            await self.flush_alerts()
-        elif t == "state":
-            for k, allowed in STATE_FIELDS.items():
-                v = m.get(k)
-                if v in allowed:
-                    self.state[k] = v
-            if isinstance(m.get("remote_on"), bool):
-                self.state["remote_on"] = m["remote_on"]
-        elif t == "ack":
-            cid = m.get("id")
-            fut = self._acks.get(cid) if isinstance(cid, str) else None
-            if fut is not None and not fut.done():
-                fut.set_result(_clean_ack(m))
-        elif t == "pair_window":
-            if m.get("open") is True:
-                self.pairing.open_window()
-                log.info("abbinamento: finestra aperta")
-            else:
-                self.pairing.close_window()
-                log.info("abbinamento: finestra chiusa")
-        elif t == "pair_approve":
-            pid = m.get("pair_id")
-            if isinstance(pid, str) and self.pairing.approve(pid, m.get("name")):
-                log.info("abbinamento: approvato")
-            else:
-                log.info("abbinamento: approvazione ignorata (richiesta assente o scaduta)")
-            await self.send_devices()
-        elif t == "pair_deny":
-            pid = m.get("pair_id")
-            if isinstance(pid, str) and self.pairing.deny(pid):
-                log.info("abbinamento: negato")
-        elif t == "devices_get":
-            await self.send_devices()
-        elif t == "revoke":
-            did = m.get("device_id")
-            if isinstance(did, str) and self.store.revoke(did):
-                log.info("dispositivo revocato dal telefono: %s", did)
-            await self.send_devices()
-        else:
-            log.debug("telefono: messaggio sconosciuto %r", t)
 
 
 def _clean_ack(m: dict[str, Any]) -> dict[str, Any]:
@@ -239,3 +73,316 @@ def _clean_ack(m: dict[str, Any]) -> dict[str, Any]:
         return {"ok": True, "result": res if res in ACK_RESULTS else "started"}
     reason = m.get("reason")
     return {"ok": False, "reason": reason if reason in PHONE_REASONS else "phone_error"}
+
+
+class PhoneHub:
+    def __init__(self, token: str, store: Store, phone_store: PhoneStore, pairing: Pairing,
+                 alerts: Alerts, sender: FcmSender,
+                 ack_timeout: float = ACK_TIMEOUT_S, cmd_ttl_ms: int = CMD_TTL_MS,
+                 wall_ms: Callable[[], int] = _wall_ms,
+                 clock: Callable[[], float] = time.monotonic) -> None:
+        if not token:
+            raise ValueError("PHONE_TOKEN vuoto")
+        self.token = token
+        self.push_key = fcm.push_key(token)
+        self.store = store
+        self.phone_store = phone_store
+        self.pairing = pairing
+        self.alerts = alerts
+        self.fcm = sender
+        self.ack_timeout = ack_timeout
+        self.cmd_ttl_ms = cmd_ttl_ms
+        self.wall_ms = wall_ms
+        self.clock = clock
+        self.state: dict[str, Any] = {}
+        self.state_at: float | None = None  # orologio monotono
+        self.last_seen_ms: int | None = None
+        self._acks: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self._tests: dict[str, int] = {}  # id della prova -> ms di invio
+        self._bg: set[asyncio.Task[Any]] = set()
+
+    # ---- stato -------------------------------------------------------------
+    @property
+    def registered(self) -> bool:
+        return self.phone_store.fid is not None
+
+    @property
+    def remote_on(self) -> bool:
+        """Interruttore "Telecomando attivo" dell'app, tenuto dal servizio."""
+        return self.phone_store.remote_on
+
+    def _fresh_state(self) -> dict[str, Any]:
+        if self.state_at is None or self.clock() - self.state_at > STATE_FRESH_S:
+            return {}
+        return self.state
+
+    def public_state(self) -> dict[str, Any]:
+        """Stato per la pagina, senza svegliare il telefono."""
+        if not self.registered:
+            return {"phone": "none", "remote_on": self.remote_on}
+        seen = self.last_seen_ms or self.phone_store.updated
+        out: dict[str, Any] = {
+            "phone": "registered", "remote_on": self.remote_on,
+            "seen_s": None if not seen else max(0, (self.wall_ms() - int(seen)) // 1000),
+        }
+        st = self._fresh_state()
+        out["mode"] = st.get("mode", "idle")
+        for k in ("glasses", "audio"):
+            if k in st:
+                out[k] = st[k]
+        return out
+
+    def _seen(self) -> None:
+        self.last_seen_ms = self.wall_ms()
+
+    # ---- invio FCM -------------------------------------------------------------
+    def _signed(self, t: str, a: str, mid: str, exp: int, **extra: str) -> dict[str, str]:
+        data = {"t": t, "v": "1", "id": mid, "exp": str(exp), **extra}
+        data["sig"] = fcm.push_sig(self.push_key, t, a, mid, str(exp))
+        return data
+
+    async def _push(self, data: dict[str, str], priority: str, ttl_s: int,
+                    collapse_key: str | None = None,
+                    deadline: float | None = None) -> str:
+        """Invio al FID registrato: "sent", "no_phone" o "push_failed"."""
+        fid = self.phone_store.fid
+        if fid is None:
+            return "no_phone"
+        res = await self.fcm.send(fid, data, priority=priority, ttl_s=ttl_s,
+                                  collapse_key=collapse_key, deadline=deadline)
+        if res.ok:
+            return "sent"
+        if res.status == "unregistered":
+            # solo se nel frattempo il telefono non ha mandato un FID nuovo
+            if self.phone_store.forget(fid):
+                log.warning("telefono: registrazione FCM cancellata (%s)", res.error)
+            return "no_phone"
+        if res.status == "no_credentials":
+            log.error("fcm: credenziali assenti (%s)", res.error)
+        return "push_failed"
+
+    def _later(self, coro: Any) -> None:
+        task = asyncio.get_running_loop().create_task(coro)
+        self._bg.add(task)  # riferimento forte finché il task non finisce
+        task.add_done_callback(self._bg.discard)
+
+    async def command(self, cmd: str, cid: str) -> dict[str, Any]:
+        """Manda un comando e aspetta l'ack per al massimo `ack_timeout` secondi in tutto."""
+        if not self.registered:
+            return {"ok": False, "reason": "no_phone"}
+        start = self.clock()
+        exp = self.wall_ms() + self.cmd_ttl_ms
+        fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        # registrata prima dell'invio: l'ack può arrivare prima della risposta di Google
+        self._acks[cid] = fut
+        try:
+            data = self._signed("cmd", cmd, cid, exp, cmd=cmd)
+            sent = await self._push(data, "high", PUSH_TTL_S,
+                                    deadline=start + self.cmd_ttl_ms / 1000)
+            if sent != "sent" and not fut.done():
+                return {"ok": False, "reason": sent}
+            remaining = max(0.0, start + self.ack_timeout - self.clock())
+            if not fut.done():
+                await asyncio.wait({fut}, timeout=remaining)
+            # Se l'ack è arrivato, l'ha già avuto con keep:true. Altrimenti si annulla il
+            # futuro: un ack in ritardo trova un futuro chiuso e riceve keep:false.
+            if fut.done() and not fut.cancelled():
+                return fut.result()
+            fut.cancel()
+            return {"ok": False, "reason": "phone_timeout"}
+        finally:
+            if self._acks.get(cid) is fut:
+                del self._acks[cid]
+
+    async def send_pair_request(self, pair_id: str, exp_ms: int) -> None:
+        """Notifica di abbinamento: i dettagli il telefono li chiede a /phone/pair/pending."""
+        res = await self._push(self._signed("pair", "", pair_id, exp_ms, pair_id=pair_id),
+                               "high", int(self.pairing.ttl_s))
+        if res != "sent":
+            log.warning("abbinamento: notifica al telefono non inviata (%s)", res)
+
+    def pair_request_later(self, pair_id: str, exp_ms: int) -> None:
+        self._later(self.send_pair_request(pair_id, exp_ms))
+
+    async def flush_alerts(self) -> None:
+        if not self.registered or not self.fcm.configured:
+            return
+        for kind, n in self.alerts.due():
+            mid = b64u(secrets.token_bytes(16))
+            exp = self.wall_ms() + 24 * 3600 * 1000
+            data = self._signed("alert", kind, mid, exp, kind=kind, n=str(n))
+            # priorità normale: non produce un'azione immediata (TELECOMANDO.md 11.1, V7);
+            # una collapse_key per tipo (FCM ne tiene al massimo 4 per dispositivo)
+            if await self._push(data, "normal", 24 * 3600, collapse_key=f"alert_{kind}") == "sent":
+                self.alerts.mark_sent(kind)
+
+    async def send_test(self) -> dict[str, Any]:
+        mid = b64u(secrets.token_bytes(16))
+        now = self.wall_ms()
+        res = await self._push(self._signed("test", "", mid, now + TEST_TTL_S * 1000),
+                               "high", TEST_TTL_S)
+        if res != "sent":
+            return {"ok": False, "err": res}
+        self._tests[mid] = now
+        while len(self._tests) > TEST_IDS_MAX:
+            self._tests.pop(next(iter(self._tests)))
+        return {"ok": True}
+
+    # ---- HTTP -------------------------------------------------------------------
+    def _authorized(self, request: web.Request) -> bool:
+        auth = request.headers.get("Authorization", "")
+        if not auth.startswith("Bearer "):
+            return False
+        return tokens_equal(auth[7:].strip(), self.token)
+
+    @web.middleware
+    async def middleware(self, request: web.Request, handler):
+        if request.match_info.http_exception is not None:
+            raise request.match_info.http_exception
+        if not self._authorized(request):
+            log.warning("telefono: token non valido da %s", request.remote)
+            return web.json_response({"err": "auth"}, status=401)
+        if request.content_length is not None and request.content_length > MAX_BODY:
+            return web.json_response({"err": "too_large"}, status=413)
+        self._seen()
+        return await handler(request)
+
+    @staticmethod
+    async def _json(request: web.Request) -> dict[str, Any]:
+        try:
+            body = await request.read()
+        except web.HTTPRequestEntityTooLarge:
+            raise web.HTTPRequestEntityTooLarge(max_size=MAX_BODY, actual_size=MAX_BODY + 1,
+                                                text='{"err":"too_large"}',
+                                                content_type="application/json") from None
+        try:
+            data = json.loads(body) if body else {}
+        except ValueError:
+            data = None
+        if not isinstance(data, dict):
+            raise web.HTTPBadRequest(text='{"err":"bad_request"}',
+                                     content_type="application/json")
+        return data
+
+    async def h_fcm_token(self, request: web.Request) -> web.Response:
+        m = await self._json(request)
+        fid = m.get("fid")
+        if not isinstance(fid, str) or not RE_FID.match(fid):
+            return web.json_response({"err": "bad_request"}, status=400)
+        app = m.get("app")
+        app = "".join(ch for ch in app if ch.isprintable())[:40] if isinstance(app, str) else None
+        remote_on = m.get("remote_on") if isinstance(m.get("remote_on"), bool) else None
+        changed = self.phone_store.register(fid, app, remote_on)
+        log.info("telefono: registrazione FCM %s, app=%s, telecomando %s",
+                 "nuova" if changed else "confermata", app,
+                 "attivo" if self.remote_on else "spento")
+        return web.json_response({"ok": True})
+
+    async def h_ack(self, request: web.Request) -> web.Response:
+        m = await self._json(request)
+        cid = m.get("id")
+        if not isinstance(cid, str) or not RE_ID.match(cid):
+            return web.json_response({"err": "bad_request"}, status=400)
+        prio = m.get("prio") if m.get("prio") in PRIORITIES else "?"
+        lat = m.get("lat_ms") if isinstance(m.get("lat_ms"), int) else None
+        ack = _clean_ack(m)
+        if cid in self._tests:
+            sent = self._tests.pop(cid)
+            log.info("telefono: prova riuscita, prio=%s lat_ms=%s, andata e ritorno %d ms",
+                     prio, lat, self.wall_ms() - sent)
+            return web.json_response({"keep": False})
+        fut = self._acks.get(cid)
+        keep = False
+        if fut is not None and not fut.done():
+            fut.set_result(ack)
+            keep = bool(ack["ok"])
+        log.info("telefono: ack %s %s prio=%s lat_ms=%s keep=%s",
+                 "ok" if ack["ok"] else "ko", ack.get("result") or ack.get("reason"),
+                 prio, lat, keep)
+        if prio == "normal":
+            log.warning("telefono: comando consegnato con priorità normale (declassato da FCM)")
+        return web.json_response({"keep": keep})
+
+    async def h_state(self, request: web.Request) -> web.Response:
+        m = await self._json(request)
+        st = dict(self._fresh_state())
+        for k, allowed in STATE_FIELDS.items():
+            v = m.get(k)
+            if v in allowed:
+                st[k] = v
+        self.state = st
+        self.state_at = self.clock()
+        if isinstance(m.get("remote_on"), bool) and m["remote_on"] != self.remote_on:
+            self.phone_store.set_remote_on(m["remote_on"])
+        return web.Response(status=204)
+
+    async def h_config(self, request: web.Request) -> web.Response:
+        m = await self._json(request)
+        if not isinstance(m.get("remote_on"), bool):
+            return web.json_response({"err": "bad_request"}, status=400)
+        self.phone_store.set_remote_on(m["remote_on"])
+        log.info("telefono: telecomando %s", "attivo" if m["remote_on"] else "spento")
+        return web.json_response({"ok": True})
+
+    async def h_pair_window(self, request: web.Request) -> web.Response:
+        m = await self._json(request)
+        if m.get("open") is True:
+            self.pairing.open_window()
+            log.info("abbinamento: finestra aperta")
+        else:
+            self.pairing.close_window()
+            log.info("abbinamento: finestra chiusa")
+        return web.json_response({"ok": True})
+
+    async def h_pair_pending(self, request: web.Request) -> web.Response:
+        p = self.pairing.pending()
+        if p is None:
+            return web.Response(status=204)
+        return web.json_response({"pair_id": p.pair_id, "code": p.code, "ua": p.ua,
+                                  "ip": p.ip, "exp": p.exp_ms})
+
+    async def h_pair_approve(self, request: web.Request) -> web.Response:
+        m = await self._json(request)
+        pid = m.get("pair_id")
+        ok = isinstance(pid, str) and self.pairing.approve(pid, m.get("name"))
+        log.info("abbinamento: %s", "approvato" if ok
+                 else "approvazione ignorata (richiesta assente o scaduta)")
+        return web.json_response({"ok": ok, "list": self.store.list_devices()})
+
+    async def h_pair_deny(self, request: web.Request) -> web.Response:
+        m = await self._json(request)
+        pid = m.get("pair_id")
+        ok = isinstance(pid, str) and self.pairing.deny(pid)
+        if ok:
+            log.info("abbinamento: negato")
+        return web.json_response({"ok": ok})
+
+    async def h_devices(self, request: web.Request) -> web.Response:
+        return web.json_response({"list": self.store.list_devices()})
+
+    async def h_revoke(self, request: web.Request) -> web.Response:
+        m = await self._json(request)
+        did = m.get("device_id")
+        if isinstance(did, str) and self.store.revoke(did):
+            log.info("dispositivo revocato dal telefono: %s", did)
+        return web.json_response({"list": self.store.list_devices()})
+
+    async def h_test(self, request: web.Request) -> web.Response:
+        await self._json(request)
+        res = await self.send_test()
+        log.info("telefono: prova del telecomando, invio %s", "riuscito" if res["ok"] else res["err"])
+        return web.json_response(res)
+
+    def add_routes(self, app: web.Application) -> None:
+        r = app.router
+        r.add_post("/phone/fcm-token", self.h_fcm_token)
+        r.add_post("/phone/ack", self.h_ack)
+        r.add_post("/phone/state", self.h_state)
+        r.add_post("/phone/config", self.h_config)
+        r.add_post("/phone/pair/window", self.h_pair_window)
+        r.add_get("/phone/pair/pending", self.h_pair_pending, allow_head=False)
+        r.add_post("/phone/pair/approve", self.h_pair_approve)
+        r.add_post("/phone/pair/deny", self.h_pair_deny)
+        r.add_get("/phone/devices", self.h_devices, allow_head=False)
+        r.add_post("/phone/devices/revoke", self.h_revoke)
+        r.add_post("/phone/test", self.h_test)
