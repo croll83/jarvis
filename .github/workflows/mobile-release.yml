@@ -87,7 +87,7 @@ jobs:
           cp mobile/build/outputs/apk/standard/release/mobile-standard-release.apk "jarvis-mobile-v${VERSION}.apk"
           cp wear/build/outputs/apk/release/wear-release.apk "jarvis-wear-v${VERSION}.apk"
           if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
               --title "JARVIS mobile v${VERSION}" \
               --notes "APK firmate telefono+watch (versionCode ${VCODE}). Ultima build: ${GITHUB_SHA}"
           else
