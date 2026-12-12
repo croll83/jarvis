@@ -1,0 +1,33 @@
+package com.jarvis.voice.mobile.glasses
+
+import android.content.Context
+import android.content.Intent
+import androidx.activity.ComponentActivity
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+import androidx.core.app.NotificationCompat
+import androidx.lifecycle.LifecycleService
+import com.jarvis.voice.mobile.ws.DialogTurn
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+
+/** Build "standard": nessun occhiale. Ogni aggancio è vuoto, l'app resta quella di sempre. */
+object GlassesBridgeProvider {
+    val bridge: GlassesBridge = NoGlassesBridge
+}
+
+private object NoGlassesBridge : GlassesBridge {
+    override val available = false
+    override val history: StateFlow<List<DialogTurn>> = MutableStateFlow(emptyList())
+    override fun onActivityCreate(activity: ComponentActivity, intent: Intent?, firstCreate: Boolean) {}
+    override fun onNewIntent(activity: ComponentActivity, intent: Intent) {}
+    override fun onServiceCreate(service: LifecycleService) {}
+    override fun onServiceDestroy() {}
+    override fun notificationActions(context: Context): List<NotificationCompat.Action> = emptyList()
+
+    @Composable
+    override fun HomeActions(modifier: Modifier) {}
+
+    @Composable
+    override fun SettingsSection() {}
+}

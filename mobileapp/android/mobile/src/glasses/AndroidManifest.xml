@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Build "glasses": occhiali Meta Ray-Ban Display via DAT. Si fonde con src/main/AndroidManifest.xml.
+     BLUETOOTH e BLUETOOTH_CONNECT e le <queries> per Meta AI arrivano dal manifest di mwdat-core. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <application>
+        <!-- DAT: in Developer Mode entrambi "0"; valori veri solo da local.properties
+             (mwdat_application_id, mwdat_client_token), mai nel repo pubblico. -->
+        <meta-data
+            android:name="com.meta.wearable.mwdat.APPLICATION_ID"
+            android:value="${mwdat_application_id}" />
+        <meta-data
+            android:name="com.meta.wearable.mwdat.CLIENT_TOKEN"
+            android:value="${mwdat_client_token}" />
+        <!-- Telemetria DAT spenta (telemetry doc) -->
+        <meta-data
+            android:name="com.meta.wearable.mwdat.ANALYTICS_OPT_OUT"
+            android:value="true" />
+
+        <!-- Configurazione guidata e impostazioni degli occhiali. Riceve il ritorno da Meta AI
+             dopo la registrazione (schema jarvisglasses) e le registrazioni avviate da Meta AI. -->
+        <activity
+            android:name=".glasses.GlassesActivity"
+            android:exported="true"
+            android:label="Occhiali Jarvis"
+            android:launchMode="singleTop"
+            android:theme="@style/Theme.JarvisVoice">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="jarvisglasses" />
+            </intent-filter>
+        </activity>
+
+        <!-- Tile "Jarvis occhiali" nelle Impostazioni rapide -->
+        <service
+            android:name=".glasses.GlassesTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_glasses"
+            android:label="Jarvis occhiali"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.service.quicksettings.ACTIVE_TILE"
+                android:value="false" />
+        </service>
+
+        <!-- Azioni "Occhiali" nella notifica del foreground service -->
+        <receiver
+            android:name=".glasses.GlassesActionReceiver"
+            android:exported="false" />
+    </application>
+</manifest>

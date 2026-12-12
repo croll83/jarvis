@@ -16,6 +16,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.LifecycleService
 import com.jarvis.voice.mobile.core.JarvisRuntime
+import com.jarvis.voice.mobile.glasses.GlassesBridgeProvider
 import com.jarvis.voice.mobile.live.LocalLiveAudio
 import com.jarvis.voice.shared.audio.MicRecorder
 import com.jarvis.voice.shared.protocol.EndReason
@@ -52,6 +53,8 @@ class JarvisForegroundService : LifecycleService() {
         c.onLiveRequest = { vibrateTap() }
 
         startAsForeground()
+        // Occhiali Meta (build "glasses"): il loro controller usa il mic di questo service
+        GlassesBridgeProvider.bridge.onServiceCreate(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -60,6 +63,7 @@ class JarvisForegroundService : LifecycleService() {
     }
 
     override fun onDestroy() {
+        GlassesBridgeProvider.bridge.onServiceDestroy()
         mic.stop()
         // Senza service la sessione hub del telefono resterebbe sorda e muta fino al timeout
         // dell'hub: si chiude adesso e l'orchestrator lo sa (no-op fuori sessione).
@@ -104,6 +108,7 @@ class JarvisForegroundService : LifecycleService() {
             .setContentText("Connessione vocale pronta")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setOngoing(true)
+            .apply { GlassesBridgeProvider.bridge.notificationActions(this@JarvisForegroundService).forEach { addAction(it) } }
             .build()
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
