@@ -16,6 +16,7 @@ import com.jarvis.voice.glasses.InputsStatus
 import com.jarvis.voice.glasses.LensAutoOff
 import com.jarvis.voice.glasses.LensCard
 import com.jarvis.voice.glasses.LensFrames
+import com.jarvis.voice.glasses.LensIcon
 import com.jarvis.voice.glasses.LensPolicy
 import com.jarvis.voice.glasses.LensStatus
 import com.jarvis.voice.glasses.SelectDedupe
@@ -25,6 +26,7 @@ import com.jarvis.voice.mobile.ws.JarvisController
 import com.jarvis.voice.shared.HeadState
 import com.jarvis.voice.shared.audio.LiveAudioRouting
 import com.jarvis.voice.shared.audio.MicRecorder
+import com.jarvis.voice.shared.audio.RouteGuard
 import com.jarvis.voice.shared.hub.HubLiveStart
 import com.jarvis.voice.shared.protocol.EndReason
 import kotlinx.coroutines.CoroutineExceptionHandler
@@ -64,8 +66,12 @@ import kotlinx.coroutines.launch
  *    Inputs) e si chiude a live finita. Senza Inputs (negata, non disponibile) tutto come nella
  *    0.5.0: tasto "Chiudi" e comandi del telefono.
  *
- * Audio: per ora quello del telefono (mic del telefono, voce sul Bluetooth che Android sceglie).
- * L'HFP degli occhiali è un hook spento ([GlassesPrefs.hfpRoute], TODO fase 0).
+ * Audio della live: microfono e voce sull'HFP degli occhiali ([GlassesPrefs.hfpRoute], acceso di
+ * default dalla fase 0), con ripiego sul vivavoce del telefono; la rotta è sorvegliata da
+ * [LiveAudioRouting] e un problema (microfono bloccato da Android, audio degli occhiali perso)
+ * finisce in [audioWarning] e sulla lente. Ogni turno o live chiede il foreground service con il
+ * microfono ([micArmed]): senza, Android silenzia la registrazione a telefono bloccato (T3); un
+ * ingresso che lo trova disarmato non parte (dalla lente propone la notifica "tocca per avviare").
  */
 object GlassesLink {
     private const val TAG = "GlassesLink"
@@ -116,6 +122,15 @@ object GlassesLink {
     /** Pagina della card sulla lente (Nav su e giù), azzerata a ogni novità. */
     @Volatile private var pageIndex = 0
 
+    private val _audioWarning = MutableStateFlow<String?>(null)
+    /**
+     * Problema dell'audio della live in corso (microfono bloccato da Android, audio degli occhiali
+     * perso, occhiali non collegati per l'audio), null = tutto a posto. Da [LiveAudioRouting].
+     */
+    val audioWarning: StateFlow<String?> = _audioWarning.asStateFlow()
+    /** Card d'avviso sulla lente (problema dell'audio) e sua scadenza: passa davanti alla card di stato. */
+    @Volatile private var alert: Pair<LensCard, Long>? = null
+
     private val _micMuted = MutableStateFlow(false)
     /** Live in pausa dagli occhiali (tap singolo): microfono muto verso l'hub. */
     val micMuted: StateFlow<Boolean> = _micMuted.asStateFlow()
@@ -134,6 +149,9 @@ object GlassesLink {
     private const val FAILED_RETRY_MS = 3_000L
     /** Quanto resta l'avviso del tasto di cattura nel meta della card. */
     private const val NOTICE_MS = 4_000L
+    /** Quanto resta sulla lente la card d'avviso di un problema dell'audio. */
+    private const val ALERT_MS = 8_000L
+    private const val TAP_PHONE_NOTICE = "Tocca la notifica sul telefono"
 
     /** Sveglia il pilota della lente (card nuova, stato della sessione, scadenza): conflated. */
     private val lensKick = Channel<Unit>(Channel.CONFLATED)
@@ -160,6 +178,8 @@ object GlassesLink {
 
     fun setMicArmed(armed: Boolean) {
         _micArmed.value = armed
+        // Riarmo dall'app (o dal tocco di una notifica): l'ingresso in attesa parte adesso
+        if (armed) consumePendingStart()
     }
 
     @Volatile private var pendingStart: Pair<Mode, Long>? = null
@@ -184,11 +204,13 @@ object GlassesLink {
         // Turno classico: stesso MicRecorder del telefono (FGS microphone già avviato)
         c.onLocalMicStart = { if (hasMic()) mic.start { f -> c.feedMicFrame(f) } }
         c.onLocalMicStop = { mic.stop() }
-        // Live: pattern VoIP del telefono, rotta scelta a ogni apertura (hook HFP, default spento).
-        // Spento = vivavoce forzato: con "Chiamate" attivo Android sceglierebbe da solo lo SCO degli occhiali.
-        val la = LocalLiveAudio(service, route = {
-            if (prefs.hfpRoute) LiveAudioRouting.Route.BLUETOOTH_SCO else LiveAudioRouting.Route.PHONE_SPEAKER
-        }) { f -> c.feedMicFrame(f) }
+        // Live: pattern VoIP, rotta scelta a ogni apertura: HFP degli occhiali (default) o, spento,
+        // vivavoce forzato (con "Chiamate" attivo Android sceglierebbe da solo lo SCO degli occhiali).
+        val la = LocalLiveAudio(
+            service,
+            route = { if (prefs.hfpRoute) LiveAudioRouting.Route.BLUETOOTH_SCO else LiveAudioRouting.Route.PHONE_SPEAKER },
+            onRouteHealth = ::onRouteHealth,
+        ) { f -> c.feedMicFrame(f) }
         liveAudio = la
         c.liveAudio = la
         // Fotocamera: hook (fase 2). Senza provider l'hub riceve no_video.
@@ -197,10 +219,15 @@ object GlassesLink {
         while (inputQueue.tryReceive().isSuccess) Unit
         _attached.value = true
         startLoops()
-        pendingStart?.let { (mode, at) ->
-            pendingStart = null
-            if (SystemClock.elapsedRealtime() - at < PENDING_START_TTL_MS) start(mode)
-        }
+        consumePendingStart()
+    }
+
+    /** Ingresso in attesa del service col microfono (dal tile o dalla home): parte adesso se c'è tutto. */
+    private fun consumePendingStart() {
+        if (!_attached.value || !_micArmed.value) return
+        val (mode, at) = pendingStart ?: return
+        pendingStart = null
+        if (SystemClock.elapsedRealtime() - at < PENDING_START_TTL_MS) start(mode)
     }
 
     fun detach() {
@@ -212,6 +239,8 @@ object GlassesLink {
         val c = controller
         c.liveMicMuted = false
         _micMuted.value = false
+        _audioWarning.value = null
+        alert = null
         if (c.liveAudio === liveAudio) {
             c.abortLiveSession(EndReason.ERROR)
             c.liveAudio = null
@@ -247,11 +276,25 @@ object GlassesLink {
     }
 
     /**
-     * Avvia un turno o una live dagli occhiali (bottone, notifica, tile). Se c'è già un turno o
-     * una live, vale come un tap (la chiude o la fa avanzare). false = service non attivo.
+     * Avvia un turno o una live dagli occhiali (bottone, notifica, tile, telecomando, tasto di
+     * cattura). Se c'è già un turno o una live, vale come un tap (la chiude o la fa avanzare).
+     * false = service non attivo, oppure service senza il tipo microphone: un turno o una live
+     * nuovi non partono, perché a telefono bloccato Android silenzierebbe la registrazione e dopo
+     * 6-12 s toglierebbe la rotta HFP (fase 0, T3). [askTapIfNoMic] = in quel caso mostra la
+     * notifica "tocca per avviare", il cui tocco dà il microfono anche da bloccato (T6b).
      */
-    fun start(mode: Mode): Boolean {
-        if (!_attached.value) return false
+    fun start(mode: Mode, askTapIfNoMic: Boolean = false): Boolean {
+        // Il controller solo con il service attaccato (cioè con JarvisRuntime già pronto)
+        val noMic = when {
+            !_attached.value -> "service non attivo"
+            !isBusy() && !_micArmed.value -> "service senza microfono"
+            else -> null
+        }
+        if (noMic != null) {
+            Log.w(TAG, "ingresso occhiali $mode non avviato: $noMic")
+            if (askTapIfNoMic && ::appCtx.isInitialized) GlassesActions.notifyTapToStart(appCtx, mode)
+            return false
+        }
         val c = controller
         val idle = !isBusy()
         if (idle) {
@@ -275,7 +318,10 @@ object GlassesLink {
         return c.liveHub.value || (c.state.value != HeadState.IDLE && c.state.value != HeadState.ERROR)
     }
 
-    /** Come [start], ma se il service non c'è ancora parte appena arriva (app aperta dal tile). */
+    /**
+     * Come [start], ma se il service non c'è ancora, o non ha ancora il microfono, parte appena
+     * arriva con il microfono (app aperta dal tile, pulsanti della home durante il riarmo).
+     */
     fun startWhenAttached(mode: Mode) {
         if (start(mode)) return
         pendingStart = mode to SystemClock.elapsedRealtime()
@@ -343,7 +389,10 @@ object GlassesLink {
         when (action) {
             GlassesControls.Action.NO_CAMERA -> if (captureDebounced()) showNotice(GlassesControls.NO_CAMERA_NOTICE)
             GlassesControls.Action.START_LIVE -> if (captureDebounced()) {
-                if (!start(Mode.LIVE)) Log.w(TAG, "tasto di cattura: service non attivo, live non avviata")
+                if (!start(Mode.LIVE, askTapIfNoMic = true)) {
+                    Log.w(TAG, "tasto di cattura: live non avviata (service assente o senza microfono)")
+                    showNotice(TAP_PHONE_NOTICE)
+                }
             }
             GlassesControls.Action.TAP -> {
                 autoOff.arm()
@@ -430,11 +479,49 @@ object GlassesLink {
      * con l'eventuale avviso nel meta; senza, la card tagliata com'è (come nella 0.5.0).
      */
     private fun currentCard(): LensCard? {
+        alert?.let { (card, until) -> if (SystemClock.elapsedRealtime() < until) return card }
         val card = autoOff.current() ?: return null
         if (!controlsActive()) return card
         val paged = LensStatus.page(card, pageIndex)
         val n = notice?.takeIf { SystemClock.elapsedRealtime() < it.second } ?: return paged
         return paged.copy(meta = n.first)
+    }
+
+    /**
+     * Stato della rotta audio della live ([LiveAudioRouting], thread principale o del controller).
+     * Un problema va nella home e, per [ALERT_MS], su una card della lente che si accende apposta:
+     * con il telefono in tasca è l'unico modo di saperlo. Il ritorno a posto toglie l'avviso.
+     */
+    private fun onRouteHealth(h: RouteGuard.Health) {
+        val text = when (h) {
+            RouteGuard.Health.OK, RouteGuard.Health.REROUTING -> null
+            RouteGuard.Health.BLOCKED -> "Microfono bloccato da Android"
+            RouteGuard.Health.LOST -> "Audio degli occhiali perso"
+            RouteGuard.Health.NO_TARGET -> "Occhiali non collegati per l'audio: uso il telefono"
+        }
+        val before = _audioWarning.value
+        _audioWarning.value = text
+        if (text == before) return
+        if (text == null) {
+            Log.i(TAG, "audio della live di nuovo a posto ($h)")
+            alert = null
+            lensKick.trySend(Unit)
+            return
+        }
+        Log.w(TAG, "audio della live: $text ($h)")
+        val body = when (h) {
+            RouteGuard.Health.BLOCKED -> "Android ha fermato il microfono. Sblocca il telefono o riapri Jarvis."
+            RouteGuard.Health.LOST -> "Non riesco a riportare voce e microfono sugli occhiali."
+            else -> "Voce e microfono passano dal telefono."
+        }
+        val until = SystemClock.elapsedRealtime() + ALERT_MS
+        alert = LensCard(text, body, icon = LensIcon.ERROR) to until
+        lensKick.trySend(Unit)
+        scope.launch {
+            delay(ALERT_MS)
+            if (alert?.second == until) alert = null
+            lensKick.trySend(Unit)
+        }
     }
 
     /** Preferenza accesa e Inputs attiva sulla sessione: solo allora i comandi degli occhiali contano. */
@@ -577,7 +664,9 @@ object GlassesLink {
         // Con i comandi attivi la sessione resta per tutta la live: a lente spenta il tasto di
         // cattura e il tap singolo (pausa) restano a Jarvis invece di tornare a Meta. A live
         // finita (busy false) si chiude come sempre.
-        val keepSession = GlassesCamera.IMPLEMENTED || prefs.hfpRoute || (controlsActive() && controller.liveHub.value)
+        // L'HFP non usa la sessione DAT (Bluetooth classico): con la rotta SCO di default la
+        // terrebbe aperta in ogni live, e il touchpad non tornerebbe mai a Meta AI.
+        val keepSession = GlassesCamera.IMPLEMENTED || (controlsActive() && controller.liveHub.value)
         // In pausa con i comandi accesi la sessione resta: il tap che la riprende riaccende il mic
         when (LensPolicy.whenOff(s.status.value, busyNow, keepSession, holdPaused = prefs.glassesControls)) {
             // Chiusa, oppure un'apertura in corso: il cambio di stato sveglia di nuovo il pilota

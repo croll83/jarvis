@@ -201,8 +201,9 @@ fun GlassesSettingsScreen(resumeTick: Int, onWizard: () -> Unit, onClose: () -> 
             Column(Modifier.weight(1f)) {
                 Text("Voce e microfono sugli occhiali (HFP)", color = JarvisColors.textPrimary, fontSize = 14.sp)
                 Text(
-                    "Spento = vivavoce del telefono, forzato anche con \"Chiamate\" attivo. Acceso = la live usa il Bluetooth \"Chiamate\" degli " +
-                        "occhiali. Da provare: con alcuni firmware chiude la sessione della lente.",
+                    "Acceso (consigliato, provato nella fase 0) = la live usa il Bluetooth \"Chiamate\" degli occhiali; se " +
+                        "non è collegato usa il vivavoce del telefono, e se Android toglie la rotta Jarvis la rifà. " +
+                        "Spento = vivavoce del telefono, forzato anche con \"Chiamate\" attivo.",
                     color = JarvisColors.textMuted, fontSize = 12.sp,
                 )
             }

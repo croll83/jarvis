@@ -17,6 +17,9 @@ class GlassesPrefs(context: Context) {
         if (prefs.contains(KEY_LENS_WAKE_OLD)) prefs.edit().remove(KEY_LENS_WAKE_OLD).apply()
         // URL della WebSocket del telecomando (0.6.0): ora il canale è HTTP, si riparte dal default
         if (prefs.contains(KEY_REMOTE_URL_WS_OLD)) prefs.edit().remove(KEY_REMOTE_URL_WS_OLD).apply()
+        // Hook HFP della 0.5/0.6 (spento di default, da provare): la fase 0 lo ha validato e ora è
+        // acceso di default con una chiave nuova, così un "spento" salvato durante le prove non resta
+        if (prefs.contains(KEY_HFP_ROUTE_OLD)) prefs.edit().remove(KEY_HFP_ROUTE_OLD).apply()
     }
 
     /** Configurazione guidata completata almeno una volta (al primo avvio si apre da sola). */
@@ -46,12 +49,13 @@ class GlassesPrefs(context: Context) {
         set(v) = prefs.edit().putString(KEY_TILE_MODE, v.name).apply()
 
     /**
-     * Hook HFP: voce e microfono della live sugli occhiali (Bluetooth SCO).
-     * TODO(fase 0 DAT, T3): spento di default finché la prova #210 non dice se la sessione della
-     * lente sopravvive a setCommunicationDevice; vedi LiveAudioRouting.Route.BLUETOOTH_SCO.
+     * Voce e microfono della live sugli occhiali (Bluetooth SCO, LiveAudioRouting.Route.BLUETOOTH_SCO),
+     * con ripiego sul vivavoce del telefono se lo SCO non c'è. Acceso di default dalla fase 0
+     * (seconda sessione: #210 non si riproduce, playback negli occhiali, banda wideband); spento =
+     * vivavoce del telefono forzato (Route.PHONE_SPEAKER).
      */
     var hfpRoute: Boolean
-        get() = prefs.getBoolean(KEY_HFP_ROUTE, false)
+        get() = prefs.getBoolean(KEY_HFP_ROUTE, true)
         set(v) = prefs.edit().putBoolean(KEY_HFP_ROUTE, v).apply()
 
     /**
@@ -134,7 +138,9 @@ class GlassesPrefs(context: Context) {
         private const val KEY_LENS_CONFIRMED = "lens_confirmed"
         private const val KEY_CHECK_PREFIX = "check_"
         private const val KEY_TILE_MODE = "tile_mode"
-        private const val KEY_HFP_ROUTE = "hfp_route"
+        private const val KEY_HFP_ROUTE = "hfp_route_sco"
+        /** Hook HFP spento di default della 0.5/0.6, tolto all'avvio. */
+        private const val KEY_HFP_ROUTE_OLD = "hfp_route"
         private const val KEY_LENS_WAKE_OLD = "lens_wake"
         private const val KEY_LENS_AFTER_TURN_S = "lens_after_turn_s"
         private const val KEY_LENS_QUIET_S = "lens_quiet_s"

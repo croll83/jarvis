@@ -65,6 +65,15 @@ interface GlassesBridge {
     /** Azioni in più nella notifica del foreground service. */
     fun notificationActions(context: Context): List<NotificationCompat.Action>
 
+    /**
+     * Canale della notifica del foreground service, già creato; null = il canale di sempre
+     * (`jarvis_voice`, IMPORTANCE_LOW), come nella standard.
+     */
+    fun serviceNotificationChannel(context: Context): String? = null
+
+    /** Ritocchi alla notifica del foreground service (glasses: visibile sulla schermata di blocco). */
+    fun decorateServiceNotification(builder: NotificationCompat.Builder) {}
+
     /** Comandi degli occhiali nella home (sotto il volto). */
     @Composable
     fun HomeActions(modifier: Modifier)
