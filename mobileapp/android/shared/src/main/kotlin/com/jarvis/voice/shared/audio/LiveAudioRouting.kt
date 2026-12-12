@@ -14,6 +14,7 @@ import android.util.Log
  * destinazione, forziamo lo speaker integrato (vivavoce). Cuffie/BT restano come sono.
  *
  * [route] = [Route.BLUETOOTH_SCO]: preferenza per il Bluetooth HFP (occhiali Meta), vedi sotto.
+ * [route] = [Route.PHONE_SPEAKER]: sempre il vivavoce del telefono (occhiali con HFP spento).
  * Default [Route.DEFAULT]: comportamento di sempre.
  */
 class LiveAudioRouting(context: Context, private val route: Route = Route.DEFAULT) {
@@ -38,6 +39,15 @@ class LiveAudioRouting(context: Context, private val route: Route = Route.DEFAUL
          * Mai startBluetoothSco(): la rinegoziazione SCO fa chiudere la sessione agli occhiali.
          */
         BLUETOOTH_SCO,
+
+        /**
+         * Sempre lo speaker integrato, anche se Android ha già scelto un dispositivo SCO (con il
+         * profilo "Chiamate" attivo, gli occhiali Meta lo diventano da soli in MODE_IN_COMMUNICATION).
+         * È la rotta degli occhiali con l'hook HFP spento: voce e microfono restano sul telefono.
+         * TODO(fase 0 DAT, DAT-FASE0.md T3): verificare con gli occhiali veri che basti a tenere
+         * l'audio sul telefono e che non disturbi la sessione della lente.
+         */
+        PHONE_SPEAKER,
     }
 
     private val tag = "LiveAudioRouting"
@@ -54,14 +64,16 @@ class LiveAudioRouting(context: Context, private val route: Route = Route.DEFAUL
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             if (route == Route.BLUETOOTH_SCO && enterSco()) return
             val cur = am.communicationDevice
-            if (cur == null || cur.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE) {
+            if (cur == null || cur.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE ||
+                (route == Route.PHONE_SPEAKER && cur.type != AudioDeviceInfo.TYPE_BUILTIN_SPEAKER)
+            ) {
                 am.availableCommunicationDevices
                     .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
                     ?.let { commDeviceSet = runCatching { am.setCommunicationDevice(it) }.getOrDefault(false) }
             }
         } else {
             @Suppress("DEPRECATION")
-            if (!am.isWiredHeadsetOn && !am.isBluetoothScoOn) {
+            if (route == Route.PHONE_SPEAKER || (!am.isWiredHeadsetOn && !am.isBluetoothScoOn)) {
                 prevSpeakerphone = am.isSpeakerphoneOn
                 am.isSpeakerphoneOn = true
             }

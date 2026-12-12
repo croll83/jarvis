@@ -133,7 +133,7 @@ fun GlassesSettingsScreen(resumeTick: Int, onWizard: () -> Unit, onClose: () -> 
             Column(Modifier.weight(1f)) {
                 Text("Voce e microfono sugli occhiali (HFP)", color = JarvisColors.textPrimary, fontSize = 14.sp)
                 Text(
-                    "Spento = audio del telefono come oggi. Acceso = la live usa il Bluetooth \"Chiamate\" degli " +
+                    "Spento = vivavoce del telefono, forzato anche con \"Chiamate\" attivo. Acceso = la live usa il Bluetooth \"Chiamate\" degli " +
                         "occhiali. Da provare: con alcuni firmware chiude la sessione della lente.",
                     color = JarvisColors.textMuted, fontSize = 12.sp,
                 )

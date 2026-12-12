@@ -32,7 +32,9 @@ class GlassesActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         GlassesLink.init(this)
-        GlassesSdk.handleIntent(this, intent)
+        // Solo alla prima creazione: dopo una ricreazione (piega del Fold, rotazione) l'intent è lo
+        // stesso e una registrazione avviata da Meta AI verrebbe continuata due volte (come la lab).
+        if (savedInstanceState == null) GlassesSdk.handleIntent(this, intent)
         val wizard = intent.getBooleanExtra(EXTRA_WIZARD, false) || !GlassesLink.prefs.onboardingDone
         setContent {
             GlassesTheme {

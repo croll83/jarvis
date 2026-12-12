@@ -177,7 +177,9 @@ class GlassesSession(private val scope: CoroutineScope) {
                 // Lente spenta da fuori (un'altra app o una funzione di sistema) dopo essere partita
                 if (started && (st == DisplayState.STOPPED || st == DisplayState.CLOSED) && display === d && wanted) {
                     Log.w(tag, "lente $st mentre serviva: riaggancio")
-                    display = null
+                    // display resta impostato: la lente ferma è ancora agganciata e ensureDisplay
+                    // deve toglierla (removeDisplay) prima del nuovo addDisplay, altrimenti
+                    // CAPABILITY_ALREADY_ADDED a ogni tentativo. show() non invia: lo stato non è READY.
                     scheduleReconnect()
                 }
             }
@@ -288,8 +290,13 @@ class GlassesSession(private val scope: CoroutineScope) {
         reconnectJob = null
         lastCard = null
         scope.launch {
-            mutex.withLock { teardown() }
-            _status.value = Status.CLOSED
+            mutex.withLock {
+                // Un open() arrivato tra close() e questo lock ha già rimesso wanted=true e ha
+                // aperto (o riusato) la sessione: non va smontata.
+                if (wanted) return@withLock
+                teardown()
+                _status.value = Status.CLOSED
+            }
         }
     }
 

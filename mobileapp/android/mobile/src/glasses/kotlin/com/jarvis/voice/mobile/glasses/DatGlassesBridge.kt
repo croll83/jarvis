@@ -50,9 +50,12 @@ object DatGlassesBridge : GlassesBridge {
 
     override fun onActivityCreate(activity: ComponentActivity, intent: Intent?, firstCreate: Boolean) {
         GlassesLink.init(activity)
-        // Registrazione avviata da Meta AI o ritorno arrivato qui invece che in GlassesActivity
-        GlassesSdk.handleIntent(activity, intent)
-        if (firstCreate) consumeStart(intent)
+        // Registrazione avviata da Meta AI o ritorno arrivato qui invece che in GlassesActivity;
+        // solo alla prima creazione, una ricreazione ripresenterebbe lo stesso intent
+        if (firstCreate) {
+            GlassesSdk.handleIntent(activity, intent)
+            consumeStart(intent)
+        }
         if (firstCreate && !GlassesLink.prefs.onboardingDone) {
             activity.startActivity(GlassesActivity.intent(activity, wizard = true))
         }
@@ -72,6 +75,8 @@ object DatGlassesBridge : GlassesBridge {
     override fun onServiceCreate(service: LifecycleService) = GlassesLink.attach(service)
 
     override fun onServiceDestroy() = GlassesLink.detach()
+
+    override fun beforePhoneTurn() = GlassesLink.stopForPhone()
 
     override fun notificationActions(context: Context): List<NotificationCompat.Action> =
         GlassesActionReceiver.actions(context)

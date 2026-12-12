@@ -5,16 +5,19 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.Build
 import android.util.Log
 import androidx.activity.result.contract.ActivityResultContract
 import com.meta.wearable.dat.core.Wearables
 import com.meta.wearable.dat.core.types.ChargingState
+import com.meta.wearable.dat.core.types.DatResult
 import com.meta.wearable.dat.core.types.Device
 import com.meta.wearable.dat.core.types.DeviceIdentifier
 import com.meta.wearable.dat.core.types.DonState
 import com.meta.wearable.dat.core.types.HingeState
 import com.meta.wearable.dat.core.types.LinkState
 import com.meta.wearable.dat.core.types.Permission
+import com.meta.wearable.dat.core.types.PermissionError
 import com.meta.wearable.dat.core.types.PermissionStatus
 import com.meta.wearable.dat.core.types.RegistrationState
 import kotlinx.coroutines.CoroutineExceptionHandler
@@ -33,6 +36,9 @@ enum class Registration { UNKNOWN, UNAVAILABLE, AVAILABLE, REGISTERING, REGISTER
 
 /** Permesso fotocamera degli occhiali, concesso dentro l'app Meta AI. */
 enum class CameraPermission { UNKNOWN, GRANTED, DENIED }
+
+/** Esito della richiesta del permesso fotocamera: [error] già in italiano se non è partita o è fallita. */
+data class CameraRequestResult(val permission: CameraPermission, val error: String? = null)
 
 /** Occhiali visti dal DAT (metadati del Device), senza tipi DAT. */
 data class GlassesInfo(
@@ -91,8 +97,10 @@ object GlassesSdk {
     /** Intent arrivati prima dell'init (Meta AI che avvia la registrazione): gestiti dopo. */
     private val pendingIntents = Collections.synchronizedList(mutableListOf<Pair<Activity, Intent>>())
 
+    /** BLUETOOTH_CONNECT esiste da Android 12: prima basta il BLUETOOTH del manifest. */
     fun hasBluetoothPermission(context: Context): Boolean =
-        context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+            context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
 
     /** Inizializza il DAT una sola volta. false = non ancora possibile (vedi [initError]). */
     @Synchronized
@@ -203,17 +211,32 @@ object GlassesSdk {
 
     /**
      * Contratto per chiedere la fotocamera degli occhiali: apre Meta AI ("Consenti sempre" o
-     * "Consenti una volta") e torna con true se concessa. Da registrare in onCreate dell'activity.
+     * "Consenti una volta") e torna con l'esito. Da registrare in onCreate dell'activity.
+     * Delega anche getSynchronousResult: il DAT lì risponde META_AI_NOT_INSTALLED (invece di
+     * un ActivityNotFoundException), NO_DEVICE o REQUEST_IN_PROGRESS senza aprire Meta AI.
      */
-    fun cameraPermissionContract(): ActivityResultContract<Unit, Boolean> = CameraContract()
+    fun cameraPermissionContract(): ActivityResultContract<Unit, CameraRequestResult> = CameraContract()
 
-    private class CameraContract : ActivityResultContract<Unit, Boolean>() {
+    private class CameraContract : ActivityResultContract<Unit, CameraRequestResult>() {
         private val inner = Wearables.RequestPermissionContract()
         override fun createIntent(context: Context, input: Unit): Intent =
             inner.createIntent(context, Permission.CAMERA)
 
-        override fun parseResult(resultCode: Int, intent: Intent?): Boolean =
-            inner.parseResult(resultCode, intent).getOrNull() == PermissionStatus.Granted
+        override fun getSynchronousResult(context: Context, input: Unit): SynchronousResult<CameraRequestResult>? =
+            inner.getSynchronousResult(context, Permission.CAMERA)?.let { SynchronousResult(it.value.toCameraResult()) }
+
+        override fun parseResult(resultCode: Int, intent: Intent?): CameraRequestResult =
+            inner.parseResult(resultCode, intent).toCameraResult()
+
+        private fun DatResult<PermissionStatus, PermissionError>.toCameraResult(): CameraRequestResult = fold(
+            onSuccess = {
+                CameraRequestResult(if (it == PermissionStatus.Granted) CameraPermission.GRANTED else CameraPermission.DENIED)
+            },
+            onFailure = { e, _ ->
+                Log.w(TAG, "permesso fotocamera: ${e.name} ${e.description}")
+                CameraRequestResult(CameraPermission.UNKNOWN, GlassesErrors.permission(e.name))
+            },
+        )
     }
 
     private fun RegistrationState.toRegistration(): Registration = when (this) {

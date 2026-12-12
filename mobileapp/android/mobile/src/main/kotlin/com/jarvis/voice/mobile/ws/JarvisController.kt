@@ -1044,8 +1044,13 @@ class JarvisController(
     }
 }
 
-/** Frase completata in sessione hub: [role] "user" o "model" (transcript dell'hub). */
-data class LiveLine(val role: String, val text: String)
+/**
+ * Frase completata in sessione hub (transcript dell'hub): [role] "caller" per l'utente e
+ * "assistant" per il modello (voice_live_hub/session.py); "user" accettato per sicurezza.
+ */
+data class LiveLine(val role: String, val text: String) {
+    val fromUser: Boolean get() = role == "caller" || role == "user"
+}
 
 /** Una coppia di turno conversazione per lo storico (ts = per ordinamento cronologico). */
 data class DialogTurn(

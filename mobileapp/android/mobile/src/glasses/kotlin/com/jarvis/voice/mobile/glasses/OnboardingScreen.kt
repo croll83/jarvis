@@ -57,11 +57,6 @@ import com.jarvis.voice.mobile.service.JarvisForegroundService
 import com.jarvis.voice.mobile.ui.JarvisColors
 import kotlinx.coroutines.launch
 
-/** Passo corrente, a livello di processo: il ritorno da Meta AI può ricreare l'activity. */
-private object WizardMemory {
-    var step = 0
-}
-
 private val STEP_TITLES = listOf(
     "Prerequisiti",
     "Permessi",
@@ -77,10 +72,12 @@ private val STEP_TITLES = listOf(
  */
 @Composable
 fun OnboardingScreen(resumeTick: Int, onDone: () -> Unit) {
-    var step by remember { mutableIntStateOf(WizardMemory.step.coerceIn(0, STEP_TITLES.lastIndex)) }
+    // Passo corrente nelle preferenze: il ritorno da Meta AI (registrazione, permesso fotocamera)
+    // può trovare il processo ucciso, e il wizard deve riaprirsi dov'era.
+    var step by remember { mutableIntStateOf(GlassesLink.prefs.onboardingStep.coerceIn(0, STEP_TITLES.lastIndex)) }
     fun go(n: Int) {
         step = n
-        WizardMemory.step = n
+        GlassesLink.prefs.onboardingStep = n
     }
     Column(
         Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()
@@ -111,7 +108,7 @@ fun OnboardingScreen(resumeTick: Int, onDone: () -> Unit) {
                 Button(
                     onClick = {
                         GlassesLink.prefs.onboardingDone = true
-                        WizardMemory.step = 0
+                        GlassesLink.prefs.onboardingStep = 0
                         onDone()
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = JarvisColors.green),
@@ -376,17 +373,20 @@ private fun PermissionsStep(resumeTick: Int) {
     val registration by GlassesSdk.registration.collectAsState()
     val registered = registration == Registration.REGISTERED
     var cam by remember { mutableStateOf(CameraPermission.UNKNOWN) }
+    var camError by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(resumeTick, registered) {
         cam = if (registered) GlassesSdk.cameraPermission() else CameraPermission.UNKNOWN
     }
-    val camLauncher = rememberLauncherForActivityResult(GlassesSdk.cameraPermissionContract()) { ok ->
-        cam = if (ok) CameraPermission.GRANTED else CameraPermission.DENIED
+    val camLauncher = rememberLauncherForActivityResult(GlassesSdk.cameraPermissionContract()) { r ->
+        camError = r.error
+        // Errore (Meta AI assente, occhiali non collegati...): resta l'ultimo stato letto dal DAT
+        if (r.error == null) cam = r.permission
     }
     CheckCard(
         state = when {
             !registered -> CheckState.UNKNOWN
             cam == CameraPermission.GRANTED -> CheckState.OK
-            cam == CameraPermission.DENIED -> CheckState.KO
+            cam == CameraPermission.DENIED || camError != null -> CheckState.KO
             else -> CheckState.UNKNOWN
         },
         title = "Fotocamera degli occhiali (in Meta AI), facoltativa",
@@ -394,7 +394,8 @@ private fun PermissionsStep(resumeTick: Int) {
             "Si concede dentro Meta AI dopo la registrazione (passo 3): torna qui dopo. " +
                 "Per ora Jarvis non usa la fotocamera (arriverà con \"guarda\")."
         } else {
-            "Si apre Meta AI: scegli \"Consenti sempre\" (o \"Consenti una volta\") e torna qui. " +
+            (camError?.let { "$it\n" } ?: "") +
+                "Si apre Meta AI: scegli \"Consenti sempre\" (o \"Consenti una volta\") e torna qui. " +
                 "Per ora Jarvis non usa la fotocamera (arriverà con \"guarda\")."
         },
     ) {

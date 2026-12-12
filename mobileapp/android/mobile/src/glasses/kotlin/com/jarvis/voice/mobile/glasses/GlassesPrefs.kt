@@ -16,6 +16,11 @@ class GlassesPrefs(context: Context) {
         get() = prefs.getBoolean(KEY_ONBOARDING_DONE, false)
         set(v) = prefs.edit().putBoolean(KEY_ONBOARDING_DONE, v).apply()
 
+    /** Passo della configurazione guidata in corso, per riaprirla dov'era dopo la morte del processo. */
+    var onboardingStep: Int
+        get() = prefs.getInt(KEY_ONBOARDING_STEP, 0)
+        set(v) = prefs.edit().putInt(KEY_ONBOARDING_STEP, v).apply()
+
     /** L'utente ha confermato di vedere la card di prova sulla lente. */
     var lensConfirmed: Boolean
         get() = prefs.getBoolean(KEY_LENS_CONFIRMED, false)
@@ -50,11 +55,13 @@ class GlassesPrefs(context: Context) {
     fun resetOnboarding() {
         val e = prefs.edit()
         prefs.all.keys.filter { it.startsWith(KEY_CHECK_PREFIX) }.forEach { e.remove(it) }
-        e.putBoolean(KEY_ONBOARDING_DONE, false).putBoolean(KEY_LENS_CONFIRMED, false).apply()
+        e.putBoolean(KEY_ONBOARDING_DONE, false).putBoolean(KEY_LENS_CONFIRMED, false)
+            .putInt(KEY_ONBOARDING_STEP, 0).apply()
     }
 
     private companion object {
         const val KEY_ONBOARDING_DONE = "onboarding_done"
+        const val KEY_ONBOARDING_STEP = "onboarding_step"
         const val KEY_LENS_CONFIRMED = "lens_confirmed"
         const val KEY_CHECK_PREFIX = "check_"
         const val KEY_TILE_MODE = "tile_mode"

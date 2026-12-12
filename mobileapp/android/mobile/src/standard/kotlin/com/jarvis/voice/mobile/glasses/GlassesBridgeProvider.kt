@@ -23,6 +23,7 @@ private object NoGlassesBridge : GlassesBridge {
     override fun onNewIntent(activity: ComponentActivity, intent: Intent) {}
     override fun onServiceCreate(service: LifecycleService) {}
     override fun onServiceDestroy() {}
+    override fun beforePhoneTurn() {}
     override fun notificationActions(context: Context): List<NotificationCompat.Action> = emptyList()
 
     @Composable

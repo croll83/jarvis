@@ -246,9 +246,11 @@ class HubClientTest {
 
     @Test fun transcript_toListener_onlyForOurCall() {
         val (c, hub) = active()
-        hub.send("""{"type":"transcript","call_id":"zzz","role":"model","text":"no"}""")
-        hub.send("""{"type":"transcript","call_id":"$CALL","role":"model","text":"Accendo la luce."}""")
-        assertEquals("transcript:model:Accendo la luce.", next())
+        hub.send("""{"type":"transcript","call_id":"zzz","role":"assistant","text":"no"}""")
+        hub.send("""{"type":"transcript","call_id":"$CALL","role":"caller","text":"Accendi la luce."}""")
+        assertEquals("transcript:caller:Accendi la luce.", next())
+        hub.send("""{"type":"transcript","call_id":"$CALL","role":"assistant","text":"Accendo la luce."}""")
+        assertEquals("transcript:assistant:Accendo la luce.", next())
         c.end()
     }
 

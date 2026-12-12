@@ -51,7 +51,7 @@ object LensStatus {
             return LensCard("Jarvis live", body, meta, LensIcon.LIVE)
         }
         return when (state) {
-            HeadState.IDLE -> LensCard("Jarvis", "Pronto", "Avvia dal telefono, dall'orologio o dal tile", LensIcon.READY)
+            HeadState.IDLE -> LensCard("Jarvis", "Pronto", "Avvia dal telefono, dalla notifica o dal tile", LensIcon.READY)
             HeadState.CONNECTING -> LensCard("Jarvis", "Mi collego...", icon = LensIcon.THINKING)
             HeadState.LISTENING -> LensCard("Jarvis", "Ti ascolto", "Parla pure", LensIcon.LISTENING)
             HeadState.THINKING -> LensCard("Jarvis", "Sto pensando", icon = LensIcon.THINKING)

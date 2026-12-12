@@ -64,7 +64,10 @@ class HubClient(
         /** Fine NON chiesta da noi: reason = motivo del contratto (hub_hangup, hub_rejected, ...). */
         fun onEnded(reason: String)
 
-        /** Frase completata dell'hub (`role` "user" o "model"): per la lente degli occhiali. */
+        /**
+         * Frase completata dell'hub, per la lente degli occhiali. `role` come lo manda l'hub
+         * (voice_live_hub/session.py): "caller" per l'utente, "assistant" per il modello.
+         */
         fun onTranscript(role: String, text: String) {}
 
         /**

@@ -112,6 +112,7 @@ class MainActivity : ComponentActivity() {
     private fun maybeAutoTap(intent: Intent?) {
         if (intent?.getBooleanExtra(EXTRA_TAP, false) == true) {
             JarvisRuntime.controller.relayMode = false
+            GlassesBridgeProvider.bridge.beforePhoneTurn()
             JarvisRuntime.controller.onTap()
         }
     }
@@ -310,6 +311,7 @@ private fun HomeScreen(
                 amplitude = amplitude,
                 onTap = {
                     controller.relayMode = false
+                    GlassesBridgeProvider.bridge.beforePhoneTurn()
                     controller.onTap()
                 },
             )
