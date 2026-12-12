@@ -38,6 +38,7 @@ import com.jarvis.voice.glasses.GlassesLinkState
 import com.jarvis.voice.glasses.GlassesSdk
 import com.jarvis.voice.glasses.GlassesSession
 import com.jarvis.voice.glasses.Registration
+import com.jarvis.voice.mobile.core.JarvisRuntime
 import com.jarvis.voice.mobile.glasses.remote.RemoteControl
 import com.jarvis.voice.mobile.service.JarvisForegroundService
 import com.jarvis.voice.mobile.ui.JarvisColors
@@ -112,7 +113,7 @@ object DatGlassesBridge : GlassesBridge {
             GlassesActions.cancelTap(service)
             Log.i(TAG, "ingresso $mode dalla notifica (microfono ${if (GlassesLink.micArmed.value) "armato" else "NON armato"})")
             // Senza microfono anche dopo il tocco: niente nuova notifica, si ripeterebbe all'infinito
-            if (!GlassesLink.start(mode)) Log.w(TAG, "ingresso $mode dalla notifica non avviato")
+            if (!GlassesLink.startFromNotification(mode)) Log.w(TAG, "ingresso $mode dalla notifica non avviato")
         }
         return result
     }
@@ -133,6 +134,21 @@ object DatGlassesBridge : GlassesBridge {
     override fun onMicArmed(context: Context, armed: Boolean) {
         GlassesLink.init(context)
         GlassesLink.setMicArmed(armed)
+    }
+
+    /**
+     * Azione della notifica su un service vivo e disarmato, riarmo rifiutato (caso non ancora
+     * provato sul Fold7: T6b ha provato solo il service creato dall'azione). Con niente in corso
+     * il service si ferma e la notifica chiede di premere di nuovo: la seconda pressione crea un
+     * service nuovo, il percorso provato da bloccato.
+     */
+    override fun onRearmFailed(context: Context, intent: Intent): Boolean {
+        val mode = GlassesActions.modeOf(intent) ?: return false
+        val phone = JarvisRuntime.controller
+        if (GlassesLink.isBusy() || phone.liveHub.value || phone.state.value != HeadState.IDLE) return false
+        Log.w(TAG, "ingresso $mode dalla notifica: riarmo rifiutato, service da ricreare")
+        GlassesActions.notifyTapToStart(context, mode, again = true)
+        return true
     }
 
     /**

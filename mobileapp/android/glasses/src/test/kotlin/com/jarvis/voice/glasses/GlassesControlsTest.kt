@@ -101,17 +101,21 @@ class GlassesControlsTest {
         assertTrue(c.pendingDelayMs > SelectClassifier.DOUBLE_WINDOW_MS)
     }
 
-    @Test fun selectClassifier_slowSecondTapIsAnotherSingle_bandIsAlwaysSingle() {
+    @Test fun selectClassifier_slowSecondTapIsAnotherSingle_bandIsAlwaysSingle_noneLost() {
         val c = SelectClassifier()
         val a = c.onSelect("CAPTOUCH", 1_000) as SelectClassifier.Result.Pending
         val b = c.onSelect("CAPTOUCH", 1_000 + SelectClassifier.DOUBLE_WINDOW_MS + 1) as SelectClassifier.Result.Pending
-        assertFalse(c.expire(a.token))   // sostituito dal tocco nuovo (il suo timer arriva dopo)
+        // due singoli lenti: partono entrambi, ognuno col suo timer
+        assertTrue(c.expire(a.token))
         assertTrue(c.expire(b.token))
-        // pinch della Neural Band: subito singolo, e annulla un tocco del touchpad in attesa
+        // pinch della Neural Band: subito singolo, e il tocco del touchpad in attesa parte lo stesso
         val p = c.onSelect("CAPTOUCH", 5_000) as SelectClassifier.Result.Pending
         assertEquals(SelectClassifier.Result.Single, c.onSelect("NEURAL_BAND", 5_100))
-        assertFalse(c.expire(p.token))
+        assertTrue(c.expire(p.token))
+        // reset: i tocchi in attesa non partono più
+        val q = c.onSelect("CAPTOUCH", 5_500) as SelectClassifier.Result.Pending
         c.reset()
+        assertFalse(c.expire(q.token))
         assertTrue(c.onSelect("CAPTOUCH", 6_000) is SelectClassifier.Result.Pending)
     }
 

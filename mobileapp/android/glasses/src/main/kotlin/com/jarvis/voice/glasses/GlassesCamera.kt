@@ -68,7 +68,12 @@ class GlassesCamera(private val session: GlassesSession, private val scope: Coro
     @Volatile private var detailAt = 0L
 
     private val _warm = MutableStateFlow(false)
-    /** Stream aperto (LED acceso): la sessione DAT va tenuta aperta anche a lente spenta. */
+    /**
+     * Stream aperto (LED acceso) o in apertura: la sessione DAT va tenuta aperta anche a lente
+     * spenta. Vale già durante l'apertura: [GlassesSession.withStartedSession] può aprire la sessione
+     * a lente spenta (LENS_OFF) e il pilota della lente, svegliato dal cambio di stato, la
+     * chiuderebbe sotto addCamera.
+     */
     val warm: StateFlow<Boolean> = _warm.asStateFlow()
 
     @Volatile private var permission = CameraPermission.UNKNOWN
@@ -212,6 +217,8 @@ class GlassesCamera(private val session: GlassesSession, private val scope: Coro
             withTimeoutOrNull(LINK_WAIT_MS) { GlassesSdk.devices.first { ConnectRetry.anyEligible(it.values) } }
         }
         val t0 = SystemClock.elapsedRealtime()
+        // Prima di aprire la sessione: il pilota della lente non deve chiuderla sotto addCamera
+        _warm.value = true
         val cam = session.withStartedSession { s ->
             s.addCamera(StreamConfiguration(videoQuality = VideoQuality.MEDIUM, frameRate = FRAME_RATE)).fold(
                 onSuccess = { it },
@@ -220,7 +227,11 @@ class GlassesCamera(private val session: GlassesSession, private val scope: Coro
                     null
                 },
             )
-        } ?: return null
+        }
+        if (cam == null) {
+            _warm.value = false
+            return null
+        }
         val s = cam.stream
         val first = CompletableDeferred<Unit>()
         camera = cam
@@ -269,7 +280,6 @@ class GlassesCamera(private val session: GlassesSession, private val scope: Coro
             closeStream("start fallito")
             return null
         }
-        _warm.value = true
         touch()
         Log.i(tag, "stream MEDIUM ${FRAME_RATE} fps aperto")
         return s

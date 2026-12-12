@@ -24,8 +24,10 @@ import java.util.concurrent.Executor
  * Con [Route.BLUETOOTH_SCO] e [Route.PHONE_SPEAKER] (solo gli occhiali, Android 12+) la rotta è
  * sorvegliata per tutta la live ([RouteGuard], fase 0 T3): listener su mode e dispositivo di
  * comunicazione, rotta e silenziamento della registrazione ([attach]) e un controllo ogni
- * [WATCH_TICK_MS]. Rotta persa con il microfono disponibile: setMode e setCommunicationDevice di
- * nuovo (Android non lo fa). Registrazione silenziata: [onHealth] avvisa, niente da rifare. Con lo
+ * [WATCH_TICK_MS]. Rotta persa con il microfono disponibile: setMode, setCommunicationDevice e
+ * ingresso preferito della registrazione di nuovo (Android non lo fa); se non torna, vivavoce e
+ * microfono del telefono fino alla fine della live. Registrazione silenziata: [onHealth] avvisa,
+ * niente da rifare. Con lo
  * SCO voluto, i frame registrati dal microfono del telefono diventano silenzio ([filter]).
  */
 class LiveAudioRouting(
@@ -226,11 +228,18 @@ class LiveAudioRouting(
                     runCatching { am.mode = AudioManager.MODE_IN_COMMUNICATION }
                         .onFailure { Log.w(tag, "setMode: ${it.message}") }
                     val ok = if (wantSco) enterSco() else setSpeaker()
+                    // Anche l'ingresso della registrazione: dopo una ricollegata l'id SCO è nuovo
+                    if (wantSco && ok) preferredInput()?.let { recorder?.applyPreferredDevice(it) }
                     Log.i(tag, "rotta rifatta: mode=${am.mode} dispositivo=$ok")
                 }
                 RouteGuard.Action.FALLBACK_SPEAKER -> {
-                    Log.w(tag, "SCO non disponibile ($why): vivavoce del telefono")
+                    if (d.health == RouteGuard.Health.LOST) {
+                        Log.w(tag, "rotta SCO non recuperata ($why): vivavoce e microfono del telefono fino alla fine della live")
+                    } else {
+                        Log.w(tag, "SCO non disponibile ($why): vivavoce del telefono")
+                    }
                     setSpeaker()
+                    if (wantSco) recorder?.applyPreferredDevice(null)
                 }
                 RouteGuard.Action.NONE -> {}
             }

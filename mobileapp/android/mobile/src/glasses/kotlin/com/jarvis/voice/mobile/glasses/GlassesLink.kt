@@ -86,6 +86,8 @@ object GlassesLink {
     const val MIN_SEND_INTERVAL_MS = 1_000L
     /** Un ingresso arrivato prima del service (app appena aperta dal tile) vale per questo tempo. */
     private const val PENDING_START_TTL_MS = 15_000L
+    /** Ingresso della notifica subito dopo l'avvio di quello in attesa: stessa intenzione. */
+    private const val NOTIFICATION_ECHO_MS = 3_000L
 
     private lateinit var appCtx: Context
     private val scope = CoroutineScope(
@@ -175,7 +177,7 @@ object GlassesLink {
     private const val NOTICE_MS = 4_000L
     /** Quanto resta sulla lente la card d'avviso di un problema dell'audio. */
     private const val ALERT_MS = 8_000L
-    private const val TAP_PHONE_NOTICE = "Tocca la notifica sul telefono"
+    private const val TAP_PHONE_NOTICE = "Premi Parla o Live nella notifica sul telefono"
     /** Token di [Cmd.SingleTap] per il tasto dell'azione della card (non passa dal classificatore). */
     private const val TAP_FROM_CARD = -1L
 
@@ -208,7 +210,8 @@ object GlassesLink {
         if (armed) consumePendingStart()
     }
 
-    @Volatile private var pendingStart: Pair<Mode, Long>? = null
+    /** Ingresso in attesa del service col microfono, e la sua eco dalla notifica (thread principale). */
+    private val pendingStart = PendingStart<Mode>(PENDING_START_TTL_MS, NOTIFICATION_ECHO_MS, SystemClock::elapsedRealtime)
     /** Card di prova dell'onboarding sulla lente: la card di stato e la chiusura a riposo aspettano. */
     @Volatile private var lensTest = false
 
@@ -256,9 +259,21 @@ object GlassesLink {
     /** Ingresso in attesa del service col microfono (dal tile o dalla home): parte adesso se c'è tutto. */
     private fun consumePendingStart() {
         if (!_attached.value || !_micArmed.value) return
-        val (mode, at) = pendingStart ?: return
-        pendingStart = null
-        if (SystemClock.elapsedRealtime() - at < PENDING_START_TTL_MS) start(mode)
+        val mode = pendingStart.take() ?: return
+        start(mode)
+    }
+
+    /**
+     * Azione "Occhiali: parla" o "Occhiali: live" della notifica (o "tocca per avviare"). Il riarmo
+     * del service che la precede può aver appena avviato un ingresso in attesa: in quel caso è la
+     * stessa intenzione e non vale come tocco (che chiuderebbe quello appena partito).
+     */
+    fun startFromNotification(mode: Mode): Boolean {
+        if (pendingStart.notificationIsEcho(isBusy())) {
+            Log.i(TAG, "ingresso $mode dalla notifica: già avviato dall'ingresso in attesa")
+            return true
+        }
+        return start(mode)
     }
 
     fun detach() {
@@ -329,6 +344,8 @@ object GlassesLink {
             if (askTapIfNoMic && ::appCtx.isInitialized) GlassesActions.notifyTapToStart(appCtx, mode)
             return false
         }
+        // Avviato: un ingresso in attesa non deve ripartire al prossimo riarmo
+        pendingStart.onStarted()
         val c = controller
         val idle = !isBusy()
         if (idle) {
@@ -360,7 +377,7 @@ object GlassesLink {
      */
     fun startWhenAttached(mode: Mode) {
         if (start(mode)) return
-        pendingStart = mode to SystemClock.elapsedRealtime()
+        pendingStart.park(mode)
     }
 
     /**
@@ -598,7 +615,8 @@ object GlassesLink {
         val text = when (h) {
             RouteGuard.Health.OK, RouteGuard.Health.REROUTING -> null
             RouteGuard.Health.BLOCKED -> "Microfono bloccato da Android"
-            RouteGuard.Health.LOST -> "Audio degli occhiali perso"
+            RouteGuard.Health.OTHER_APP -> "Microfono occupato da una chiamata"
+            RouteGuard.Health.LOST -> "Audio degli occhiali perso: uso il telefono"
             RouteGuard.Health.NO_TARGET -> "Occhiali non collegati per l'audio: uso il telefono"
         }
         val before = _audioWarning.value
@@ -613,7 +631,8 @@ object GlassesLink {
         Log.w(TAG, "audio della live: $text ($h)")
         val body = when (h) {
             RouteGuard.Health.BLOCKED -> "Android ha fermato il microfono. Sblocca il telefono o riapri Jarvis."
-            RouteGuard.Health.LOST -> "Non riesco a riportare voce e microfono sugli occhiali."
+            RouteGuard.Health.OTHER_APP -> "Una telefonata o un'altra app usa il microfono: Jarvis riprende quando finisce."
+            RouteGuard.Health.LOST -> "Non riesco a riportare l'audio sugli occhiali: fino alla fine della live voce e microfono passano dal telefono."
             else -> "Voce e microfono passano dal telefono."
         }
         val until = SystemClock.elapsedRealtime() + ALERT_MS

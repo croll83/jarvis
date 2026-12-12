@@ -49,6 +49,18 @@ class MicRecorder(live: Boolean = false) {
      */
     @Volatile var preferredDevice: AudioDeviceInfo? = null
 
+    /**
+     * Cambia l'ingresso preferito della registrazione in corso (rotta della live rifatta: dopo una
+     * ricollegata Bluetooth l'id del dispositivo SCO cambia e il vecchio non vale più). null =
+     * quello che sceglie Android. Senza registrazione vale dal prossimo [start].
+     */
+    fun applyPreferredDevice(d: AudioDeviceInfo?) {
+        preferredDevice = d
+        val rec = record ?: return
+        val ok = runCatching { rec.setPreferredDevice(d) }.getOrDefault(false)
+        Log.i(TAG, "ingresso preferito ${d?.type ?: "di Android"}: $ok")
+    }
+
     @SuppressLint("MissingPermission")
     @RequiresPermission(Manifest.permission.RECORD_AUDIO)
     fun start(onFrame: (ByteArray) -> Unit): Boolean {

@@ -41,6 +41,8 @@ class JarvisForegroundService : LifecycleService() {
     private var micArmed = false
     /** startForeground riuscito in onCreate (false = service in chiusura). */
     private var started = false
+    /** Il prossimo onStartCommand è quello che ha creato il service (non un riarmo di uno vivo). */
+    private var firstStart = true
 
     override fun onCreate() {
         super.onCreate()
@@ -80,7 +82,17 @@ class JarvisForegroundService : LifecycleService() {
         // Avvio dall'app visibile (o dal telecomando con un'activity visibile o il tocco di una
         // notifica) con il service disarmato: si riprende il microfono. Mai dal riavvio
         // automatico (intent nullo).
-        if (intent != null && !micArmed) rearm()
+        val fresh = firstStart
+        firstStart = false
+        if (intent != null && !micArmed && !rearm() && !fresh &&
+            GlassesBridgeProvider.bridge.onRearmFailed(this, intent)
+        ) {
+            // Service vivo e disarmato, riarmo rifiutato (azione della notifica da bloccato): si
+            // ferma, e la prossima azione lo ricrea col microfono come un avvio da zero (T6b)
+            Log.w(TAG, "riarmo rifiutato su un service vivo: lo fermo, la prossima azione lo ricrea")
+            stopSelf()
+            return START_NOT_STICKY
+        }
         return GlassesBridgeProvider.bridge.onServiceStart(this, intent)
     }
 
@@ -176,11 +188,11 @@ class JarvisForegroundService : LifecycleService() {
     }
 
     /**
-     * Riprende il tipo microphone (app visibile: Android lo concede). Solo i tentativi che lo
-     * contengono; un rifiuto lascia il service com'è.
+     * Riprende il tipo microphone (app visibile o tocco di una notifica: Android lo concede). Solo
+     * i tentativi che lo contengono; un rifiuto lascia il service com'è. true = riarmato.
      */
-    private fun rearm() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+    private fun rearm(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
         val n = buildNotification()
         for (type in GlassesBridgeProvider.bridge.fgsTypeAttempts()) {
             if (type and ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE == 0) continue
@@ -189,13 +201,14 @@ class JarvisForegroundService : LifecycleService() {
                 micArmed = true
                 Log.i(TAG, "microfono riarmato (tipo $type)")
                 GlassesBridgeProvider.bridge.onMicArmed(this, true)
-                return
+                return true
             } catch (e: SecurityException) {
                 Log.w(TAG, "riarmo con tipo $type rifiutato: ${e.message}")
             } catch (e: IllegalStateException) {
                 Log.w(TAG, "riarmo con tipo $type non permesso: ${e.message}")
             }
         }
+        return false
     }
 
     companion object {
