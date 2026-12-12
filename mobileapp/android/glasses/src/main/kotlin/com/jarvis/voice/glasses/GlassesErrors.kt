@@ -38,6 +38,12 @@ object GlassesErrors {
      */
     fun isTerminal(name: String): Boolean = name in TERMINAL
 
+    /**
+     * Errori di createSession che passano da soli in poco tempo: NO_ELIGIBLE_DEVICE subito dopo la
+     * registrazione o l'accensione, con il link ancora CONNECTING (fase 0, T1). Vedi [ConnectRetry].
+     */
+    fun isRetryableOpen(name: String): Boolean = name == "NO_ELIGIBLE_DEVICE"
+
     private val TERMINAL = setOf(
         "CAPABILITY_DENIED", "THERMAL_CRITICAL", "THERMAL_EMERGENCY", "PEAK_POWER_SHUTDOWN",
         "BATTERY_CRITICAL", "DAT_APP_ON_THE_GLASSES_UPDATE_REQUIRED", "DWA_UNAVAILABLE",

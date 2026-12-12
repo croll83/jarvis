@@ -73,13 +73,14 @@ fun GlassesSettingsScreen(resumeTick: Int, onWizard: () -> Unit, onClose: () -> 
             title = "Registrazione: ${registration.label()}",
             detail = (g?.let {
                 "${it.name.ifEmpty { it.model }}: firmware ${it.firmware.ifEmpty { "?" }}, batteria ${it.batteryPct}%, " +
-                    (if (it.connected) "collegati" else "non collegati")
+                    it.link.label()
             } ?: "Nessun occhiale visto dal DAT.") +
                 "\nLente: " + when (lens) {
                     GlassesSession.Status.READY -> "aperta"
                     GlassesSession.Status.FAILED -> lensError ?: "non disponibile"
                     GlassesSession.Status.PAUSED -> "in pausa"
                     GlassesSession.Status.RECONNECTING -> "riaggancio in corso"
+                    GlassesSession.Status.WAITING_DEVICE -> "aspetto che gli occhiali si colleghino"
                     GlassesSession.Status.OPENING -> "in apertura"
                     GlassesSession.Status.CLOSED -> "chiusa (si apre a ogni richiesta)"
                 },
