@@ -95,7 +95,7 @@ const settle = () => new Promise((r) => setTimeout(r, 300));
   const sent = JSON.parse(calls[1].body);
   if (sent.cmd !== 'ask' || !/^[A-Za-z0-9_-]{22}$/.test(sent.once || '')) fail(`comando: corpo sbagliato ${calls[1].body}`);
   if (!els.status.said.includes('Inviato, sveglio il telefono')) fail('comando: niente "Inviato"');
-  if (els.status.textContent !== 'Tocca la notifica sul telefono') fail(`comando: "${els.status.textContent}"`);
+  if (els.status.textContent !== 'Premi Parla o Live nella notifica sul telefono') fail(`comando: "${els.status.textContent}"`);
 }
 
 // 4) nessuna registrazione del telefono

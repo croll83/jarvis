@@ -5,8 +5,11 @@
 var DEV_KEY = 'jr.dev';
 var SKEW_KEY = 'jr.skew';
 // marcatore dell'ultimo invio di ogni comando: niente secondo invio automatico entro
-// AUTO_MS (Restart, ricarica, ritorno dalla cache), solo col pulsante Riprova
+// AUTO_MS (Restart, ricarica, ritorno dalla cache), solo col pulsante Riprova. Non vale se
+// dopo è partito un altro comando (live, stop, live di nuovo) e mai per lo stop, sempre
+// sicuro da ripetere.
 var MARK_KEY = 'jr.auto.';
+var LAST = 'last';
 var AUTO_MS = 20000;
 var enc = new TextEncoder();
 
@@ -40,7 +43,7 @@ var state = null, fastUntil = 0, holdUntil = 0, timer = 0;
 
 var REASONS = {
   no_phone: 'Apri Jarvis sul telefono', push_failed: 'Servizio push non disponibile',
-  phone_timeout: 'Il telefono non risponde', tap_needed: 'Tocca la notifica sul telefono',
+  phone_timeout: 'Il telefono non risponde', tap_needed: 'Premi Parla o Live nella notifica sul telefono',
   mic_denied: 'Microfono negato sul telefono', notifications_off: 'Notifiche di Jarvis spente sul telefono',
   glasses_disconnected: 'Occhiali non collegati al telefono',
   busy: 'Jarvis è già attivo', disabled: 'Telecomando spento', rate: 'Piano, riprova tra poco',
@@ -178,7 +181,9 @@ async function act(cmd) {
   busy = true;
   var once = b64u(crypto.getRandomValues(new Uint8Array(16)));
   var mine = cmd === AUTO;
-  if (mine) markSet(cmd, { t: Date.now(), txt: '' });
+  var t0 = Date.now();
+  markSet(LAST, { t: t0, cmd: cmd });
+  if (mine) markSet(cmd, { t: t0, txt: '' });
   say(cmd === 'stop' ? 'Inviato' : 'Inviato, sveglio il telefono');
   var txt;
   try {
@@ -203,11 +208,22 @@ async function act(cmd) {
   schedule();
 }
 
-// Web App a un'icona: comando all'apertura, salvo un invio negli ultimi AUTO_MS
+// Invio di AUTO negli ultimi AUTO_MS e nessun altro comando dopo (lo stop non si blocca mai)
+function recentlySent() {
+  if (AUTO === 'stop') return null;
+  var m = markGet(AUTO), age = m ? Date.now() - m.t : Infinity;
+  if (!(age >= 0 && age < AUTO_MS)) return null;
+  var last = markGet(LAST);
+  if (last && last.cmd !== AUTO && last.t >= m.t) return null;
+  return m;
+}
+
+// Web App a un'icona: comando all'apertura, salvo un invio recente (recentlySent)
 async function autoRun() {
   if (!AUTO || !dev || needPair || busy) return false;
-  var m = markGet(AUTO), age = m ? Date.now() - m.t : Infinity;
-  if (age >= 0 && age < AUTO_MS) {
+  var m = recentlySent();
+  if (m) {
+    var age = Date.now() - m.t;
     var s = Math.max(1, Math.round(age / 1000)) + ' s fa';
     say((m.txt ? m.txt + ', ' + s : 'Già inviato ' + s) + '. Riprova per mandarlo di nuovo');
     holdUntil = Date.now() + 6000;
