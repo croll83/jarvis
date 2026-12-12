@@ -45,6 +45,6 @@ dependencies {
     implementation(libs.mwdat.display)
     implementation(libs.mwdat.camera)
 
-    // Test JVM della logica pura (card della lente, versioni, strategia di risveglio)
+    // Test JVM della logica pura (card della lente, versioni, spegnimento della lente, attesa del collegamento)
     testImplementation(libs.junit)
 }
