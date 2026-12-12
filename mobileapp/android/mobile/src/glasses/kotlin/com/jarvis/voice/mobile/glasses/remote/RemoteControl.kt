@@ -674,8 +674,10 @@ object RemoteControl {
             NOTIF_TAP,
             NotificationCompat.Builder(appCtx, CHANNEL_CMD)
                 .setSmallIcon(R.drawable.ic_glasses)
-                .setContentTitle(if (live) "Jarvis: tocca per la live" else "Jarvis: tocca per parlare")
-                .setContentText("Comando dagli occhiali. Android non lascia accendere il microfono senza un tocco.")
+                // "premi": da bloccato vale solo il pulsante (setAuthenticationRequired false), il
+                // tocco sul corpo di solito fa chiedere lo sblocco a One UI
+                .setContentTitle(if (live) "Jarvis: premi Live" else "Jarvis: premi Parla")
+                .setContentText("Comando dagli occhiali. Android non lascia accendere il microfono senza un gesto sul telefono.")
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setCategory(NotificationCompat.CATEGORY_MESSAGE)
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)

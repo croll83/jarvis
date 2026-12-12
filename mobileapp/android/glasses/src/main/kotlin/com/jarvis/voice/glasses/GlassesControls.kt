@@ -176,7 +176,9 @@ object GlassesControls {
  * Il primo Select del touchpad resta in attesa: se ne arriva un secondo entro [windowMs] è un
  * DOPPIO, altrimenti chi lo usa, scaduto il tempo ([pendingDelayMs] sull'orologio del telefono),
  * chiama [expire] e il singolo parte. Il pinch della Neural Band (e ogni sorgente diversa dal
- * touchpad) è sempre singolo e subito. Il terzo tocco di una raffica dopo un doppio si scarta.
+ * touchpad) è sempre singolo e subito, e non cancella un tocco del touchpad in attesa (come un
+ * secondo tocco fuori finestra: ogni tocco singolo parte, nessuno si perde). Il terzo tocco di
+ * una raffica dopo un doppio si scarta.
  * Non thread-safe: si usa dal loop unico dei comandi.
  */
 class SelectClassifier(private val windowMs: Long = DOUBLE_WINDOW_MS) {
@@ -192,8 +194,10 @@ class SelectClassifier(private val windowMs: Long = DOUBLE_WINDOW_MS) {
         object Ignored : Result()
     }
 
-    private var pendingToken: Long? = null
-    private var pendingTs = 0L
+    /** Tocchi del touchpad in attesa (ognuno scade da solo con [expire]). */
+    private val waiting = mutableSetOf<Long>()
+    private var lastToken: Long? = null
+    private var lastTs = 0L
     private var lastDoubleTs: Long? = null
     private var nextToken = 1L
 
@@ -201,33 +205,31 @@ class SelectClassifier(private val windowMs: Long = DOUBLE_WINDOW_MS) {
     val pendingDelayMs: Long get() = windowMs + TRANSPORT_MARGIN_MS
 
     fun onSelect(source: String, glassesTs: Long): Result {
-        if (source != TOUCHPAD) {
-            pendingToken = null
-            return Result.Single
-        }
+        // Un tocco del touchpad in attesa resta: scade da solo e parte dopo il pinch (due gesti, due azioni)
+        if (source != TOUCHPAD) return Result.Single
         lastDoubleTs?.let { if (glassesTs - it in 0..windowMs) return Result.Ignored }
-        val pending = pendingToken
-        if (pending != null && glassesTs - pendingTs in 0..windowMs) {
-            pendingToken = null
+        val last = lastToken
+        if (last != null && last in waiting && glassesTs - lastTs in 0..windowMs) {
+            waiting.remove(last)
+            lastToken = null
             lastDoubleTs = glassesTs
             return Result.Double
         }
+        // Un tocco precedente fuori finestra resta in attesa e parte col suo timer: due singoli
         val token = nextToken++
-        pendingToken = token
-        pendingTs = glassesTs
+        waiting.add(token)
+        lastToken = token
+        lastTs = glassesTs
         return Result.Pending(token)
     }
 
     /** Tempo scaduto per [token]: true = era ancora in attesa, quindi è un tocco singolo. */
-    fun expire(token: Long): Boolean {
-        if (pendingToken != token) return false
-        pendingToken = null
-        return true
-    }
+    fun expire(token: Long): Boolean = waiting.remove(token)
 
-    /** Dimentica il tocco in attesa (comandi spenti, service staccato). */
+    /** Dimentica i tocchi in attesa (comandi spenti, service staccato). */
     fun reset() {
-        pendingToken = null
+        waiting.clear()
+        lastToken = null
         lastDoubleTs = null
     }
 

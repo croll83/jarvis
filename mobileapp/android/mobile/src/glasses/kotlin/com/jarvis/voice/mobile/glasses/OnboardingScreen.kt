@@ -362,7 +362,7 @@ private fun PermissionsStep(resumeTick: Int) {
             Manifest.permission.BLUETOOTH_CONNECT -> "Dispositivi nelle vicinanze" to
                 "Il DAT lo usa per parlare con gli occhiali: va concesso prima della registrazione."
             else -> "Notifiche" to "Per la notifica di Jarvis con i comandi \"Occhiali: parla\" e \"Occhiali: live\" " +
-                "(anche dalla schermata di blocco), e per il telecomando (abbinamento, \"tocca per parlare\")."
+                "(anche dalla schermata di blocco), e per il telecomando (abbinamento, \"premi Parla\")."
         }
         CheckCard(
             state = if (ok) CheckState.OK else CheckState.KO,
@@ -385,7 +385,8 @@ private fun PermissionsStep(resumeTick: Int) {
         title = "Notifiche di Jarvis sulla schermata di blocco, con il contenuto",
         detail = (lockHidden?.let { "$it\n" } ?: "") +
             "Serve per avviare Jarvis dal telefono bloccato: le azioni \"Occhiali: parla\" e \"Occhiali: live\" " +
-            "e la notifica \"tocca per parlare\" partono senza sbloccare, ma solo se la schermata di blocco mostra " +
+            "e il pulsante \"Parla\" o \"Live\" della notifica \"premi Parla\" partono senza sbloccare (il tocco " +
+            "sul testo della notifica può chiedere di sbloccare), ma solo se la schermata di blocco mostra " +
             "il contenuto delle notifiche. In One UI: Impostazioni, Notifiche, Notifiche schermata di blocco: " +
             "attive, stile \"Dettagli\" (non \"Solo icone\"), \"Mostra contenuto\" (o \"Nascondi contenuto\" spento) " +
             "e Jarvis tra le app che possono mostrarle. Poi, in Notifiche di Jarvis, \"Jarvis e occhiali\" con la " +
@@ -714,7 +715,7 @@ private fun SummaryStep(resumeTick: Int) {
     CheckCard(
         CheckState.INFO, "Limiti di oggi",
         "Turni e live partono solo con il servizio di Jarvis acceso col microfono: se Android non lo concede " +
-            "(telefono bloccato, servizio avviato da solo) compare \"tocca per parlare\". " +
+            "(telefono bloccato, servizio avviato da solo) compare la notifica \"premi Parla\". " +
             "Il tasto della fotocamera non fa ancora rispondere Jarvis da solo: scatta la foto, poi chiedi " +
             "\"cosa vedi?\". L'avvio a voce (\"Hey Meta, apri Jarvis\") non è disponibile in Developer Mode: " +
             "restano app, tile, notifica, telecomando e tasto della fotocamera.",

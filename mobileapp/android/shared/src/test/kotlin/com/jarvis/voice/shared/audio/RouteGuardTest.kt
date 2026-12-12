@@ -64,10 +64,17 @@ class RouteGuardTest {
         now += RouteGuard.MIN_GAP_MS
         val gaveUp = g.evaluate(lost)
         assertEquals(Health.LOST, gaveUp.health)
-        assertEquals(Action.NONE, gaveUp.action)
-        // Finestra passata: si riprova
+        // Tentativi finiti: vivavoce e microfono del telefono, non silenzio all'hub
+        assertEquals(Action.FALLBACK_SPEAKER, gaveUp.action)
+        assertTrue(gaveUp.forwardMic)
+        // Per il resto della live niente più tentativi, anche a finestra passata, e il microfono
+        // del telefono (ora quello voluto) va all'hub
         now += RouteGuard.WINDOW_MS
-        assertEquals(Action.REAPPLY, g.evaluate(lost).action)
+        val onPhone = g.evaluate(snap(comm = false, capture = false))
+        assertEquals(Health.LOST, onPhone.health)
+        assertEquals(Action.NONE, onPhone.action)
+        assertTrue(onPhone.forwardMic)
+        assertTrue(g.onFrame(allZero = false))
     }
 
     @Test fun silencedRecording_isBlocked_andNeverReapplied() {
@@ -108,11 +115,11 @@ class RouteGuardTest {
         assertTrue(g.onFrame(allZero = false))
     }
 
-    @Test fun anotherAppsCall_isBlocked_withoutTouchingTheMode() {
+    @Test fun anotherAppsCall_isOtherApp_withoutTouchingTheMode() {
         val g = sco().settled()
         for (mode in listOf(1, 2, 4, 5, 6)) {   // squillo, chiamata, screening, redirect
             val d = g.evaluate(snap(mode = mode, comm = false))
-            assertEquals("mode $mode", Health.BLOCKED, d.health)
+            assertEquals("mode $mode", Health.OTHER_APP, d.health)
             assertEquals("mode $mode", Action.NONE, d.action)
         }
     }

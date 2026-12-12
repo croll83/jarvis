@@ -13,10 +13,13 @@ package com.jarvis.voice.shared.audio
  *  - registrazione silenziata (Android lo dice, oppure almeno [zeroRunFrames] frame di zeri
  *    digitali di fila) = [Health.BLOCKED]: si avvisa e non si rifà niente, Android lo ignorerebbe;
  *  - mode tornato a NORMAL o dispositivo di comunicazione cambiato con il microfono disponibile =
- *    [Action.REAPPLY] (setMode e setCommunicationDevice di nuovo), al più [maxReapplies] volte in
- *    [windowMs] e non più spesso di [minGapMs]; finiti i tentativi [Health.LOST];
- *  - mode di un'altra app (chiamata, squillo, redirect) = [Health.BLOCKED] senza toccare niente:
- *    mai litigare con una telefonata;
+ *    [Action.REAPPLY] (setMode, setCommunicationDevice e ingresso preferito della registrazione di
+ *    nuovo), al più [maxReapplies] volte in [windowMs] e non più spesso di [minGapMs]; finiti i
+ *    tentativi [Health.LOST] con [Action.FALLBACK_SPEAKER] una volta: vivavoce e microfono del
+ *    telefono per il resto della live, senza altri tentativi (meglio della voce del telefono che
+ *    del silenzio all'hub);
+ *  - mode di un'altra app (chiamata, squillo, redirect) = [Health.OTHER_APP] senza toccare
+ *    niente: mai litigare con una telefonata;
  *  - con la rotta SCO voluta e la registrazione sul microfono del telefono, i frame non vanno
  *    all'hub ([Decision.forwardMic] false): si manda silenzio, mai il microfono del telefono;
  *    se dura più di [offTargetGraceMs] si rifà la rotta;
@@ -52,9 +55,11 @@ class RouteGuard(
         OK,
         /** Rotta persa, la si sta rifacendo: nessun avviso finché i tentativi bastano. */
         REROUTING,
-        /** Android ha silenziato la registrazione, o il microfono è di una chiamata. */
+        /** Android ha silenziato la registrazione (app senza microfono, telefono bloccato). */
         BLOCKED,
-        /** Tentativi finiti: la rotta voluta non torna. */
+        /** Il mode è di un'altra app: telefonata, squillo, chiamata VoIP. */
+        OTHER_APP,
+        /** Tentativi finiti: la rotta voluta non torna, si usa il telefono fino alla fine della live. */
         LOST,
         /** Dispositivo voluto (SCO) non disponibile: si usa il telefono. */
         NO_TARGET,
@@ -67,6 +72,8 @@ class RouteGuard(
     private var zeroRun = 0
     private var offTargetSince: Long? = null
     private var fallbackApplied = false
+    /** Rotta persa per sempre: vivavoce e microfono del telefono fino alla fine della live. */
+    private var lostOnSpeaker = false
     private val reapplies = ArrayDeque<Long>()
     private var forward = true
     /** Ingresso nella live: la prima rotta SCO impiega circa 0,7 s (T3, T6b), non va rifatta subito. */
@@ -101,13 +108,17 @@ class RouteGuard(
         val d = decide(s, now)
         forward = d.forwardMic
         if (d.action == Action.REAPPLY) reapplies.addLast(now)
-        if (d.action == Action.FALLBACK_SPEAKER) fallbackApplied = true
+        if (d.action == Action.FALLBACK_SPEAKER) {
+            fallbackApplied = true
+            if (d.health == Health.LOST) lostOnSpeaker = true
+        }
         return d
     }
 
     private fun decide(s: Snapshot, now: Long): Decision {
         // Off-target della registrazione: si conta da quando si vede, anche se poi decide altro
-        val offTarget = wantSco && s.captureOnTarget == false
+        // Dopo la rotta persa il microfono del telefono è quello voluto
+        val offTarget = wantSco && !lostOnSpeaker && s.captureOnTarget == false
         if (!offTarget) offTargetSince = null else if (offTargetSince == null) offTargetSince = now
 
         if (s.clientSilenced || zeroRun >= zeroRunFrames) {
@@ -116,8 +127,9 @@ class RouteGuard(
         }
         if (s.mode != MODE_NORMAL && s.mode != MODE_IN_COMMUNICATION) {
             // Chiamata, squillo o redirect di un'altra app: il microfono non è nostro
-            return Decision(Health.BLOCKED, Action.NONE, forwardMic = !offTarget)
+            return Decision(Health.OTHER_APP, Action.NONE, forwardMic = !offTarget)
         }
+        if (lostOnSpeaker) return Decision(Health.LOST, Action.NONE, forwardMic = true)
         if (wantSco && !s.targetAvailable) {
             val act = if (fallbackApplied) Action.NONE else Action.FALLBACK_SPEAKER
             return Decision(Health.NO_TARGET, act, forwardMic = true)
@@ -133,7 +145,8 @@ class RouteGuard(
             } else if (budgetLeft(now)) {
                 Decision(Health.REROUTING, Action.NONE, forwardMic = !offTarget)
             } else {
-                Decision(Health.LOST, Action.NONE, forwardMic = !offTarget)
+                // Rotta persa con lo SCO presente: vivavoce e microfono del telefono, non silenzio
+                Decision(Health.LOST, Action.FALLBACK_SPEAKER, forwardMic = true)
             }
         }
         if (offTarget || routeLost) return Decision(Health.REROUTING, Action.NONE, forwardMic = !offTarget)

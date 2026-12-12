@@ -57,6 +57,14 @@ interface GlassesBridge {
     fun onMicArmed(context: Context, armed: Boolean)
 
     /**
+     * Il riarmo del microfono di un service già vivo è stato rifiutato per [intent] (per esempio
+     * un'azione della notifica a telefono bloccato). true = il service si ferma, e chi implementa
+     * ha già proposto di ripetere l'azione (un service nuovo avviato da una notifica ha il
+     * microfono, provato in fase 0 T6b). Standard: false (il riarmo non serve mai).
+     */
+    fun onRearmFailed(context: Context, intent: Intent): Boolean = false
+
+    /**
      * Sta per partire un turno o una live del telefono (tap sul volto, auto_tap): un turno o una
      * live degli occhiali in corso si chiude, un solo microfono e una sola modalità audio.
      */

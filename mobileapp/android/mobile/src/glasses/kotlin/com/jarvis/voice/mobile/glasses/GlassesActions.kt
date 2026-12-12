@@ -14,7 +14,7 @@ import com.jarvis.voice.mobile.service.JarvisForegroundService
 
 /**
  * Ingressi degli occhiali dalle notifiche (build "glasses"): azioni "Occhiali: parla" e
- * "Occhiali: live" nella notifica del foreground service, e la notifica "tocca per avviare" quando
+ * "Occhiali: live" nella notifica del foreground service, e la notifica "premi Parla" quando
  * un ingresso trova il servizio senza microfono.
  *
  * Fase 0, T6b (DAT-FASE0.md): dalla schermata di blocco il microfono parte solo da un'azione che
@@ -97,15 +97,20 @@ object GlassesActions {
     }
 
     /**
-     * Un ingresso ha trovato il servizio senza microfono (o nessun servizio): notifica "tocca per
-     * avviare", il cui tocco avvia il servizio col microfono e poi turno o live. false = notifiche
-     * spente.
+     * Un ingresso ha trovato il servizio senza microfono (o nessun servizio): notifica con il
+     * pulsante "Parla" o "Live", che avvia il servizio col microfono e poi turno o live. false =
+     * notifiche spente. [again] = il servizio è stato appena fermato perché Android non l'ha
+     * riarmato: si chiede di premere di nuovo.
+     *
+     * Il testo dice "premi Parla" e non "tocca": da bloccato vale solo il pulsante
+     * ([NotificationCompat.Action.Builder.setAuthenticationRequired] false); il tocco sul corpo
+     * (content intent) di solito fa chiedere a One UI lo sblocco prima (da provare sul Fold7).
      */
-    fun notifyTapToStart(context: Context, mode: GlassesLink.Mode): Boolean {
+    fun notifyTapToStart(context: Context, mode: GlassesLink.Mode, again: Boolean = false): Boolean {
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.createNotificationChannel(
             NotificationChannel(CHANNEL_TAP, "Avvio dagli occhiali", NotificationManager.IMPORTANCE_HIGH).apply {
-                description = "\"Tocca per parlare\" quando Android non lascia accendere il microfono senza un tocco"
+                description = "\"Premi Parla\" quando Android non lascia accendere il microfono senza un gesto sul telefono"
                 lockscreenVisibility = Notification.VISIBILITY_PUBLIC
             }
         )
@@ -120,8 +125,17 @@ object GlassesActions {
         val pi = pending(context, mode)
         val n = NotificationCompat.Builder(context, CHANNEL_TAP)
             .setSmallIcon(R.drawable.ic_glasses)
-            .setContentTitle(if (live) "Jarvis: tocca per la live" else "Jarvis: tocca per parlare")
-            .setContentText("Android non lascia accendere il microfono degli occhiali senza un tocco.")
+            .setContentTitle(
+                when {
+                    again -> if (live) "Jarvis: premi di nuovo Live" else "Jarvis: premi di nuovo Parla"
+                    live -> "Jarvis: premi Live"
+                    else -> "Jarvis: premi Parla"
+                }
+            )
+            .setContentText(
+                if (again) "Android non ha riacceso il microfono: un'altra pressione lo riavvia da capo."
+                else "Android non lascia accendere il microfono degli occhiali senza un gesto sul telefono."
+            )
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
