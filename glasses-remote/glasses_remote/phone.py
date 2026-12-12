@@ -55,7 +55,7 @@ STATE_FIELDS: dict[str, tuple[str, ...]] = {
 }
 # motivi di rifiuto che il telefono può mandare nell'ack
 PHONE_REASONS = ("glasses_disconnected", "busy", "disabled", "expired", "tap_needed",
-                 "mic_denied")
+                 "mic_denied", "notifications_off")
 ACK_RESULTS = ("started", "stopped")
 PRIORITIES = ("high", "normal")
 # FID (22 caratteri) o token di registrazione FCM (più lungo, con ':'), mai altro
@@ -96,6 +96,9 @@ class PhoneHub:
         self.clock = clock
         self.state: dict[str, Any] = {}
         self.state_at: float | None = None  # orologio monotono
+        # ultima modalità nota, anche vecchia: uno stop verso un telefono a riposo non
+        # parte (messaggio ad alta priorità senza nulla di visibile, TELECOMANDO.md 11.1 V7)
+        self.last_mode: str | None = None
         self.last_seen_ms: int | None = None
         self._acks: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._tests: dict[str, int] = {}  # id della prova -> ms di invio
@@ -135,6 +138,18 @@ class PhoneHub:
     def _seen(self) -> None:
         self.last_seen_ms = self.wall_ms()
 
+    def known_idle(self) -> bool:
+        """Il telefono ha detto per ultimo di essere a riposo (FGS chiuso o turno finito)."""
+        return self.last_mode == "idle"
+
+    def _note_mode(self, mode: str) -> None:
+        """Modalità dedotta da un ack: lo stato del telefono arriva dopo (al più uno al secondo)."""
+        st = dict(self._fresh_state())
+        st["mode"] = mode
+        self.state = st
+        self.state_at = self.clock()
+        self.last_mode = mode
+
     # ---- invio FCM -------------------------------------------------------------
     def _signed(self, t: str, a: str, mid: str, exp: int, **extra: str) -> dict[str, str]:
         data = {"t": t, "v": "1", "id": mid, "exp": str(exp), **extra}
@@ -170,6 +185,9 @@ class PhoneHub:
         """Manda un comando e aspetta l'ack per al massimo `ack_timeout` secondi in tutto."""
         if not self.registered:
             return {"ok": False, "reason": "no_phone"}
+        if cmd == "stop" and self.known_idle():
+            log.info("stop: il telefono risulta a riposo, nessun messaggio FCM")
+            return {"ok": True, "result": "stopped"}
         start = self.clock()
         exp = self.wall_ms() + self.cmd_ttl_ms
         fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
@@ -187,7 +205,11 @@ class PhoneHub:
             # Se l'ack è arrivato, l'ha già avuto con keep:true. Altrimenti si annulla il
             # futuro: un ack in ritardo trova un futuro chiuso e riceve keep:false.
             if fut.done() and not fut.cancelled():
-                return fut.result()
+                res = fut.result()
+                if res.get("ok"):
+                    self._note_mode("idle" if res.get("result") == "stopped"
+                                    else "live" if cmd == "live" else "turn")
+                return res
             fut.cancel()
             return {"ok": False, "reason": "phone_timeout"}
         finally:
@@ -310,6 +332,8 @@ class PhoneHub:
             v = m.get(k)
             if v in allowed:
                 st[k] = v
+        if "mode" in st:
+            self.last_mode = st["mode"]
         self.state = st
         self.state_at = self.clock()
         if isinstance(m.get("remote_on"), bool) and m["remote_on"] != self.remote_on:

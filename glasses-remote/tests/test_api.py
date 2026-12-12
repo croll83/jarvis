@@ -296,12 +296,13 @@ async def test_phone_reasons_passed_and_sanitized(pub, remote, phone_client, fak
     sim = PhoneSim(phone_client, fake_fcm)
     for reason, expected in (("busy", "busy"), ("tap_needed", "tap_needed"),
                              ("mic_denied", "mic_denied"), ("expired", "expired"),
+                             ("notifications_off", "notifications_off"),
                              ("<script>", "phone_error"), ("mic_not_armed", "phone_error")):
         sim.ack = {"ok": False, "reason": reason}
         r = await (await send_cmd(pub, did, key, "live")).json()
         assert r["ok"] is False and r["reason"] == expected, reason
     await asyncio.sleep(0.05)
-    assert sim.keep == [False] * 6
+    assert sim.keep == [False] * 7
 
 
 async def test_phone_timeout_and_late_ack(pub, remote, phone_client, fake_fcm):
@@ -345,6 +346,14 @@ async def test_unregistered_clears_registration(pub, remote, phone_client, fake_
                        [fcm_error(404, "NOT_FOUND", "UNREGISTERED", "Requested entity was not found.")])
     assert r["reason"] == "no_phone" and r["state"]["phone"] == "none"
     assert remote.phone_store.fid is None
+
+
+async def test_404_without_unregistered_keeps_registration(pub, remote, phone_client, fake_fcm):
+    """Progetto o endpoint sbagliati: 404 senza errorCode, il FID resta."""
+    r = await ask_once(pub, remote, phone_client, fake_fcm,
+                       [fcm_error(404, "NOT_FOUND", None, "Requested entity was not found.")])
+    assert r["reason"] == "push_failed" and remote.phone_store.fid == FID
+    assert len(fake_fcm.messages) == 1
 
 
 async def test_invalid_argument_on_target_clears(pub, remote, phone_client, fake_fcm):
@@ -437,6 +446,48 @@ async def test_stop_bypasses_switch_and_rate(pub, remote, phone_client, fake_fcm
     r = await (await send_cmd(pub, did, key, "stop")).json()
     assert r["ok"] is True
     assert (await (await send_cmd(pub, did, key, "live")).json())["reason"] == "disabled"
+
+
+async def test_stop_to_idle_phone_answered_locally(pub, remote, phone_client, fake_fcm):
+    """Telefono a riposo: lo stop non costa un messaggio ad alta priorità senza notifica."""
+    did, key = add_device(remote)
+    await register_phone(phone_client)
+    sim = PhoneSim(phone_client, fake_fcm)
+    # modalità mai saputa (servizio appena riavviato): lo stop parte
+    sim.ack = {"ok": True, "result": "stopped"}
+    assert (await (await send_cmd(pub, did, key, "stop")).json())["result"] == "stopped"
+    assert len(fake_fcm.messages) == 1
+    # dopo l'ack stopped il telefono è a riposo: niente FCM, e niente limite
+    for _ in range(3):
+        r = await (await send_cmd(pub, did, key, "stop")).json()
+        assert r["ok"] is True and r["result"] == "stopped"
+    assert len(fake_fcm.messages) == 1
+    # stato idle dal telefono, anche vecchio: niente FCM
+    await phone_post(phone_client, "/phone/state", {"mode": "live"})
+    await phone_post(phone_client, "/phone/state", {"mode": "idle"})
+    base = remote.phone.clock()
+    remote.phone.clock = lambda: base + 600
+    assert (await (await send_cmd(pub, did, key, "stop")).json())["ok"] is True
+    assert len(fake_fcm.messages) == 1
+
+
+async def test_stop_after_started_ack_is_forwarded_and_rate_limited(pub, remote, phone_client,
+                                                                    fake_fcm):
+    did, key = add_device(remote)
+    await register_phone(phone_client)
+    await phone_post(phone_client, "/phone/state", {"mode": "idle"})
+    sim = PhoneSim(phone_client, fake_fcm)
+    r = await (await send_cmd(pub, did, key, "live")).json()
+    # l'ack started basta alla pagina per mostrare Stop, prima dello stato del telefono
+    assert r["ok"] is True and r["state"]["mode"] == "live"
+    # live in corso da più di 30 s senza cambi: il telefono rimanda lo stato, quindi resta live
+    sim.ack = {"ok": False, "reason": "busy"}
+    r = await (await send_cmd(pub, did, key, "stop")).json()
+    assert fake_fcm.messages[-1]["data"]["cmd"] == "stop"
+    n = len(fake_fcm.messages)
+    r = await (await send_cmd(pub, did, key, "stop")).json()
+    assert r == {"ok": False, "reason": "rate", "state": r["state"]}
+    assert len(fake_fcm.messages) == n
 
 
 async def test_state_and_status_not_forwarded(pub, remote, phone_client, fake_fcm):
