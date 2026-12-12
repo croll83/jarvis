@@ -234,7 +234,7 @@ class GlassesSession(private val scope: CoroutineScope) {
                     GlassesSdk.devices.first { m -> m.values.any { it.connected && it.hingeOpen != false } }
                 } ?: break
                 delay(backoff)
-                if (!wanted) return@launch
+                if (!wanted) break
                 val ok = mutex.withLock { if (wanted) openLocked() else false }
                 if (ok) {
                     Log.i(tag, "riagganciata")
@@ -245,11 +245,13 @@ class GlassesSession(private val scope: CoroutineScope) {
                 _status.value = Status.RECONNECTING
                 backoff = (backoff * 2).coerceAtMost(RECONNECT_MAX_DELAY_MS)
             }
-            if (wanted) {
-                wanted = false
-                fail(_error.value ?: "Occhiali non raggiungibili: riaprili, indossali e riprova.")
-                mutex.withLock { teardown() }
-            }
+            // Finestra scaduta, oppure un errore terminale (caldo, batteria, versione) ha tolto
+            // il "serve ancora": niente più tentativi, si smonta e resta l'errore da mostrare.
+            // (close() invece cancella questo job e non arriva qui.)
+            wanted = false
+            if (_error.value == null) _error.value = "Occhiali non raggiungibili: riaprili, indossali e riprova."
+            mutex.withLock { teardown() }
+            _status.value = Status.FAILED
         }
     }
 
