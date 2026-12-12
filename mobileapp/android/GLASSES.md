@@ -30,7 +30,7 @@ CI (`.github/workflows/mobile-release.yml`): pubblica come prima `jarvis-mobile-
 
 | Dove | Cosa |
 |:-|:-|
-| `glasses/` (modulo `:glasses`, `com.jarvis.voice.glasses`) | unico punto che vede il DAT: `GlassesSdk` (init, registrazione via Meta AI, `handleIntent`, occhiali visti, permesso fotocamera), `GlassesSession` (sessione e lente, riaggancio), `LensStatus`/`LensCard`, `LensWake`, `GlassesRequirements`, `GlassesErrors`, `GlassesCamera` (hook) |
+| `glasses/` (modulo `:glasses`, `com.jarvis.voice.glasses`) | unico punto che vede il DAT: `GlassesSdk` (init, registrazione via Meta AI, `handleIntent`, occhiali visti, permesso fotocamera), `GlassesSession` (sessione e lente, riaggancio), `ConnectRetry` (attesa del collegamento), `LensStatus`/`LensCard`, `LensAutoOff` (spegnimento della lente), `GlassesRequirements`, `GlassesErrors`, `GlassesCamera` (hook) |
 | `mobile/src/main/.../glasses/GlassesBridge.kt` | interfaccia usata dal codice comune (MainActivity, foreground service, home, impostazioni) |
 | `mobile/src/standard/` | `GlassesBridgeProvider` con un'implementazione vuota |
 | `mobile/src/glasses/` | implementazione vera: `GlassesLink`, `GlassesActivity` (onboarding e impostazioni), tile, azioni della notifica, manifest con i meta-data DAT |
@@ -41,7 +41,19 @@ CI (`.github/workflows/mobile-release.yml`): pubblica come prima `jarvis-mobile-
 - **Orchestrator invariato.** Gli occhiali si presentano con `device_type: "AndroidPhone"` (già idoneo all'hub). Il device_id viene registrato al primo `hello`; nel pannello vanno impostati `forced_user_id` (salta il riconoscimento del parlatore, come chiede l'Acceptable Use Policy di Meta) e la casa. Un tipo `MetaGlasses` è un lavoro successivo.
 - **Offer all'hub.** `device: "glasses"` (l'hub cambia testi e regole, `kind` resta `orchestrator`) e la VAD meno sensibile del watch (altoparlanti open ear vicini al microfono). Niente `video: true` finché la fotocamera non c'è.
 - **Ingressi.** Pulsanti "Parla" e "Live" in home, azioni "Occhiali: parla" e "Occhiali: live" nella notifica, tile "Jarvis occhiali" (live o turno, da impostazioni). "Live" manda `live_start` anche senza il flag `live_on_wake`: se l'orchestrator rifiuta parte il turno classico, dove "avvia sessione live" funziona come oggi. Con una live o un turno in corso ogni ingresso vale come un tap. Un tap sul volto del telefono chiude prima un turno o una live degli occhiali in corso (e viceversa): un solo microfono e una sola modalità audio.
-- **Lente.** La sessione DAT si apre a ogni ingresso e si chiude dopo 15 s a riposo, così lente e touchpad tornano a Meta AI. La card a tutto schermo segue lo stato del controller (pronto, ascolto, penso, parlo, live con l'ultima frase del `transcript` dell'hub, "Tu: ..." per `role` "caller"), al più una al secondo, sempre con il tasto "Chiudi" (chiude live o turno e sessione). Gestiti: lente che parte in STOPPED, sessione in pausa (tocco sul touchpad), riaggancio dopo occhiali piegati o scollegati o dopo una lente fermata da fuori (removeDisplay prima del nuovo addDisplay, finestra di 90 s), errori di versione e termici in italiano.
+- **Apertura della sessione.** Subito dopo la registrazione (o l'accensione) il link degli occhiali è ancora CONNECTING e `createSession` risponde NO_ELIGIBLE_DEVICE. `GlassesSession` aspetta occhiali idonei (link CONNECTED, non piegati) per al più 8 s, poi ripete `createSession` su NO_ELIGIBLE_DEVICE con attesa 250, 500, 1000, 1500 ms per al più 6 s. Intanto app, impostazioni e onboarding dicono "Aspetto che gli occhiali si colleghino".
+- **Lente.** Da sola la lente non si spegne mai finché una sessione display è aperta (fase 0, T2): la spegne Jarvis (`LensAutoOff`). È accesa solo quando c'è qualcosa da mostrare: stato del turno (ascolto, penso, parlo), live con l'ultima frase del `transcript` dell'hub ("Tu: ..." per `role` "caller"), errori, risposta finale. Regole, con i default (si cambiano nelle impostazioni degli occhiali, sezione "Spegnimento della lente"):
+
+  | Quando | Cosa succede | Default |
+  |:-|:-|:-|
+  | turno o live in corso, card nuova | lente accesa (aperta al bisogno: `addDisplay` 52 ms se la sessione c'è già) e card aggiornata, al più una al secondo | |
+  | turno o live in corso, nessuna card nuova | lente spenta con `removeDisplay`, sessione aperta (stato `LENS_OFF`); si riaccende alla card nuova successiva | 15 s |
+  | turno finito con una risposta (o un errore) | la risposta resta sulla lente, poi la sessione si chiude e lente e touchpad tornano a Meta AI | 8 s |
+  | turno finito senza risposta | sessione chiusa subito | |
+  | "Chiudi" (lente o app), turno passato al telefono | live o turno chiusi, sessione chiusa, nessuna risposta finale fino al prossimo ingresso | |
+  | "Prova la lente" dell'onboarding | card di benvenuto, lente spenta alla conferma, all'uscita dal passo o dopo 20 s | |
+
+  A riposo non c'è più la card "Pronto": una lente accesa senza motivo consuma batteria. Gestiti anche: lente che parte in STOPPED, sessione in pausa (tocco sul touchpad), riaggancio dopo occhiali piegati o scollegati o dopo una lente fermata da fuori (removeDisplay prima del nuovo addDisplay, finestra di 90 s; con la lente spenta si riaggancia solo la sessione), errori di versione e termici in italiano.
 - **Onboarding.** Al primo avvio, riapribile dalle impostazioni: prerequisiti (Meta AI V300, occhiali abbinati, firmware 130, Developer Center con verifica e account di test, Developer Mode, componente DAT, Bluetooth "Chiamate", Tailscale, una sola app registrata), permessi Android e fotocamera in Meta AI, registrazione con Meta, prova della lente con conferma, riepilogo con gli ingressi. Il passo corrente sta nelle preferenze, così il wizard si riapre dov'era anche se Android chiude Jarvis mentre si è in Meta AI.
 
 ## Hook da tarare dopo la fase 0
@@ -51,8 +63,26 @@ Sono spenti o vuoti di default e marcati `TODO(fase 0 DAT)` o `TODO(fase 2 DAT)`
 | Hook | Dove | Default |
 |:-|:-|:-|
 | Voce e microfono della live sull'HFP degli occhiali | `LiveAudioRouting.Route.BLUETOOTH_SCO`, `GlassesPrefs.hfpRoute` | spento: `Route.PHONE_SPEAKER`, vivavoce del telefono forzato anche se Android ha scelto lo SCO degli occhiali (da verificare in fase 0, T3) |
-| Lente sempre accesa (reinvio della card ogni N s) | `LensWake`, `GlassesPrefs.lensWake` | nessun keep-alive |
 | Fotocamera per lo `snapshot` dell'hub (`guarda`) | `GlassesCamera`, `JarvisController.snapshotProvider` | non implementata: l'hub riceve `frame{error:"no_video"}` |
 | Avvio a telefono bloccato (activity sopra la schermata di blocco) | `GlassesTileService` | il tile apre l'app se il service non c'è |
 
-HFP e lente si provano dalle impostazioni degli occhiali, sezione "Sperimentale", senza ricompilare.
+L'HFP si prova dalle impostazioni degli occhiali, sezione "Sperimentale", senza ricompilare. L'hook "lente sempre accesa" (keep-alive) della 0.5.0 non c'è più: la fase 0 ha mostrato che il problema è l'opposto (vedi sotto).
+
+## Misure della fase 0 (12/12/2026)
+
+Prima sessione con gli occhiali veri, dalla Jarvis DAT Lab: Fold7 con Android 17 (API 37), Meta AI 302.0.0.22.166, DAT 1.1.1, Meta Ray-Ban Display con firmware `BQ2A.260715.002-BP2A.250705.008/72025890067000080`, batteria al 100%. Dettagli in `ai-glasses/DAT-FASE0.md`, sezione "Risultati, prima sessione".
+
+| Cosa | Misura | Conseguenza nell'app |
+|:-|:-|:-|
+| Registrazione (T1), con il passaggio da Meta AI | 3,5 s | nessuna |
+| Link dopo la registrazione | DISCONNECTED, poi CONNECTING; CONNECTED dopo circa 0,46 s; firmware, batteria, cerniera e indossati dopo circa 0,5 s | attesa del link CONNECTED prima di `createSession` |
+| `createSession` con il link ancora CONNECTING | NO_ELIGIBLE_DEVICE | nuovo tentativo con attesa breve |
+| Sessione: da `createSession` a STARTED | 134 ms (STARTING dopo 7 ms) | nessuna |
+| Lente: da `addDisplay` a STARTED | 52 ms | spegnerla e riaccenderla al bisogno costa poco |
+| `sendContent` | 96 ms la prima card, poi 55-82 ms (67 ms dopo 41 s di inattività) | al più una card al secondo, come prima |
+| Lente senza attività (T2) | mai oscurata né spenta dopo 20, 25, 30, 35 s (i doc dicevano 20 s per l'oscuramento e 25 s per lo sleep); una card nuova dopo 41 s si vede subito | `LensAutoOff`: la spegne Jarvis |
+| Card ogni 15 s per 2 minuti (T2b) | lente sempre accesa, 8 invii su 8 riusciti | il keep-alive non serve: hook tolto |
+| Batteria degli occhiali | 100% al collegamento (13:19:27), 99% alle 13:20:22 (lente accesa da 12 s), 98% alle 13:22:16 (lente accesa da 2 minuti); risoluzione 1%, solo indicativa | |
+| Permesso CAMERA degli occhiali | Denied | si chiede in T4 |
+
+Da verificare alla prossima sessione: che `removeDisplay` con la sessione aperta spenga davvero la lente e che `addDisplay` sulla stessa sessione la riaccenda con tempi simili ai 52 ms misurati sulla sessione nuova; T3 (HFP con la lente aperta), T4-T7.
