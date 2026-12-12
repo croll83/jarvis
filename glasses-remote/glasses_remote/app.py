@@ -138,6 +138,7 @@ class Remote:
     nonces: NonceCache = field(init=False)
     dev_cmd: MinInterval = field(init=False)
     dev_status: MinInterval = field(init=False)
+    dev_stop: MinInterval = field(init=False)
     alerts: Alerts = field(init=False)
     pairing: Pairing = field(init=False)
     phone_store: PhoneStore = field(init=False)
@@ -154,6 +155,7 @@ class Remote:
         self.nonces = NonceCache()
         self.dev_cmd = MinInterval(2.0)
         self.dev_status = MinInterval(1.0)
+        self.dev_stop = MinInterval(2.0)
         self.alerts = Alerts()
         self.pairing = Pairing(self.store)
         self.phone_store = PhoneStore(self.cfg.data_dir)
@@ -176,6 +178,7 @@ class Remote:
         self.pairing.prune()
         self.dev_cmd.prune()
         self.dev_status.prune()
+        self.dev_stop.prune()
 
 
 REMOTE_KEY = web.AppKey("remote", Remote)
@@ -337,9 +340,13 @@ async def cmd_handler(request: web.Request) -> web.Response:
             or data.get("cmd") not in COMMANDS):
         return jerr(400, "bad_request")
     cmd = data["cmd"]
-    # Stop passa sempre (spegnere il microfono non è mai un rischio): niente interruttore,
-    # niente limite per dispositivo, come fa il telefono
+    # Stop passa sempre (spegnere il microfono non è mai un rischio): niente interruttore e
+    # niente limite condiviso con ask/live, così arriva anche subito dopo un ask. Ha un suo
+    # limite solo quando costa un messaggio FCM ad alta priorità (telefono non a riposo).
     if cmd == "stop":
+        if not r.phone.known_idle() and not r.dev_stop.hit(device_id):
+            return web.json_response({"ok": False, "reason": "rate",
+                                      "state": r.phone.public_state()})
         log.info("comando stop da %s", ip)
         ack = await r.phone.command(cmd, nonce)
         ack["state"] = r.phone.public_state()

@@ -34,7 +34,8 @@ var state = null, fastUntil = 0, holdUntil = 0, timer = 0;
 var REASONS = {
   no_phone: 'Apri Jarvis sul telefono', push_failed: 'Servizio push non disponibile',
   phone_timeout: 'Il telefono non risponde', tap_needed: 'Tocca la notifica sul telefono',
-  mic_denied: 'Microfono negato sul telefono', glasses_disconnected: 'Occhiali non collegati al telefono',
+  mic_denied: 'Microfono negato sul telefono', notifications_off: 'Notifiche di Jarvis spente sul telefono',
+  glasses_disconnected: 'Occhiali non collegati al telefono',
   busy: 'Jarvis è già attivo', disabled: 'Telecomando spento', rate: 'Piano, riprova tra poco',
   phone_error: 'Errore sul telefono', expired: 'Comando scaduto, riprova'
 };

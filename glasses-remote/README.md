@@ -72,7 +72,9 @@ Un solo processo aiohttp, due porte:
   10 minuti l'IP è bloccato per un'ora, poi 2, 4, fino a 24 ore. Una firma valida con
   l'orario fuori finestra (orologio degli occhiali sfasato) non conta come errore.
   Per dispositivo: un `ask`/`live` ogni 2 s, uno `status` al secondo; `stop` passa
-  sempre, anche a telecomando spento. Nessun blocco per
+  sempre, anche a telecomando spento e subito dopo un `ask`. Se il telefono ha detto
+  per ultimo di essere a riposo (`mode` `idle`) lo `stop` risponde `stopped` senza
+  messaggio FCM; altrimenti ha un suo limite di uno ogni 2 s. Nessun blocco per
   dispositivo, così nessuno può bloccare Marco mandando firme sbagliate col suo id.
 - **Avvisi** sul telefono (FCM a priorità normale) per errori di firma, tentativi di
   abbinamento e IP bloccati, al massimo uno per tipo ogni 5 minuti.
@@ -209,7 +211,9 @@ del servizio, perché la cache dei nonce riparte vuota) la risposta è 401
 - `push_failed`: credenziali FCM assenti o sbagliate, errore di Google;
 - `phone_timeout`: nessun ack in 6 s;
 - `tap_needed`: il telefono ha mostrato la notifica "Tocca per parlare";
-- `mic_denied`: Android ha rifiutato il microfono;
+- `mic_denied`: Android ha rifiutato il microfono e la notifica non si poteva mostrare;
+- `notifications_off`: servirebbe la notifica "Tocca per parlare", ma le notifiche di
+  Jarvis (o il canale "Comandi del telecomando") sono spente;
 - `glasses_disconnected`, `busy`, `disabled`, `rate`, `expired` (il telefono ha
   scartato un comando scaduto), `phone_error` (motivo sconosciuto dal telefono).
 
@@ -273,8 +277,9 @@ a      = cmd per "cmd", kind per "alert", stringa vuota per "pair" e "test"
 
 `n` degli avvisi non è firmato: è solo un contatore da mostrare.
 
-Errori di Google: `UNREGISTERED` (404) e `INVALID_ARGUMENT` sulla registrazione
-cancellano la registrazione (`no_phone`); `INVALID_ARGUMENT` sul payload, 401, 403
+Errori di Google: `UNREGISTERED` (404 con quell'`errorCode`) e `INVALID_ARGUMENT` sulla
+registrazione cancellano la registrazione (`no_phone`); un 404 senza `UNREGISTERED`
+(progetto o endpoint sbagliati), `INVALID_ARGUMENT` sul payload, 401, 403
 (`SENDER_ID_MISMATCH`, `PERMISSION_DENIED`) e 429 danno `push_failed` con un ERROR nel
 log; 500 e 503 (e i timeout di rete) hanno un solo nuovo tentativo dopo 300 ms, se
 `exp` lo permette. Il token OAuth (JWT RS256 del service account, scope

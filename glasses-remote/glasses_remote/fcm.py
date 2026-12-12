@@ -331,9 +331,15 @@ class FcmSender:
             return SendResult("sent", http=http)
         status, code, fields, message = _error_info(body)
         label = code or status or str(http)
-        if http == 404 or code == "UNREGISTERED" or status == "NOT_FOUND":
+        # Solo l'errorCode UNREGISTERED cancella la registrazione: un 404 senza errorCode
+        # (project_id o endpoint sbagliati) non deve far dimenticare il FID del telefono
+        if code == "UNREGISTERED":
             log.warning("fcm: registrazione del telefono non più valida (UNREGISTERED)")
             return SendResult("unregistered", label, http)
+        if http == 404:
+            log.error("fcm: 404 senza UNREGISTERED, progetto o endpoint sbagliati? %s",
+                      message[:200])
+            return SendResult("failed", label, http)
         if http == 400 or code == "INVALID_ARGUMENT":
             if _target_rejected(self.target_field, fields, message):
                 log.warning("fcm: registrazione del telefono rifiutata (%s)", message[:200])
