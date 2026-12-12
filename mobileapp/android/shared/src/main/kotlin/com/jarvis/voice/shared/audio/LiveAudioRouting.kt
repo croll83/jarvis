@@ -12,8 +12,33 @@ import android.util.Log
  *
  * In MODE_IN_COMMUNICATION Android manda la voce alla capsula auricolare: se è quella la
  * destinazione, forziamo lo speaker integrato (vivavoce). Cuffie/BT restano come sono.
+ *
+ * [route] = [Route.BLUETOOTH_SCO]: preferenza per il Bluetooth HFP (occhiali Meta), vedi sotto.
+ * Default [Route.DEFAULT]: comportamento di sempre.
  */
-class LiveAudioRouting(context: Context) {
+class LiveAudioRouting(context: Context, private val route: Route = Route.DEFAULT) {
+
+    /** Destinazione preferita della voce in sessione live. */
+    enum class Route {
+        /** Come sempre: vivavoce se Android sceglierebbe la capsula, il resto invariato. */
+        DEFAULT,
+
+        /**
+         * Dispositivo Bluetooth SCO (HFP, es. occhiali Meta) come communication device, se c'è;
+         * altrimenti come [DEFAULT].
+         *
+         * TODO(fase 0 DAT, DAT-FASE0.md T3/T5): HOOK NON TARATO, spento di default. Da decidere
+         * con gli occhiali veri:
+         *  - se la sessione DAT del Display sopravvive a setCommunicationDevice (#210, firmware
+         *    130); altrimenti ripiego BluetoothHeadset.startVoiceRecognition() (route VOICE_REC
+         *    della lab);
+         *  - attesa che la rotta si stabilizzi prima di aprire lo stream video;
+         *  - playback fissato su SCO (AudioTrack.setPreferredDevice + USAGE_VOICE_COMMUNICATION),
+         *    senza il quale l'audio può non uscire dagli occhiali.
+         * Mai startBluetoothSco(): la rinegoziazione SCO fa chiudere la sessione agli occhiali.
+         */
+        BLUETOOTH_SCO,
+    }
 
     private val tag = "LiveAudioRouting"
     private val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -27,6 +52,7 @@ class LiveAudioRouting(context: Context) {
         runCatching { am.mode = AudioManager.MODE_IN_COMMUNICATION }
             .onFailure { Log.w(tag, "setMode: ${it.message}") }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            if (route == Route.BLUETOOTH_SCO && enterSco()) return
             val cur = am.communicationDevice
             if (cur == null || cur.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE) {
                 am.availableCommunicationDevices
@@ -40,6 +66,19 @@ class LiveAudioRouting(context: Context) {
                 am.isSpeakerphoneOn = true
             }
         }
+    }
+
+    /** [Route.BLUETOOTH_SCO]: true = communication device impostato sul primo SCO disponibile. */
+    private fun enterSco(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return false
+        val sco = am.availableCommunicationDevices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
+        if (sco == null) {
+            Log.w(tag, "nessun dispositivo SCO disponibile: rotta di default")
+            return false
+        }
+        commDeviceSet = runCatching { am.setCommunicationDevice(sco) }.getOrDefault(false)
+        Log.i(tag, "communication device SCO ${sco.productName}: $commDeviceSet")
+        return commDeviceSet
     }
 
     fun exit() {
