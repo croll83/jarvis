@@ -1,0 +1,5 @@
+# Segreti del servizio: mai nel repo (pubblico)
+.env
+secrets/
+*-sa.json
+data/

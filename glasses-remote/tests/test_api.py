@@ -1,25 +1,12 @@
 import asyncio
 import json
+import time
 
 import pytest
 
-from conftest import (HOST, TOKEN, add_device, connect_phone, public_headers, send_cmd,
-                      signed_headers)
-
-
-async def recv_t(ws, t, timeout=2.0):
-    """Prossimo messaggio di tipo `t` dal servizio (gli altri si scartano)."""
-    while True:
-        msg = await asyncio.wait_for(ws.receive_json(), timeout)
-        if msg.get("t") == t:
-            return msg
-
-
-async def phone_acker(ws, ack):
-    """Risponde al primo comando con `ack` (dict senza id)."""
-    cmd = await recv_t(ws, "cmd")
-    await ws.send_json({"t": "ack", "id": cmd["id"], **ack})
-    return cmd
+from conftest import (FID, HOST, PHONE_AUTH, TOKEN, PhoneSim, add_device, fcm_error,
+                      phone_post, public_headers, register_phone, send_cmd, signed_headers)
+from glasses_remote import fcm
 
 
 # ---- statici e intestazioni -------------------------------------------------------
@@ -81,18 +68,22 @@ async def test_api_requires_post_json_and_origin(pub):
 
 
 # ---- comandi firmati ----------------------------------------------------------------
-async def test_status_ok_phone_offline(pub, remote):
+async def test_status_without_phone(pub, remote, fake_fcm):
     did, key = add_device(remote)
     r = await send_cmd(pub, did, key, "status")
     assert r.status == 200
-    assert await r.json() == {"ok": True, "result": "status", "state": {"phone": "offline"}}
+    assert await r.json() == {"ok": True, "result": "status",
+                              "state": {"phone": "none", "remote_on": True}}
     assert remote.store.get_device(did)["last_used"]
+    assert fake_fcm.messages == []
 
 
-async def test_ask_phone_offline(pub, remote):
+async def test_ask_without_phone_does_not_call_google(pub, remote, fake_fcm):
     did, key = add_device(remote)
     r = await send_cmd(pub, did, key, "ask")
-    assert await r.json() == {"ok": False, "reason": "phone_offline", "state": {"phone": "offline"}}
+    body = await r.json()
+    assert body["ok"] is False and body["reason"] == "no_phone"
+    assert fake_fcm.messages == []
 
 
 async def test_bad_signature_and_unknown_device(pub, remote):
@@ -182,19 +173,18 @@ async def test_closed_command_list(pub, remote, body):
     assert r.status == 400
 
 
-async def test_per_device_rate(pub, remote, phone_client):
+async def test_per_device_rate(pub, remote, phone_client, fake_fcm):
     did, key = add_device(remote)
-    ws = await connect_phone(phone_client)
-    task = asyncio.create_task(phone_acker(ws, {"ok": True, "result": "started"}))
+    await register_phone(phone_client)
+    PhoneSim(phone_client, fake_fcm)
     r1 = await (await send_cmd(pub, did, key, "ask")).json()
-    await task
     assert r1["ok"] is True
     r2 = await (await send_cmd(pub, did, key, "live")).json()
     assert r2["ok"] is False and r2["reason"] == "rate"
     # lo status ha un limite suo
     assert (await (await send_cmd(pub, did, key, "status")).json())["ok"] is True
     assert (await (await send_cmd(pub, did, key, "status")).json())["reason"] == "rate"
-    await ws.close()
+    assert len(fake_fcm.messages) == 1
 
 
 async def test_ip_rate_limit(pub, remote):
@@ -217,172 +207,315 @@ async def test_ip_blocked_after_bad_signatures(pub, remote):
     assert (await send_cmd(pub, did, key, "status", ip="192.0.2.67")).status == 200
 
 
-# ---- telefono -------------------------------------------------------------------------
+# ---- canale del telefono (HTTP, Bearer) ----------------------------------------------
+PHONE_PATHS = [("post", "/phone/fcm-token"), ("post", "/phone/ack"), ("post", "/phone/state"),
+               ("post", "/phone/config"), ("post", "/phone/pair/window"),
+               ("get", "/phone/pair/pending"), ("post", "/phone/pair/approve"),
+               ("post", "/phone/pair/deny"), ("get", "/phone/devices"),
+               ("post", "/phone/devices/revoke"), ("post", "/phone/test")]
+
+
 async def test_phone_requires_token(phone_client):
-    r = await phone_client.get("/phone")
-    assert r.status == 401
-    r = await phone_client.get("/phone", headers={"Authorization": "Bearer " + "x" * 64})
-    assert r.status == 401
-    assert (await phone_client.get("/other")).status == 404
+    for method, path in PHONE_PATHS:
+        r = await getattr(phone_client, method)(path)
+        assert r.status == 401, path
+        assert await r.json() == {"err": "auth"}
+        r = await getattr(phone_client, method)(
+            path, headers={"Authorization": "Bearer " + "x" * 64})
+        assert r.status == 401, path
+    assert (await phone_client.get("/phone", headers=PHONE_AUTH)).status == 404
+    assert (await phone_client.get("/other", headers=PHONE_AUTH)).status == 404
+    # niente più WebSocket
+    assert (await phone_client.get("/phone/ws", headers=PHONE_AUTH)).status == 404
 
 
-async def test_ask_started_with_state(pub, remote, phone_client):
+async def test_phone_body_limits(phone_client):
+    r = await phone_client.post("/phone/fcm-token", data=b"x" * 3000, headers=PHONE_AUTH)
+    assert r.status == 413
+    r = await phone_client.post("/phone/fcm-token", data=b"not json", headers=PHONE_AUTH)
+    assert r.status == 400
+    for fid in ("", "a" * 10, "bad fid with spaces", 42, "x" * 1500):
+        r = await phone_post(phone_client, "/phone/fcm-token", {"fid": fid})
+        assert r.status in (400, 413), fid
+
+
+async def test_fcm_token_registration(pub, remote, phone_client):
+    import os
+    import stat
     did, key = add_device(remote)
-    ws = await connect_phone(phone_client)
-    await ws.send_json({"t": "state", "mic": "armed", "glasses": "connected", "audio": "glasses",
-                        "mode": "idle", "remote_on": True})
-    await asyncio.sleep(0.05)
-    task = asyncio.create_task(phone_acker(ws, {"ok": True, "result": "started"}))
+    await register_phone(phone_client)
+    assert remote.phone_store.fid == FID and remote.phone_store.app == "0.6.1-glasses"
+    assert stat.S_IMODE(os.stat(remote.phone_store.path).st_mode) == 0o600
+    st = (await (await send_cmd(pub, did, key, "status")).json())["state"]
+    assert st == {"phone": "registered", "remote_on": True, "seen_s": 0, "mode": "idle"}
+    # FID nuovo (reinstallazione): l'ultimo vince
+    await register_phone(phone_client, fid="N" * 22)
+    assert remote.phone_store.fid == "N" * 22
+
+
+async def test_ask_started_end_to_end(pub, remote, phone_client, fake_fcm):
+    did, key = add_device(remote)
+    await register_phone(phone_client)
+    sim = PhoneSim(phone_client, fake_fcm)
+    t0 = int(time.time() * 1000)
     r = await (await send_cmd(pub, did, key, "ask")).json()
-    cmd = await task
-    assert cmd["cmd"] == "ask" and len(cmd["id"]) == 22
-    import time
-    assert 0 < cmd["exp"] - time.time() * 1000 <= 4_100
-    assert r == {"ok": True, "result": "started", "state": {
-        "phone": "online", "mic": "armed", "glasses": "connected", "audio": "glasses",
-        "mode": "idle"}}
-    await ws.close()
+    assert r["ok"] is True and r["result"] == "started"
+    assert r["state"]["phone"] == "registered"
+    await asyncio.sleep(0.05)
+    assert sim.keep == [True]
+    [msg] = fake_fcm.messages
+    assert msg["fid"] == FID and "token" not in msg
+    assert msg["android"] == {"priority": "high", "ttl": "10s",
+                              "restricted_package_name": "com.jarvis.voice",
+                              "direct_boot_ok": False}
+    d = msg["data"]
+    assert set(d) == {"t", "v", "cmd", "id", "exp", "sig"}
+    assert d["t"] == "cmd" and d["v"] == "1" and d["cmd"] == "ask" and len(d["id"]) == 22
+    assert all(isinstance(v, str) for v in d.values())
+    assert 0 < int(d["exp"]) - t0 <= 4_100
+    k = fcm.push_key(TOKEN)
+    assert d["sig"] == fcm.push_sig(k, "cmd", "ask", d["id"], d["exp"])
+    # JWT del service account
+    assert fake_fcm.jwt_claims["iss"].startswith("glasses-remote-fcm@")
 
 
-async def test_phone_reasons_passed_and_sanitized(pub, remote, phone_client):
+async def test_oauth_token_cached(pub, remote, phone_client, fake_fcm):
     did, key = add_device(remote)
     remote.dev_cmd.interval = 0
-    ws = await connect_phone(phone_client)
-    task = asyncio.create_task(phone_acker(ws, {"ok": False, "reason": "busy"}))
-    assert (await (await send_cmd(pub, did, key, "live")).json())["reason"] == "busy"
-    await task
-    task = asyncio.create_task(phone_acker(ws, {"ok": False, "reason": "<script>"}))
-    assert (await (await send_cmd(pub, did, key, "stop")).json())["reason"] == "phone_error"
-    await task
-    await ws.close()
+    await register_phone(phone_client)
+    PhoneSim(phone_client, fake_fcm)
+    for cmd in ("ask", "live", "stop"):
+        assert (await (await send_cmd(pub, did, key, cmd)).json())["ok"] is True
+    assert fake_fcm.token_requests == 1 and len(fake_fcm.messages) == 3
 
 
-async def test_phone_timeout(pub, remote, phone_client):
+async def test_phone_reasons_passed_and_sanitized(pub, remote, phone_client, fake_fcm):
     did, key = add_device(remote)
-    ws = await connect_phone(phone_client)
+    remote.dev_cmd.interval = 0
+    await register_phone(phone_client)
+    sim = PhoneSim(phone_client, fake_fcm)
+    for reason, expected in (("busy", "busy"), ("tap_needed", "tap_needed"),
+                             ("mic_denied", "mic_denied"), ("expired", "expired"),
+                             ("<script>", "phone_error"), ("mic_not_armed", "phone_error")):
+        sim.ack = {"ok": False, "reason": reason}
+        r = await (await send_cmd(pub, did, key, "live")).json()
+        assert r["ok"] is False and r["reason"] == expected, reason
+    await asyncio.sleep(0.05)
+    assert sim.keep == [False] * 6
+
+
+async def test_phone_timeout_and_late_ack(pub, remote, phone_client, fake_fcm):
+    """Ack oltre l'attesa: la lente dice "non risponde" e il telefono riceve keep:false."""
+    did, key = add_device(remote)
+    await register_phone(phone_client)
+    sim = PhoneSim(phone_client, fake_fcm, delay=0.8)
     r = await (await send_cmd(pub, did, key, "ask")).json()
     assert r["ok"] is False and r["reason"] == "phone_timeout"
-    # il comando dato per fallito viene annullato sul telefono (review, punto 3)
-    cmd = await recv_t(ws, "cmd")
-    cancel = await recv_t(ws, "cancel")
-    assert cancel == {"t": "cancel", "id": cmd["id"]}
-    await ws.close()
+    await asyncio.sleep(0.6)
+    assert sim.keep == [False]
+    assert remote.phone._acks == {}
+
+
+async def test_ack_unknown_or_malformed(phone_client):
+    r = await phone_post(phone_client, "/phone/ack", {"id": "Z" * 22, "ok": True})
+    assert await r.json() == {"keep": False}
+    r = await phone_post(phone_client, "/phone/ack", {"id": "../x", "ok": True})
+    assert r.status == 400
+    r = await phone_post(phone_client, "/phone/ack", {"ok": True})
+    assert r.status == 400
 
 
 def test_cmd_ttl_shorter_than_ack_wait():
     from glasses_remote import phone
     assert phone.CMD_TTL_MS < phone.ACK_TIMEOUT_S * 1000
+    assert phone.ACK_TIMEOUT_S * 1000 < phone.PUSH_TTL_S * 1000
 
 
-async def test_stop_bypasses_switch_and_rate(pub, remote, phone_client):
-    """Stop passa sempre, come sul telefono (review, punto 5)."""
+# ---- errori FCM -------------------------------------------------------------------------
+async def ask_once(pub, remote, phone_client, fake_fcm, replies):
     did, key = add_device(remote)
-    ws = await connect_phone(phone_client)
-    task = asyncio.create_task(phone_acker(ws, {"ok": True, "result": "started"}))
+    await register_phone(phone_client)
+    PhoneSim(phone_client, fake_fcm)
+    fake_fcm.replies = list(replies)
+    return await (await send_cmd(pub, did, key, "ask")).json()
+
+
+async def test_unregistered_clears_registration(pub, remote, phone_client, fake_fcm):
+    r = await ask_once(pub, remote, phone_client, fake_fcm,
+                       [fcm_error(404, "NOT_FOUND", "UNREGISTERED", "Requested entity was not found.")])
+    assert r["reason"] == "no_phone" and r["state"]["phone"] == "none"
+    assert remote.phone_store.fid is None
+
+
+async def test_invalid_argument_on_target_clears(pub, remote, phone_client, fake_fcm):
+    r = await ask_once(pub, remote, phone_client, fake_fcm, [fcm_error(
+        400, "INVALID_ARGUMENT", "INVALID_ARGUMENT",
+        "The registration token is not a valid FCM registration token", ["message.fid"])])
+    assert r["reason"] == "no_phone" and remote.phone_store.fid is None
+
+
+async def test_invalid_argument_on_payload_keeps_registration(pub, remote, phone_client, fake_fcm):
+    r = await ask_once(pub, remote, phone_client, fake_fcm, [fcm_error(
+        400, "INVALID_ARGUMENT", None,
+        'Invalid JSON payload received. Unknown name "fid" at \'message\': Cannot find field.',
+        ["message"])])
+    assert r["reason"] == "push_failed" and remote.phone_store.fid == FID
+
+
+@pytest.mark.parametrize("http,status,code", [(403, "PERMISSION_DENIED", "SENDER_ID_MISMATCH"),
+                                              (403, "PERMISSION_DENIED", None),
+                                              (429, "RESOURCE_EXHAUSTED", "QUOTA_EXCEEDED")])
+async def test_fatal_errors_no_retry(pub, remote, phone_client, fake_fcm, http, status, code):
+    r = await ask_once(pub, remote, phone_client, fake_fcm, [fcm_error(http, status, code)])
+    assert r["reason"] == "push_failed"
+    assert len(fake_fcm.messages) == 1 and remote.phone_store.fid == FID
+
+
+async def test_unavailable_retried_once(pub, remote, phone_client, fake_fcm):
+    r = await ask_once(pub, remote, phone_client, fake_fcm,
+                       [fcm_error(503, "UNAVAILABLE", "UNAVAILABLE")])
+    assert r["ok"] is True and len(fake_fcm.messages) == 2
+
+
+async def test_unavailable_twice_fails(pub, remote, phone_client, fake_fcm):
+    r = await ask_once(pub, remote, phone_client, fake_fcm,
+                       [fcm_error(503, "UNAVAILABLE", "UNAVAILABLE"),
+                        fcm_error(500, "INTERNAL", "INTERNAL")])
+    assert r["reason"] == "push_failed" and len(fake_fcm.messages) == 2
+
+
+async def test_send_timeout_is_push_failed(pub, remote, phone_client, fake_fcm):
+    remote.fcm.send_timeout_s = 0.2
+    fake_fcm.delay = 0.5
+    r = await ask_once(pub, remote, phone_client, fake_fcm, [])
+    # timeout, un nuovo tentativo, di nuovo timeout
+    assert r["reason"] == "push_failed"
+
+
+async def test_401_invalidates_oauth_token(pub, remote, phone_client, fake_fcm):
+    r = await ask_once(pub, remote, phone_client, fake_fcm,
+                       [fcm_error(401, "UNAUTHENTICATED")])
+    assert r["reason"] == "push_failed" and fake_fcm.token_requests == 1
+    remote.dev_cmd.interval = 0
+    did, key = add_device(remote, "altro")
     assert (await (await send_cmd(pub, did, key, "ask")).json())["ok"] is True
-    await task
+    assert fake_fcm.token_requests == 2
+
+
+async def test_without_credentials(tmp_path, aiohttp_client, fake_fcm):
+    from conftest import ROOT
+    from glasses_remote.app import Config, Remote, build_phone_app, build_public_app
+    for creds in ("", str(tmp_path / "missing.json")):
+        cfg = Config(public_host=HOST, phone_token=TOKEN, data_dir=str(tmp_path / "d"),
+                     web_dir=str(ROOT / "web"), fcm_credentials=creds)
+        r = Remote(cfg)
+        assert not r.fcm.configured
+        pub = await aiohttp_client(build_public_app(r))
+        ph = await aiohttp_client(build_phone_app(r))
+        await register_phone(ph)
+        did, key = add_device(r)
+        body = await (await send_cmd(pub, did, key, "ask")).json()
+        assert body["reason"] == "push_failed"
+        assert await (await phone_post(ph, "/phone/test")).json() == {"ok": False,
+                                                                       "err": "push_failed"}
+        assert r.phone_store.fid == FID
+
+
+# ---- stato, interruttori, stop ------------------------------------------------------
+async def test_stop_bypasses_switch_and_rate(pub, remote, phone_client, fake_fcm):
+    did, key = add_device(remote)
+    await register_phone(phone_client)
+    sim = PhoneSim(phone_client, fake_fcm)
+    assert (await (await send_cmd(pub, did, key, "ask")).json())["ok"] is True
     # subito dopo ask (limite di 2 s per dispositivo)
-    task = asyncio.create_task(phone_acker(ws, {"ok": True, "result": "stopped"}))
+    sim.ack = {"ok": True, "result": "stopped"}
     r = await (await send_cmd(pub, did, key, "stop")).json()
-    assert (await task)["cmd"] == "stop"
     assert r["ok"] is True and r["result"] == "stopped"
+    assert fake_fcm.messages[-1]["data"]["cmd"] == "stop"
     # con il telecomando spento
     remote.store.set_enabled(False)
-    task = asyncio.create_task(phone_acker(ws, {"ok": True, "result": "stopped"}))
     r = await (await send_cmd(pub, did, key, "stop")).json()
-    await task
     assert r["ok"] is True
     assert (await (await send_cmd(pub, did, key, "live")).json())["reason"] == "disabled"
-    await ws.close()
 
 
-async def test_phone_message_error_keeps_channel(remote, phone_client, monkeypatch):
-    """Un errore interno su un messaggio non chiude la WebSocket (review, punto 9)."""
-    async def boom():
-        raise OSError("disco pieno")
-    monkeypatch.setattr(remote.phone, "send_devices", boom)
-    ws = await connect_phone(phone_client)
-    await ws.send_json({"t": "devices_get"})
-    await asyncio.sleep(0.05)
-    assert remote.phone.online
-    await ws.send_json({"t": "state", "mic": "armed"})
-    await asyncio.sleep(0.05)
-    assert remote.phone.state["mic"] == "armed"
-    await ws.close()
-
-
-async def test_status_not_forwarded_to_phone(pub, remote, phone_client):
+async def test_state_and_status_not_forwarded(pub, remote, phone_client, fake_fcm):
     did, key = add_device(remote)
-    ws = await connect_phone(phone_client)
-    await ws.send_json({"t": "state", "mic": "not_armed", "glasses": "unknown", "audio": "phone",
-                        "mode": "live", "remote_on": True})
-    await asyncio.sleep(0.05)
-    r = await (await send_cmd(pub, did, key, "status")).json()
-    assert r["state"]["mic"] == "not_armed" and r["state"]["mode"] == "live"
-    with pytest.raises(asyncio.TimeoutError):
-        await recv_t(ws, "cmd", timeout=0.2)
-    await ws.close()
+    remote.dev_status.interval = 0
+    await register_phone(phone_client)
+    r = await phone_post(phone_client, "/phone/state",
+                         {"mic": "armed", "glasses": "disconnected", "audio": "phone",
+                          "mode": "live", "remote_on": True})
+    assert r.status == 204
+    st = (await (await send_cmd(pub, did, key, "status")).json())["state"]
+    assert st["mode"] == "live" and st["glasses"] == "disconnected" and st["audio"] == "phone"
+    assert fake_fcm.messages == []
+    # stato vecchio (FGS spento da più di 30 s): idle
+    base = remote.phone.clock()
+    remote.phone.clock = lambda: base + 31
+    st = (await (await send_cmd(pub, did, key, "status")).json())["state"]
+    assert st["mode"] == "idle" and "glasses" not in st
 
 
-async def test_disabled_switches(pub, remote, phone_client):
+async def test_disabled_switches(pub, remote, phone_client, fake_fcm):
     did, key = add_device(remote)
     remote.dev_cmd.interval = 0
-    ws = await connect_phone(phone_client)
-    await ws.send_json({"t": "state", "remote_on": False})
-    await asyncio.sleep(0.05)
-    assert (await (await send_cmd(pub, did, key, "ask")).json())["reason"] == "disabled"
-    await ws.send_json({"t": "state", "remote_on": True})
-    await asyncio.sleep(0.05)
+    await register_phone(phone_client)
+    PhoneSim(phone_client, fake_fcm)
+    assert await (await phone_post(phone_client, "/phone/config", {"remote_on": False})).json() \
+        == {"ok": True}
+    r = await (await send_cmd(pub, did, key, "ask")).json()
+    assert r["reason"] == "disabled" and r["state"]["remote_on"] is False
+    assert fake_fcm.messages == []
+    await phone_post(phone_client, "/phone/config", {"remote_on": True})
+    assert (await (await send_cmd(pub, did, key, "ask")).json())["ok"] is True
     remote.store.set_enabled(False)
     assert (await (await send_cmd(pub, did, key, "ask")).json())["reason"] == "disabled"
     remote.store.set_enabled(True)
     remote.cfg.remote_enabled = False
     assert (await (await send_cmd(pub, did, key, "ask")).json())["reason"] == "disabled"
-    await ws.close()
+    assert (await phone_post(phone_client, "/phone/config", {"remote_on": "no"})).status == 400
 
 
-async def test_new_phone_connection_replaces_old(pub, remote, phone_client):
-    did, key = add_device(remote)
-    ws1 = await connect_phone(phone_client)
-    ws2 = await connect_phone(phone_client)
-    msg = await ws1.receive(timeout=2)
-    assert ws1.closed or msg.type.name in ("CLOSE", "CLOSED")
-    task = asyncio.create_task(phone_acker(ws2, {"ok": True, "result": "started"}))
-    assert (await (await send_cmd(pub, did, key, "ask")).json())["ok"] is True
-    await task
-    await ws2.close()
-    await asyncio.sleep(0.05)
-    assert not remote.phone.online
+async def test_registration_survives_restart(remote, phone_client):
+    from glasses_remote.app import Remote
+    await register_phone(phone_client, remote_on=False)
+    r2 = Remote(remote.cfg)
+    assert r2.phone_store.fid == FID and r2.phone.remote_on is False
+    assert not r2.enabled()
+    await r2.fcm.close()
 
 
-async def test_phone_heartbeat(remote, phone_client):
-    """Il servizio manda i ping: un telefono che risponde resta, uno muto cade (review, punto 1)."""
-    remote.phone.heartbeat_s = 0.2
-    # risponde ai ping (come OkHttp) senza mandare nulla di suo
-    ws = await phone_client.ws_connect("/phone", headers={"Authorization": f"Bearer {TOKEN}"},
-                                       autoping=True)
-    reader = asyncio.create_task(ws.receive())
-    await asyncio.sleep(0.8)
-    assert remote.phone.online
-    reader.cancel()
-    await ws.close()
-    await asyncio.sleep(0.05)
-    # non risponde ai ping: fuori dopo heartbeat + heartbeat/2
-    ws = await connect_phone(phone_client)  # autoping=False
-    await asyncio.sleep(0.05)
-    assert remote.phone.online
-    await asyncio.sleep(0.6)
-    assert not remote.phone.online
-    await ws.close()
-
-
-async def test_alert_on_bad_signature(pub, remote, phone_client):
+async def test_alert_on_bad_signature(pub, remote, phone_client, fake_fcm):
     did, _ = add_device(remote)
-    ws = await connect_phone(phone_client)
+    await register_phone(phone_client)
+    sim = PhoneSim(phone_client, fake_fcm)
     await send_cmd(pub, did, bytes(32), "status")
-    alert = await recv_t(ws, "alert")
-    assert alert == {"t": "alert", "kind": "bad_sig", "n": 1}
-    await ws.close()
+    await sim.wait()
+    [msg] = fake_fcm.messages
+    assert msg["android"]["priority"] == "normal"
+    assert msg["android"]["collapse_key"] == "alert_bad_sig"
+    d = msg["data"]
+    assert d["t"] == "alert" and d["kind"] == "bad_sig" and d["n"] == "1"
+    assert d["sig"] == fcm.push_sig(fcm.push_key(TOKEN), "alert", "bad_sig", d["id"], d["exp"])
+    # al massimo uno per tipo ogni 5 minuti
+    await send_cmd(pub, did, bytes(32), "status")
+    await asyncio.sleep(0.1)
+    assert len(fake_fcm.messages) == 1
+
+
+async def test_phone_test_button(remote, phone_client, fake_fcm):
+    assert await (await phone_post(phone_client, "/phone/test")).json() == {"ok": False,
+                                                                            "err": "no_phone"}
+    await register_phone(phone_client)
+    sim = PhoneSim(phone_client, fake_fcm)
+    assert await (await phone_post(phone_client, "/phone/test")).json() == {"ok": True}
+    await sim.wait()
+    await asyncio.sleep(0.05)
+    d = fake_fcm.messages[0]["data"]
+    assert d["t"] == "test" and "cmd" not in d
+    assert d["sig"] == fcm.push_sig(fcm.push_key(TOKEN), "test", "", d["id"], d["exp"])
+    assert sim.keep == [False]  # la prova non accende nulla
 
 
 # ---- abbinamento end to end ---------------------------------------------------------
@@ -391,19 +524,28 @@ async def test_pair_start_closed(pub):
     assert r.status == 403 and await r.json() == {"err": "closed"}
 
 
-async def test_pairing_end_to_end(pub, remote, phone_client):
-    ws = await connect_phone(phone_client)
-    await ws.send_json({"t": "pair_window", "open": True})
-    await asyncio.sleep(0.05)
+async def test_pairing_end_to_end(pub, remote, phone_client, fake_fcm):
+    await register_phone(phone_client)
+    sim = PhoneSim(phone_client, fake_fcm)
+    assert (await phone_post(phone_client, "/phone/pair/window", {"open": True})).status == 200
+    assert (await phone_client.get("/phone/pair/pending", headers=PHONE_AUTH)).status == 204
     h = public_headers()
     r = await pub.post("/api/pair/start", data=b"{}", headers={**h, "User-Agent": "RBD"})
     assert r.status == 200
     start = await r.json()
     assert set(start) == {"pair_id", "poll_secret", "code", "ttl_s"} and start["ttl_s"] == 120
-    req = await recv_t(ws, "pair_request")
+    # notifica FCM: solo l'id, niente codice, IP o browser
+    await sim.wait()
+    msg = fake_fcm.messages[0]
+    assert msg["android"]["priority"] == "high"
+    d = msg["data"]
+    assert d["t"] == "pair" and d["id"] == d["pair_id"] == start["pair_id"]
+    assert set(d) == {"t", "v", "id", "pair_id", "exp", "sig"}
+    assert d["sig"] == fcm.push_sig(fcm.push_key(TOKEN), "pair", "", d["id"], d["exp"])
+    # i dettagli il telefono li scarica in tailnet
+    req = await (await phone_client.get("/phone/pair/pending", headers=PHONE_AUTH)).json()
     assert req["code"] == start["code"] and req["pair_id"] == start["pair_id"]
-    assert req["ua"] == "RBD" and req["ip"] == "203.0.113.7"
-    assert "poll_secret" not in req
+    assert req["ua"] == "RBD" and req["ip"] == "203.0.113.7" and "poll_secret" not in req
     # una sola richiesta in sospeso
     r = await pub.post("/api/pair/start", data=b"{}", headers=public_headers("203.0.113.8"))
     assert r.status == 409
@@ -412,10 +554,11 @@ async def test_pairing_end_to_end(pub, remote, phone_client):
     assert await r.json() == {"status": "pending"}
     bad = json.dumps({"pair_id": start["pair_id"], "poll_secret": "x" * 22}).encode()
     assert (await pub.post("/api/pair/poll", data=bad, headers=h)).status == 401
-    await ws.send_json({"t": "pair_approve", "pair_id": start["pair_id"], "name": "Ray-Ban Display"})
-    devices = await recv_t(ws, "devices")
-    assert [d["name"] for d in devices["list"]] == ["Ray-Ban Display"]
-    assert "key" not in devices["list"][0]
+    r = await phone_post(phone_client, "/phone/pair/approve",
+                         {"pair_id": start["pair_id"], "name": "Ray-Ban Display"})
+    res = await r.json()
+    assert res["ok"] is True and [d["name"] for d in res["list"]] == ["Ray-Ban Display"]
+    assert "key" not in res["list"][0]
     got = await (await pub.post("/api/pair/poll", data=poll, headers=h)).json()
     assert got["status"] == "approved"
     assert await (await pub.post("/api/pair/poll", data=poll, headers=h)).json() == {"status": "expired"}
@@ -425,58 +568,54 @@ async def test_pairing_end_to_end(pub, remote, phone_client):
     assert (await send_cmd(pub, got["device_id"], key, "status")).status == 200
     # finestra chiusa dopo l'abbinamento
     assert (await pub.post("/api/pair/start", data=b"{}", headers=h)).status == 403
-    # revoca dal telefono
-    await ws.send_json({"t": "revoke", "device_id": got["device_id"]})
-    assert (await recv_t(ws, "devices"))["list"] == []
+    # dispositivi e revoca dal telefono
+    lst = await (await phone_client.get("/phone/devices", headers=PHONE_AUTH)).json()
+    assert [d["device_id"] for d in lst["list"]] == [got["device_id"]]
+    r = await phone_post(phone_client, "/phone/devices/revoke", {"device_id": got["device_id"]})
+    assert (await r.json())["list"] == []
     assert (await send_cmd(pub, got["device_id"], key, "status")).status == 401
-    await ws.close()
 
 
-async def test_pair_start_needs_phone_and_pending_resent(pub, remote, phone_client):
-    ws = await connect_phone(phone_client)
-    await ws.send_json({"t": "pair_window", "open": True})
+async def test_pairing_works_without_fcm_registration(pub, remote, phone_client, fake_fcm):
+    """Senza FID la notifica non parte, ma la richiesta si vede da /phone/pair/pending."""
+    await phone_post(phone_client, "/phone/pair/window", {"open": True})
+    r = await pub.post("/api/pair/start", data=b"{}", headers=public_headers())
+    assert r.status == 200
     await asyncio.sleep(0.05)
-    start = await (await pub.post("/api/pair/start", data=b"{}", headers=public_headers())).json()
-    await recv_t(ws, "pair_request")
-    await ws.close()
-    await asyncio.sleep(0.05)
-    # telefono assente: niente nuovi abbinamenti
-    r = await pub.post("/api/pair/start", data=b"{}", headers=public_headers("203.0.113.9"))
-    assert r.status == 403
-    # il telefono torna: la richiesta in sospeso gli viene rimandata
-    ws = await connect_phone(phone_client)
-    req = await recv_t(ws, "pair_request")
-    assert req["pair_id"] == start["pair_id"] and req["code"] == start["code"]
-    await ws.close()
+    assert fake_fcm.messages == []
+    req = await (await phone_client.get("/phone/pair/pending", headers=PHONE_AUTH)).json()
+    assert req["code"] == (await r.json())["code"]
+
+
+async def test_pair_window_close(pub, phone_client):
+    await phone_post(phone_client, "/phone/pair/window", {"open": True})
+    await phone_post(phone_client, "/phone/pair/window", {"open": False})
+    assert (await pub.post("/api/pair/start", data=b"{}", headers=public_headers())).status == 403
 
 
 async def test_pair_start_limits(pub, remote, phone_client):
-    ws = await connect_phone(phone_client)
-    await ws.send_json({"t": "pair_window", "open": True})
-    await asyncio.sleep(0.05)
+    await phone_post(phone_client, "/phone/pair/window", {"open": True})
     codes = []
     for _ in range(4):
         r = await pub.post("/api/pair/start", data=b"{}", headers=public_headers())
         codes.append(r.status)
         if r.status == 200:
-            await ws.send_json({"t": "pair_deny", "pair_id": (await r.json())["pair_id"]})
-            await asyncio.sleep(0.05)
+            d = await phone_post(phone_client, "/phone/pair/deny",
+                                 {"pair_id": (await r.json())["pair_id"]})
+            assert await d.json() == {"ok": True}
     assert codes == [200, 200, 200, 429]
-    await ws.close()
 
 
 async def test_pair_denied(pub, remote, phone_client):
-    ws = await connect_phone(phone_client)
-    await ws.send_json({"t": "pair_window", "open": True})
-    await asyncio.sleep(0.05)
+    await phone_post(phone_client, "/phone/pair/window", {"open": True})
     start = await (await pub.post("/api/pair/start", data=b"{}", headers=public_headers())).json()
-    await ws.send_json({"t": "pair_deny", "pair_id": start["pair_id"]})
-    await asyncio.sleep(0.05)
+    await phone_post(phone_client, "/phone/pair/deny", {"pair_id": start["pair_id"]})
     poll = json.dumps({"pair_id": start["pair_id"], "poll_secret": start["poll_secret"]}).encode()
     assert await (await pub.post("/api/pair/poll", data=poll, headers=public_headers())).json() \
         == {"status": "denied"}
     assert remote.store.list_devices() == []
-    await ws.close()
+    r = await phone_post(phone_client, "/phone/pair/approve", {"pair_id": start["pair_id"]})
+    assert (await r.json())["ok"] is False
 
 
 def test_token_in_conftest_is_long_enough():

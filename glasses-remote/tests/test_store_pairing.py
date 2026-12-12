@@ -106,3 +106,23 @@ def test_pairing_deny_and_expire(tmp_path, clock):
     clock.advance(1000)
     p.prune()
     assert p.poll(r2.pair_id, r2.poll_secret) is None
+
+
+def test_phone_store(tmp_path, capsys):
+    import stat as st
+    from glasses_remote.store import PhoneStore
+    d = str(tmp_path / "data")
+    p = PhoneStore(d)
+    assert p.fid is None and p.remote_on is True
+    assert p.register("F" * 22, "0.6.1-glasses", None) is True
+    assert p.register("F" * 22, "0.6.1-glasses", False) is False
+    assert st.S_IMODE(os.stat(p.path).st_mode) == 0o600
+    other = PhoneStore(d)
+    assert other.fid == "F" * 22 and other.remote_on is False
+    # cancellazione solo se il FID è ancora quello
+    assert p.forget("G" * 22) is False and p.fid == "F" * 22
+    assert cli.main(["--data", d, "list"]) == 0
+    assert "telefono: registrato" in capsys.readouterr().out
+    assert p.forget("F" * 22) is True and other.fid is None
+    assert cli.main(["--data", d, "list"]) == 0
+    assert "nessuna registrazione FCM" in capsys.readouterr().out
