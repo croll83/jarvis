@@ -80,12 +80,16 @@ class JarvisConfig(private val context: Context) : ControllerConfig {
 
     /** device_id Wear di default: MAC 12-hex valido derivato dal telefono (ultimo digit +1).
      *  (l'orchestrator valida il formato MAC, quindi niente suffissi tipo "W".) */
-    private fun defaultWearId(): String {
-        val base = deviceId
-        val last = base.lastOrNull()?.digitToIntOrNull(16) ?: return base
-        val newLast = ((last + 1) % 16).toString(16).uppercase(Locale.ROOT)
-        return base.dropLast(1) + newLast
-    }
+    private fun defaultWearId(): String = siblingId(deviceId, 1)
+
+    /**
+     * device_id degli occhiali Meta (build "glasses"): un device separato lato orchestrator,
+     * come il watch, da configurare in dashboard con forced_user_id. Default = device_id
+     * telefono con l'ultimo digit +2 (il watch usa +1: i tre id restano distinti).
+     */
+    var glassesDeviceId: String
+        get() = prefs.getString(KEY_GLASSES_ID, "")?.takeIf { it.isNotBlank() } ?: siblingId(deviceId, 2)
+        set(v) = prefs.edit().putString(KEY_GLASSES_ID, normalizeId(v)).apply()
 
     /**
      * Sessione live sul watch: parlato su USAGE_MEDIA (banda piena) invece dello stream
@@ -123,12 +127,20 @@ class JarvisConfig(private val context: Context) : ControllerConfig {
         const val MODE_AUTO = "auto"
         const val MODE_CUSTOM = "custom"
 
+        /** [base] con l'ultimo digit esadecimale + [offset] (mod 16); [base] se non finisce in hex. */
+        fun siblingId(base: String, offset: Int): String {
+            val last = base.lastOrNull()?.digitToIntOrNull(16) ?: return base
+            val newLast = ((last + offset) % 16).toString(16).uppercase(Locale.ROOT)
+            return base.dropLast(1) + newLast
+        }
+
         private const val KEY_URL = "url"
         private const val KEY_TOKEN = "token"
         private const val KEY_TTL = "ttl_ms"
         private const val KEY_ID_MODE = "device_id_mode"
         private const val KEY_CUSTOM_ID = "custom_device_id"
         private const val KEY_WEAR_ID = "wear_device_id"
+        private const val KEY_GLASSES_ID = "glasses_device_id"
         private const val KEY_GEN_ID = "gen_device_id"
         private const val KEY_WATCH_LIVE_MEDIA = "watch_live_media_usage"
         private const val KEY_WATCH_LIVE_24K = "watch_live_24k"
