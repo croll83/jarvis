@@ -1,0 +1,38 @@
+# glasses-remote su CT 100. Le porte sono pubblicate SOLO su 127.0.0.1:
+# - 5011 la raggiunge cloudflared (tunnel esistente, hostname dedicato);
+# - 5012 la espone alla tailnet `tailscale serve --bg --tcp 5012 tcp://127.0.0.1:5012`.
+services:
+  glasses-remote:
+    build: .
+    image: glasses-remote:latest
+    container_name: glasses_remote
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATA_DIR: /app/data
+      BIND_ADDR: 0.0.0.0
+    ports:
+      - "127.0.0.1:5011:5011"
+      - "127.0.0.1:5012:5012"
+    volumes:
+      - ./data:/app/data
+    user: "10011:10011"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 128m
+    pids_limit: 64
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, urllib.request as u; u.urlopen(u.Request('http://127.0.0.1:5011/', headers={'Host': os.environ['PUBLIC_HOST']}), timeout=3)"]
+      interval: 60s
+      timeout: 5s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
