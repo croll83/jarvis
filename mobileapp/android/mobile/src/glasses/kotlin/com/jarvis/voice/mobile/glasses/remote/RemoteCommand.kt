@@ -3,6 +3,7 @@ package com.jarvis.voice.mobile.glasses.remote
 import com.jarvis.voice.glasses.GlassesLinkState
 import org.json.JSONArray
 import org.json.JSONObject
+import java.security.MessageDigest
 
 /**
  * Protocollo del canale telefono <-> glasses-remote (TELECOMANDO.md, sezione 3.3): comandi
@@ -78,20 +79,23 @@ data class RemoteState(
 /**
  * Filtro dei `cmd` in arrivo: id già visti (ultimi [capacity]) scartati senza risposta, comandi
  * scaduti o sconosciuti rifiutati con un ack. Un comando arrivato tardi non deve mai accendere il
- * microfono: `exp` è l'orario del servizio + 10 s.
+ * microfono: `exp` è l'orario del servizio + 4 s, il servizio aspetta l'ack 5 s e poi manda
+ * `cancel` ([cancel]); [stillValid] ricontrolla entrambe le cose al momento dell'esecuzione.
+ * Si assume l'orologio del telefono allineato a quello del server entro circa 1 s (NTP).
  */
 class RemoteCommandGate(
     private val clock: () -> Long,
     private val capacity: Int = 64,
 ) {
     sealed interface Verdict {
-        data class Accept(val id: String, val cmd: RemoteCmd) : Verdict
+        data class Accept(val id: String, val cmd: RemoteCmd, val exp: Long) : Verdict
         data class Reject(val id: String, val reason: String) : Verdict
         /** Senza id valido o già visto: nessuna risposta. */
         data object Drop : Verdict
     }
 
     private val seen = LinkedHashSet<String>()
+    private val cancelled = LinkedHashSet<String>()
 
     @Synchronized
     fun check(msg: JSONObject): Verdict {
@@ -104,13 +108,25 @@ class RemoteCommandGate(
         // Scaduto, oppure troppo nel futuro (orologio del servizio sballato): mai eseguire
         if (exp <= now || exp > now + MAX_FUTURE_MS) return Verdict.Reject(id, RemoteReason.EXPIRED)
         val cmd = RemoteCmd.of(msg.optString("cmd", "")) ?: return Verdict.Reject(id, RemoteReason.UNKNOWN_CMD)
-        return Verdict.Accept(id, cmd)
+        return Verdict.Accept(id, cmd, exp)
     }
+
+    /** `cancel` del servizio: l'ack non è arrivato in tempo, la lente ha già detto "non risponde". */
+    @Synchronized
+    fun cancel(id: String) {
+        if (id.isEmpty() || id.length > MAX_ID_LEN) return
+        cancelled.add(id)
+        while (cancelled.size > capacity) cancelled.remove(cancelled.first())
+    }
+
+    /** Da chiamare subito prima di eseguire: non annullato e non ancora scaduto. */
+    @Synchronized
+    fun stillValid(id: String, exp: Long): Boolean = id !in cancelled && exp > clock()
 
     companion object {
         const val MAX_ID_LEN = 64
-        /** Il servizio manda exp = ora + 10 s: oltre un minuto l'orologio di uno dei due è sbagliato. */
-        const val MAX_FUTURE_MS = 60_000L
+        /** Il servizio manda exp = ora + 4 s: oltre 15 s l'orologio di uno dei due è sbagliato. */
+        const val MAX_FUTURE_MS = 15_000L
     }
 }
 
@@ -134,6 +150,23 @@ data class PairRequest(val pairId: String, val code: String, val ua: String, val
         }
 
         private const val MAX_TEXT = 200
+    }
+}
+
+/**
+ * Codice di abbinamento scritto da Marco (letto sulla lente) contro quello della richiesta. Il
+ * telefono non mostra il codice: chi occupa la richiesta con il proprio browser non viene
+ * approvato per distrazione, perché Marco non può scrivere un codice che sulla lente non c'è.
+ */
+object PairCode {
+    /** Codici sbagliati dopo cui la richiesta si nega da sola. */
+    const val MAX_WRONG = 2
+
+    fun normalize(typed: String): String = typed.filter { it.isDigit() }.take(6)
+
+    fun matches(typed: String, code: String): Boolean {
+        val t = normalize(typed)
+        return t.length == 6 && MessageDigest.isEqual(t.toByteArray(), code.toByteArray())
     }
 }
 

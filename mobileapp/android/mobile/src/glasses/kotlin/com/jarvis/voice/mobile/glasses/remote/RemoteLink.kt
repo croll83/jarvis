@@ -21,11 +21,16 @@ import java.util.concurrent.TimeUnit
  *
  *  - all'apertura manda `hello` e l'ultimo stato;
  *  - lo stato si manda a ogni cambio, al più uno al secondo ([STATE_MIN_INTERVAL_MS]);
- *  - caduta o rifiuto: nuovo tentativo con attesa crescente ([Backoff], 1-30 s); token rifiutato
- *    (401/403): ogni [AUTH_RETRY_MS];
+ *  - caduta di una connessione rimasta su almeno [STABLE_MS]: nuovo tentativo subito; altrimenti
+ *    attesa crescente ([Backoff], 1-30 s); token rifiutato (401/403): ogni [AUTH_RETRY_MS];
+ *  - [wake]: i timer (delay delle coroutine, ping di OkHttp) si fermano mentre la CPU dorme, a
+ *    schermo spento in tasca. Per i primi [AWAKE_ATTEMPTS] tentativi si chiede un wakelock breve
+ *    che copre l'attesa e la connessione, così la riconnessione avviene davvero;
  *  - [kick] (rete predefinita cambiata) ritenta subito se non è collegata; una connessione aperta
  *    resta (tra due IP tailnet la TCP sopravvive ai cambi Wi-Fi/LTE);
- *  - keepalive: ping WebSocket del client OkHttp ([client], vedi [defaultClient]).
+ *  - keepalive: lo decide il servizio (ping ogni 60 s, pong di OkHttp automatico: il pacchetto
+ *    in arrivo sveglia il telefono). Il ping di OkHttp ([defaultClient]) serve solo a scoprire
+ *    dal telefono un servizio sparito.
  *
  * Nessuna dipendenza Android oltre a Log: si prova con MockWebServer.
  */
@@ -37,6 +42,9 @@ class RemoteLink(
     private val backoff: Backoff = Backoff(),
     private val authRetryMs: Long = AUTH_RETRY_MS,
     private val clock: () -> Long = System::currentTimeMillis,
+    /** Wakelock parziale per al massimo i millisecondi dati (no-op nei test). */
+    private val wake: (Long) -> Unit = {},
+    private val stableMs: Long = STABLE_MS,
 ) {
     enum class Status { OFF, CONNECTING, CONNECTED, WAITING, AUTH_FAILED }
 
@@ -67,6 +75,8 @@ class RemoteLink(
     private var pendingState: String? = null
     private var sentState: String? = null
     private var sentStateAt = 0L
+    /** Apertura della connessione attuale (0 = non aperta). */
+    private var openedAt = 0L
 
     private val _status = MutableStateFlow(Status.OFF)
     val status: StateFlow<Status> = _status.asStateFlow()
@@ -121,6 +131,7 @@ class RemoteLink(
     private fun connectLocked() {
         val ep = endpoint ?: return
         val gen = ++generation
+        openedAt = 0L
         _status.value = Status.CONNECTING
         val req = try {
             Request.Builder().url(ep.url).header("Authorization", "Bearer ${ep.token}").build()
@@ -145,9 +156,13 @@ class RemoteLink(
     }
 
     private fun scheduleRetryLocked(auth: Boolean) {
+        val n = attempt
         val wait = if (auth) authRetryMs else backoff.delayFor(attempt++)
         _status.value = if (auth) Status.AUTH_FAILED else Status.WAITING
         Log.i(TAG, "telecomando: nuovo tentativo tra $wait ms")
+        // Token rifiutato: si aspetta di rado, niente wakelock. Server giù a lungo: dopo i primi
+        // tentativi si lascia dormire il telefono (ci pensano kick e il risveglio successivo).
+        if (!auth && n < AWAKE_ATTEMPTS) wake(wait + CONNECT_GRACE_MS)
         retryJob?.cancel()
         retryJob = scope.launch {
             delay(wait)
@@ -187,8 +202,17 @@ class RemoteLink(
             stateJob = null
             sentState = null
             Log.w(TAG, "telecomando scollegato: $why")
+            val wasStable = openedAt > 0 && clock() - openedAt >= stableMs
+            openedAt = 0L
             if (endpoint == null) {
                 _status.value = Status.OFF
+                return
+            }
+            if (wasStable) {
+                // Era su da un po': caduta di rete o riavvio del servizio. Subito, sveglio.
+                attempt = 0
+                wake(CONNECT_GRACE_MS)
+                connectLocked()
                 return
             }
             scheduleRetryLocked(auth = code == 401 || code == 403)
@@ -203,6 +227,7 @@ class RemoteLink(
                     return
                 }
                 attempt = 0
+                openedAt = clock()
                 _status.value = Status.CONNECTED
                 webSocket.send(RemoteMsg.hello(app).toString())
                 // Lo stato va subito: il servizio deve sapere com'è il telefono adesso
@@ -240,8 +265,17 @@ class RemoteLink(
         const val STATE_MIN_INTERVAL_MS = 1_000L
         /** Token rifiutato: si riprova di rado (il token si corregge dalle impostazioni, che ricollegano). */
         const val AUTH_RETRY_MS = 5 * 60_000L
-        /** Ping ogni 90 s: circa 40 risvegli della radio all'ora; il servizio dà il telefono per assente dopo 200 s. */
+        /**
+         * Ping del telefono ogni 90 s di CPU sveglia: solo per accorgersi di un servizio sparito.
+         * La presenza del telefono la decide il servizio con i suoi ping (60 s, pong entro 30 s).
+         */
         const val PING_INTERVAL_S = 90L
+        /** Connessione rimasta su almeno tanto: alla caduta si ritenta subito, senza attesa. */
+        const val STABLE_MS = 30_000L
+        /** Tentativi coperti da un wakelock (attese 1+2+4+8+16 s, circa 30 s in tutto). */
+        const val AWAKE_ATTEMPTS = 5
+        /** Margine del wakelock oltre l'attesa: connessione TCP e upgrade WebSocket. */
+        const val CONNECT_GRACE_MS = 10_000L
 
         fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
             .pingInterval(PING_INTERVAL_S, TimeUnit.SECONDS)

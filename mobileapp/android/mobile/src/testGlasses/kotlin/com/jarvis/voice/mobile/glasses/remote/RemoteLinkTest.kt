@@ -224,4 +224,53 @@ class RemoteLinkTest {
         assertEquals(listOf(1_000L, 2_000L, 4_000L, 8_000L, 16_000L, 30_000L, 30_000L), (0..6).map(b::delayFor))
         assertEquals(30_000L, b.delayFor(1_000))
     }
+
+    @Test fun `caduta di una connessione stabile, subito e con il wakelock`() {
+        val wakes = java.util.Collections.synchronizedList(mutableListOf<Long>())
+        // attesa lunga: se non ritentasse subito il test scadrebbe
+        val l = RemoteLink(client, scope, "x", { }, RemoteLink.Backoff(30_000, 30_000), wake = { wakes += it }, stableMs = 100)
+        try {
+            val first = accept()
+            l.configure(endpoint())
+            first.next()
+            Thread.sleep(250)
+            val second = accept()
+            first.ws!!.close(1001, "riavvio")
+            assertEquals("hello", second.next().getString("t"))
+            assertEquals(listOf(RemoteLink.CONNECT_GRACE_MS), wakes.toList())
+        } finally {
+            l.stop()
+        }
+    }
+
+    @Test fun `caduta subito dopo l apertura, attesa crescente con il wakelock`() {
+        val wakes = java.util.Collections.synchronizedList(mutableListOf<Long>())
+        val l = RemoteLink(client, scope, "x", { }, RemoteLink.Backoff(50, 200), wake = { wakes += it }, stableMs = 60_000)
+        try {
+            val first = accept()
+            l.configure(endpoint())
+            first.next()
+            val second = accept()
+            first.ws!!.close(1001, "via")
+            assertEquals("hello", second.next().getString("t"))
+            assertEquals(listOf(50L + RemoteLink.CONNECT_GRACE_MS), wakes.toList())
+        } finally {
+            l.stop()
+        }
+    }
+
+    @Test fun `token rifiutato senza wakelock`() {
+        server.enqueue(MockResponse().setResponseCode(401))
+        val wakes = java.util.Collections.synchronizedList(mutableListOf<Long>())
+        val l = RemoteLink(client, scope, "x", { }, RemoteLink.Backoff(50, 200), authRetryMs = 60_000, wake = { wakes += it })
+        try {
+            l.configure(endpoint())
+            val until = System.currentTimeMillis() + 3_000
+            while (l.status.value != RemoteLink.Status.AUTH_FAILED && System.currentTimeMillis() < until) Thread.sleep(10)
+            assertEquals(RemoteLink.Status.AUTH_FAILED, l.status.value)
+            assertTrue(wakes.isEmpty())
+        } finally {
+            l.stop()
+        }
+    }
 }

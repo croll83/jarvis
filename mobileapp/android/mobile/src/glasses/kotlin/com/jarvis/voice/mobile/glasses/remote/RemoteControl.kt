@@ -42,15 +42,19 @@ import org.json.JSONObject
  *  - i `cmd` passano da [RemoteDispatcher] e finiscono in [GlassesLink.start] o
  *    [GlassesLink.closeFromLens], come dalla notifica;
  *  - abbinamento: la richiesta arriva come notifica ad alta importanza, si approva in
- *    [PairApproveActivity] con l'impronta;
- *  - avvisi del servizio (firme sbagliate, tentativi di abbinamento) come notifiche.
+ *    [PairApproveActivity] scrivendo il codice della lente e con l'impronta;
+ *  - avvisi del servizio (firme sbagliate, tentativi di abbinamento): una sola notifica
+ *    silenziosa di riepilogo, aggiornata finché resta visibile.
  */
 object RemoteControl {
     private const val TAG = "RemoteControl"
     private const val WAKE_MS = 15_000L
+    private const val LINK_WAKE_MAX_MS = 60_000L
 
     private const val CHANNEL_PAIR = "jarvis_remote_pair"
     private const val CHANNEL_INFO = "jarvis_remote"
+    /** Avvisi del servizio: importanza bassa, nessun suono (chi conosce l'hostname non fa squillare il telefono). */
+    private const val CHANNEL_ALERT = "jarvis_remote_alerts"
     private const val NOTIF_PAIR = 7101
     private const val NOTIF_ALERT = 7102
     private const val NOTIF_REARM = 7103
@@ -64,6 +68,11 @@ object RemoteControl {
     @Volatile private var dispatcher: RemoteDispatcher? = null
     private var netCallback: ConnectivityManager.NetworkCallback? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private var linkWakeLock: PowerManager.WakeLock? = null
+
+    /** Totali degli avvisi mostrati nella notifica di riepilogo (si azzerano quando sparisce). */
+    private val alertTotals = linkedMapOf<String, Int>()
+    private var alertsSince = 0L
 
     private val _status = MutableStateFlow(RemoteLink.Status.OFF)
     /** Collegamento con glasses-remote (OFF anche con il service spento). */
@@ -109,7 +118,7 @@ object RemoteControl {
             ack = { msg -> if (link?.send(msg) != true) Log.w(TAG, "ack non inviato: collegamento caduto") },
         )
         dispatcher = d
-        val l = RemoteLink(RemoteLink.defaultClient(), s, appVersion(), ::onMessage)
+        val l = RemoteLink(RemoteLink.defaultClient(), s, appVersion(), ::onMessage, wake = ::wakeLink)
         link = l
         s.launch { l.status.collect { _status.value = it } }
         s.launch { stateFlow().distinctUntilChanged().collect { l.setState(it.toJson()) } }
@@ -126,6 +135,7 @@ object RemoteControl {
         scope = null
         _status.value = RemoteLink.Status.OFF
         wakeLock?.let { if (it.isHeld) it.release() }
+        linkWakeLock?.let { if (it.isHeld) it.release() }
     }
 
     /** Token, URL o interruttore cambiati dalle impostazioni: ricollega con i valori nuovi. */
@@ -188,6 +198,7 @@ object RemoteControl {
     private fun onMessage(msg: JSONObject) {
         when (msg.optString("t")) {
             "cmd" -> dispatcher?.onCmd(msg)
+            "cancel" -> dispatcher?.onCancel(msg)
             "pair_request" -> PairRequest.parse(msg)?.let(::onPairRequest) ?: Log.w(TAG, "pair_request non valido")
             "devices" -> _devices.value = PairedDevice.parseList(msg)
             "alert" -> onAlert(msg.optString("kind"), msg.optInt("n", 1))
@@ -204,13 +215,14 @@ object RemoteControl {
             Intent(appCtx, PairApproveActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
+        // Il codice non compare sul telefono: Marco scrive quello che vede sulla lente
         val n = NotificationCompat.Builder(appCtx, CHANNEL_PAIR)
             .setSmallIcon(R.drawable.ic_glasses)
-            .setContentTitle("Abbina occhiali, codice ${req.code}")
-            .setContentText("Confronta il codice con quello sulla lente, poi approva con l'impronta.")
+            .setContentTitle("Richiesta di abbinamento occhiali")
+            .setContentText("Da ${req.ip.ifEmpty { "?" }}. Se sei tu, apri e scrivi il codice che vedi sulla lente.")
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
-            // Codice nascosto sulla schermata di blocco: si approva comunque solo da sbloccati
+            // IP nascosto sulla schermata di blocco: si approva comunque solo da sbloccati
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setContentIntent(pi)
             .setAutoCancel(true)
@@ -223,24 +235,44 @@ object RemoteControl {
     }
 
     private fun onAlert(kind: String, n: Int) {
-        val text = when (kind) {
-            "bad_sig" -> "$n richieste con firma non valida"
-            "pair_attempt" -> "$n tentativi di abbinamento"
-            "ip_blocked" -> "$n indirizzi bloccati per troppi errori"
-            else -> "avviso: $kind ($n)"
-        }
         Log.w(TAG, "avviso del servizio: $kind $n")
+        if (n <= 0) return
         ensureChannels()
+        val text = synchronized(alertTotals) {
+            // Notifica già chiusa da Marco: si riparte da zero
+            if (!alertShown()) {
+                alertTotals.clear()
+                alertsSince = System.currentTimeMillis()
+            }
+            alertTotals[kind] = (alertTotals[kind] ?: 0) + n.coerceAtMost(1_000_000)
+            alertTotals.entries.joinToString(", ") { (k, v) -> alertText(k, v) }
+        }
+        val since = java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT).format(java.util.Date(alertsSince))
         notify(
             NOTIF_ALERT,
-            NotificationCompat.Builder(appCtx, CHANNEL_INFO)
+            NotificationCompat.Builder(appCtx, CHANNEL_ALERT)
                 .setSmallIcon(R.drawable.ic_glasses)
-                .setContentTitle("Telecomando occhiali")
+                .setContentTitle("Telecomando occhiali: avvisi dalle $since")
                 .setContentText(text)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .setOnlyAlertOnce(true)
                 .setAutoCancel(true)
                 .build(),
         )
     }
+
+    private fun alertText(kind: String, n: Int): String = when (kind) {
+        "bad_sig" -> "$n richieste con firma non valida"
+        "pair_attempt" -> "$n tentativi di abbinamento"
+        "ip_blocked" -> "$n indirizzi bloccati per troppi errori"
+        else -> "$kind: $n"
+    }
+
+    private fun alertShown(): Boolean = runCatching {
+        (appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
+            .activeNotifications.any { it.id == NOTIF_ALERT }
+    }.getOrDefault(false)
 
     // ── microfono del foreground service ────────────────────────────────────
 
@@ -265,7 +297,7 @@ object RemoteControl {
             NotificationCompat.Builder(appCtx, CHANNEL_INFO)
                 .setSmallIcon(R.drawable.ic_glasses)
                 .setContentTitle("Jarvis: tocca per riattivare il microfono")
-                .setContentText("Android ha riavviato Jarvis senza microfono: occhiali e telecomando non possono ascoltare.")
+                .setContentText("Android ha avviato o fermato Jarvis senza microfono: occhiali e telecomando non ascoltano finché non apri l'app.")
                 .setContentIntent(pi)
                 .setAutoCancel(true)
                 .build(),
@@ -313,6 +345,14 @@ object RemoteControl {
         wl.acquire(WAKE_MS)
     }
 
+    /** Wakelock della riconnessione ([RemoteLink]): separato da quello dei comandi. */
+    private fun wakeLink(ms: Long) {
+        val wl = linkWakeLock ?: (appCtx.getSystemService(Context.POWER_SERVICE) as PowerManager)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "jarvis:remote-link")
+            .also { it.setReferenceCounted(false); linkWakeLock = it }
+        wl.acquire(ms.coerceIn(1_000L, LINK_WAKE_MAX_MS))
+    }
+
     private fun registerNetwork() {
         val cm = appCtx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         val cb = object : ConnectivityManager.NetworkCallback() {
@@ -343,6 +383,9 @@ object RemoteControl {
         )
         nm.createNotificationChannel(
             NotificationChannel(CHANNEL_INFO, "Telecomando occhiali", NotificationManager.IMPORTANCE_DEFAULT)
+        )
+        nm.createNotificationChannel(
+            NotificationChannel(CHANNEL_ALERT, "Avvisi del telecomando", NotificationManager.IMPORTANCE_LOW)
         )
     }
 

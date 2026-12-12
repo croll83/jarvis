@@ -153,7 +153,7 @@ fun RemoteSettingsSection(resumeTick: Int) {
             onClick = {
                 note = if (RemoteControl.openPairWindow()) {
                     "Abbinamento aperto per 5 minuti: apri Jarvis sugli occhiali e premi \"Abbina\". " +
-                        "Qui arriverà il codice da confrontare."
+                        "Poi scrivi qui il codice che vedi sulla lente."
                 } else {
                     "Telecomando non collegato: abbinamento non aperto."
                 }
@@ -164,8 +164,8 @@ fun RemoteSettingsSection(resumeTick: Int) {
     pending?.let { req ->
         CheckCard(
             state = CheckState.INFO,
-            title = "Richiesta di abbinamento, codice ${req.code}",
-            detail = "Confronta il codice con quello sulla lente.",
+            title = "Richiesta di abbinamento da ${req.ip.ifEmpty { "?" }}",
+            detail = "Apri e scrivi il codice che vedi sulla lente. Nessun codice sulla lente: nega.",
         ) {
             OutlinedButton(onClick = {
                 ctx.startActivity(Intent(ctx, PairApproveActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))

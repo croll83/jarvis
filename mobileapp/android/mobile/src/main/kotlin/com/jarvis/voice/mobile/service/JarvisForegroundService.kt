@@ -65,6 +65,10 @@ class JarvisForegroundService : LifecycleService() {
         if (!started) {
             // Solo build "glasses": nessun tipo accettato (riavvio da background senza
             // BLUETOOTH_CONNECT). Meglio fermo che un ciclo di crash; riparte all'apertura dell'app.
+            // Notifica "tocca per riattivare" comunque, altrimenti il telecomando resta offline
+            // senza dirlo. NB: dopo startForegroundService Android segnala lo stesso il mancato
+            // startForeground; RemoteBootReceiver evita il caso controllando BLUETOOTH_CONNECT.
+            GlassesBridgeProvider.bridge.onMicArmed(this, false)
             stopSelf()
             return
         }
