@@ -33,7 +33,7 @@ Un solo processo aiohttp, due porte:
 | `glasses_remote/phone.py` | WebSocket del telefono: stato, comandi con attesa dell'ack, abbinamento, dispositivi, avvisi |
 | `glasses_remote/store.py` | `data/devices.json` (0600, scrittura atomica, lock condiviso con la CLI) |
 | `glasses_remote/cli.py` | `list`, `revoke`, `disable`, `enable` |
-| `web/` | la Web App (meno di 10 KB in tutto) |
+| `web/` | la Web App (meno di 12 KB in tutto) |
 
 ## Sicurezza in breve
 
@@ -41,19 +41,26 @@ Un solo processo aiohttp, due porte:
   e in `data/` sul server.
 - **Abbinamento.** Si apre dal telefono ("Abbina telecomando", finestra di 5 minuti).
   A finestra chiusa `pair/start` risponde sempre 403. Gli occhiali mostrano un codice
-  di 6 cifre, il telefono lo stesso: Marco li confronta e approva con l'impronta. La
-  chiave (256 bit) viene consegnata una sola volta e la finestra si chiude.
+  di 6 cifre che il telefono non mostra: Marco lo scrive sul telefono (due codici
+  sbagliati negano la richiesta) e approva con l'impronta. Così una richiesta altrui
+  che occupa il posto non si approva per distrazione. La chiave (256 bit) viene
+  consegnata una sola volta e la finestra si chiude.
 - **Ogni comando è firmato.** HMAC-SHA256 su
   `"jr1\nPOST\n/api/v1/cmd\n" + ts + "\n" + nonce + "\n" + hex(SHA-256(corpo))`, con
   orario entro 30 s e nonce di 16 byte mai visto. La chiave non viaggia più dopo
   l'abbinamento: Cloudflare vede solo firme monouso.
-- **Comandi chiusi:** `ask`, `live`, `stop`, `status`. Il telefono scarta i comandi
-  più vecchi di 10 s; nessuna coda.
+- **Comandi chiusi:** `ask`, `live`, `stop`, `status`. Un comando vale 4 s
+  sull'orologio del servizio (`exp`), il servizio aspetta l'ack 5 s e allo scadere
+  manda `cancel`: un comando che la lente ha dato per fallito non accende mai il
+  microfono. Nessuna coda. Si assume l'orologio di telefono e server allineato entro
+  1 s (NTP); il telefono rifiuta un `exp` più avanti di 15 s.
 - **Limiti** (per IP, IPv6 per /64): 20 richieste al minuto su `pair/start` e `cmd`,
   40 al minuto su `pair/poll` (la pagina interroga ogni 2 s), 3 `pair/start` all'ora
   e 10 in tutto, contati solo a finestra aperta. Dopo 5 errori di autenticazione in
-  10 minuti l'IP è bloccato per un'ora, poi 2, 4, fino a 24 ore. Per dispositivo: un
-  `ask`/`live`/`stop` ogni 2 s, uno `status` al secondo. Nessun blocco per
+  10 minuti l'IP è bloccato per un'ora, poi 2, 4, fino a 24 ore. Una firma valida con
+  l'orario fuori finestra (orologio degli occhiali sfasato) non conta come errore.
+  Per dispositivo: un `ask`/`live` ogni 2 s, uno `status` al secondo; `stop` passa
+  sempre, anche a telecomando spento. Nessun blocco per
   dispositivo, così nessuno può bloccare Marco mandando firme sbagliate col suo id.
 - **Avvisi** sul telefono per errori di firma, tentativi di abbinamento e IP bloccati,
   al massimo uno per tipo ogni 5 minuti.
@@ -145,17 +152,21 @@ Le chiavi non vengono mai stampate. Il log di accesso riporta l'IP reale
 
 Intestazioni `X-JR-Device` (22 caratteri base64url), `X-JR-Ts` (millisecondi epoch),
 `X-JR-Nonce` (16 byte, base64url), `X-JR-Sig` (base64url senza padding), corpo
-`{"cmd":"ask"}`. Controlli in quest'ordine: limite per IP, dispositivo, orario, firma
-(a tempo costante), nonce, telecomando acceso, limite per dispositivo. Ogni errore di
-autenticazione risponde 401 `{"err":"auth"}` senza dettagli; la pagina ricava lo
-scarto d'orologio dall'intestazione `Date` e riprova una volta.
+`{"cmd":"ask"}`. Controlli in quest'ordine: limite per IP, dispositivo, firma (a tempo
+costante), orario, nonce, poi (tranne `stop`) telecomando acceso e limite per
+dispositivo. Ogni errore di autenticazione risponde 401 `{"err":"auth"}` senza
+dettagli e conta per il blocco dell'IP; la pagina allora dimentica la chiave e mostra
+"Abbina". Solo con una firma valida e l'orario fuori dai 30 s (o precedente all'avvio
+del servizio, perché la cache dei nonce riparte vuota) la risposta è 401
+`{"err":"ts","now":<ms>}`, che non conta: la pagina corregge lo scarto, lo ricorda in
+`localStorage` e riprova una volta. Lo scarto si ricava anche dall'intestazione `Date`.
 
 ```json
 {"ok":true,"result":"started","state":{"phone":"online","mic":"armed","glasses":"connected","audio":"glasses","mode":"turn"}}
 {"ok":false,"reason":"phone_offline","state":{"phone":"offline"}}
 ```
 
-`reason`: `phone_offline`, `phone_timeout` (nessun ack in 4 s), `mic_not_armed`,
+`reason`: `phone_offline`, `phone_timeout` (nessun ack in 5 s), `mic_not_armed`,
 `glasses_disconnected`, `busy`, `disabled`, `rate`, `expired` (il telefono ha
 scartato un comando scaduto), `phone_error` (motivo sconosciuto dal telefono).
 `status` non arriva al telefono: il servizio risponde con l'ultimo stato ricevuto.
@@ -173,7 +184,8 @@ scartato un comando scaduto), `phone_error` (motivo sconosciuto dal telefono).
 |:-|:-|
 | telefono -> servizio | `{"t":"hello","v":1,"app":"0.6.0-glasses"}` |
 | telefono -> servizio | `{"t":"state","mic":"armed\|not_armed","glasses":"connected\|disconnected\|unknown","audio":"glasses\|phone","mode":"idle\|turn\|live","remote_on":true}` |
-| servizio -> telefono | `{"t":"cmd","id":"<nonce>","cmd":"ask\|live\|stop","exp":<ms epoch, ora+10 s>}` |
+| servizio -> telefono | `{"t":"cmd","id":"<nonce>","cmd":"ask\|live\|stop","exp":<ms epoch, ora+4 s>}` |
+| servizio -> telefono | `{"t":"cancel","id":"<nonce>"}` (ack non arrivato in 5 s: il telefono scarta il comando se non è ancora partito, lo chiude se l'ha appena avviato) |
 | telefono -> servizio | `{"t":"ack","id","ok":true,"result":"started\|stopped"}` o `{"t":"ack","id","ok":false,"reason":"..."}` |
 | telefono -> servizio | `{"t":"pair_window","open":true}` (5 minuti; `false` la chiude) |
 | servizio -> telefono | `{"t":"pair_request","pair_id","code","ua","ip","exp"}` |
@@ -182,8 +194,11 @@ scartato un comando scaduto), `phone_error` (motivo sconosciuto dal telefono).
 | servizio -> telefono | `{"t":"devices","list":[{"device_id","name","created","last_used"}]}` (anche dopo `pair_approve` e `revoke`) |
 | servizio -> telefono | `{"t":"alert","kind":"bad_sig\|pair_attempt\|ip_blocked","n":3}` |
 
-Una sola connessione valida: una nuova chiude la vecchia (codice 4000). Il servizio
-risponde ai ping del client e considera il telefono assente dopo 200 s senza frame.
+Una sola connessione valida: una nuova chiude la vecchia (codice 4000). Il keepalive
+lo decide il servizio: ping ogni 60 s e telefono assente se il pong non arriva entro
+30 s. I pacchetti in arrivo svegliano il telefono e OkHttp risponde al ping da solo,
+mentre i timer del telefono si fermano quando la CPU dorme. Un errore interno su un
+messaggio viene registrato nel log e non chiude il canale.
 Senza telefono collegato `pair/start` risponde 403 anche a finestra aperta; una
 richiesta ancora in sospeso viene rimandata al `hello` successivo (buco di rete
 durante l'abbinamento).

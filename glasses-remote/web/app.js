@@ -1,6 +1,7 @@
 'use strict';
 // Telecomando Jarvis per Meta Ray-Ban Display. Firma: vedi glasses_remote/auth.py.
 var DEV_KEY = 'jr.dev';
+var SKEW_KEY = 'jr.skew';
 var enc = new TextEncoder();
 
 function b64u(buf) {
@@ -42,6 +43,23 @@ function $(id) { return document.getElementById(id); }
 function say(t) { $('status').textContent = t; }
 function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
 
+// scarto d'orologio col servizio, ricordato tra un'apertura e l'altra
+function setSkew(v) {
+  if (!isFinite(v)) return;
+  skew = Math.round(v);
+  try { localStorage.setItem(SKEW_KEY, String(skew)); } catch (e) { /* storage pieno */ }
+}
+function loadSkew() {
+  var v = Number(localStorage.getItem(SKEW_KEY));
+  skew = isFinite(v) ? v : 0;
+}
+// chiave rifiutata (revocata): si dimentica, altrimenti ogni apertura conta per il blocco dell'IP
+function forgetKey() {
+  try { localStorage.removeItem(DEV_KEY); } catch (e) { /* niente */ }
+  dev = null;
+  needPair = true;
+}
+
 function describe(s) {
   if (!s || s.phone !== 'online') return 'Telefono non pronto';
   var t = s.mode === 'turn' ? 'Turno in corso' : s.mode === 'live' ? 'Live in corso' : 'Pronto';
@@ -72,11 +90,15 @@ async function post(path, body, headers) {
   try {
     var res = await fetch(path, { method: 'POST', headers: h, body: body, signal: ctl.signal,
       cache: 'no-store', credentials: 'omit' });
-    var d = Date.parse(res.headers.get('Date') || '');
+    var t1 = Date.now(), d = Date.parse(res.headers.get('Date') || '');
     // Date ha la risoluzione del secondo: se ne prende il centro
-    if (!isNaN(d)) skew = d + 500 - (t0 + Date.now()) / 2;
+    if (!isNaN(d)) setSkew(d + 500 - (t0 + t1) / 2);
     var data = null;
     try { data = await res.json(); } catch (e) { /* non JSON */ }
+    // 401 "ts": firma buona ma orario fuori finestra; "now" = ora del servizio
+    if (res.status === 401 && data && data.err === 'ts' && typeof data.now === 'number') {
+      setSkew(data.now - (t0 + t1) / 2);
+    }
     return { status: res.status, data: data };
   } finally { clearTimeout(to); }
 }
@@ -88,13 +110,18 @@ async function sendCmd(cmd, retried) {
   var sig = await signCmd(dev.key, ts, nonce, body);
   var r = await post('/api/v1/cmd', body,
     { 'X-JR-Device': dev.id, 'X-JR-Ts': ts, 'X-JR-Nonce': nonce, 'X-JR-Sig': sig });
-  // dopo un 401 si riprova una volta, con l'orario corretto dall'intestazione Date
-  if (r.status === 401 && !retried) return sendCmd(cmd, true);
-  if (r.status === 401) { needPair = true; render(); }
+  if (r.status === 401) {
+    var tsErr = r.data && r.data.err === 'ts';
+    // orologio: un solo nuovo tentativo con lo scarto corretto
+    if (tsErr && !retried) return sendCmd(cmd, true);
+    if (!tsErr) forgetKey();
+    render();
+  }
   return r;
 }
 
 function failText(r) {
+  if (r.status === 401 && r.data && r.data.err === 'ts') return 'Orologio non allineato, riprova';
   if (r.status === 401) return 'Chiave non valida: abbina di nuovo';
   if (r.status === 429) return 'Troppe richieste, aspetta un momento';
   return 'Errore ' + r.status;
@@ -160,7 +187,7 @@ async function pair() {
     var p = r.data;
     code.textContent = p.code.slice(0, 3) + ' ' + p.code.slice(3);
     code.hidden = false;
-    say('Confronta il codice sul telefono e approva');
+    say('Scrivi questo codice sul telefono e approva');
     var end = Date.now() + (p.ttl_s + 5) * 1000;
     while (Date.now() < end) {
       await sleep(2000);
@@ -197,6 +224,7 @@ async function init() {
     if (document.hidden) clearTimeout(timer);
     else refresh().then(schedule);
   });
+  try { loadSkew(); } catch (e) { skew = 0; }
   try { await loadDev(); } catch (e) { dev = null; }
   render();
   if (!dev) { say('Non abbinato: premi Abbina'); return; }

@@ -125,8 +125,11 @@ class Remote:
     pairing: Pairing = field(init=False)
     phone: PhoneHub = field(init=False)
     static: dict[str, tuple[bytes, str]] = field(init=False)
+    # ts più vecchi dell'avvio rifiutati: la cache dei nonce riparte vuota a ogni avvio
+    started_ms: int = field(init=False)
 
     def __post_init__(self) -> None:
+        self.started_ms = _wall_ms()
         self.store = Store(self.cfg.data_dir)
         self.guard = IpGuard(api_per_min=self.cfg.ip_rate_per_min)
         self.nonces = NonceCache()
@@ -291,10 +294,15 @@ async def cmd_handler(request: web.Request) -> web.Response:
     dev = r.store.get_device(device_id)
     if dev is None or not dev.get("key"):
         return await _auth_failed(r, ip)
-    if not auth.ts_ok(ts, _wall_ms()):
-        return await _auth_failed(r, ip)
     if not auth.verify_sig(auth.b64u_dec(dev["key"]), ts, nonce, body, sig):
         return await _auth_failed(r, ip)
+    # Firma valida ma orario fuori finestra: orologio degli occhiali sfasato, oppure una
+    # richiesta registrata. Non conta verso il blocco dell'IP (altrimenti Marco si blocca
+    # da solo con l'orologio sballato); la risposta porta l'ora del servizio per correggere.
+    # Prima dell'avvio del processo la cache dei nonce non esisteva: quei ts non valgono.
+    now = _wall_ms()
+    if not auth.ts_ok(ts, now) or int(ts) < r.started_ms:
+        return web.json_response({"err": "ts", "now": now}, status=401)
     if not r.nonces.check_and_add(device_id, nonce):
         return await _auth_failed(r, ip)
     # firma valida: da qui in poi la richiesta è di un dispositivo abbinato
@@ -303,6 +311,13 @@ async def cmd_handler(request: web.Request) -> web.Response:
             or data.get("cmd") not in COMMANDS):
         return jerr(400, "bad_request")
     cmd = data["cmd"]
+    # Stop passa sempre (spegnere il microfono non è mai un rischio): niente interruttore,
+    # niente limite per dispositivo, come fa il telefono
+    if cmd == "stop":
+        log.info("comando stop da %s", ip)
+        ack = await r.phone.command(cmd, nonce)
+        ack["state"] = r.phone.public_state()
+        return web.json_response(ack)
     # 6: telecomando acceso
     if not r.enabled():
         return web.json_response({"ok": False, "reason": "disabled",
