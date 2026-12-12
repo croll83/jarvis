@@ -32,12 +32,18 @@ Sia `jarvis-release.keystore` che `keystore.properties` sono già in `.gitignore
 ## 2. Genera le APK di release firmate
 
 ```bash
-./gradlew :mobile:assembleRelease :wear:assembleRelease
+./gradlew :mobile:assembleStandardRelease :wear:assembleRelease
 ```
 
 Output:
-- Telefono: `mobile/build/outputs/apk/release/mobile-release.apk`
+- Telefono: `mobile/build/outputs/apk/standard/release/mobile-standard-release.apk`
 - Watch:    `wear/build/outputs/apk/release/wear-release.apk`
+
+Il telefono ha due flavor: `standard` (l'app di sempre, per qualsiasi telefono) e
+`glasses` (in più gli occhiali Meta, vedi `GLASSES.md`). Per la build occhiali:
+`./gradlew :mobile:assembleGlassesRelease`, output
+`mobile/build/outputs/apk/glasses/release/mobile-glasses-release.apk`. Stesso
+`applicationId` e stessa firma: si installa al posto della standard, non accanto.
 
 (La release usa R8: minify + shrink risorse + strip dei log verbosi. `Log.w`/`Log.e`
 restano per la diagnostica.)
@@ -56,7 +62,7 @@ Dalla release in poi gli aggiornamenti si installano sopra senza disinstallare
 
 **Telefono** (via USB o Wi-Fi debug):
 ```bash
-adb install -r mobile/build/outputs/apk/release/mobile-release.apk
+adb install -r mobile/build/outputs/apk/standard/release/mobile-standard-release.apk
 ```
 
 **Watch** (Galaxy Watch via Wi-Fi debug — abilita Opzioni sviluppatore + Debug ADB

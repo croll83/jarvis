@@ -9,6 +9,7 @@ Progetto Gradle multi-modulo. Apri `mobileapp/android/` in Android Studio (Ladyb
 | `:shared` | Costanti protocollo, `AudioFormat`, `HeadState`, path Data Layer, `MicRecorder`/`TtsPlayer` (riusati da mobile e wear). |
 | `:mobile` | Telefono: client standalone **+** relay per lo watch **+** widget home. Possiede la WS, il token, Opus decode, il TTL. |
 | `:wear`   | Galaxy Watch: testa robot animata + mic, stateless, parla col telefono via Data Layer. Include la Tile. |
+| `:glasses` | Occhiali Meta Ray-Ban Display via DAT 1.1.1 (registrazione, sessione, lente). Solo nel flavor `glasses` di `:mobile`: vedi `GLASSES.md`. |
 
 ## Componenti chiave (`:mobile`)
 
@@ -35,8 +36,9 @@ Progetto Gradle multi-modulo. Apri `mobileapp/android/` in Android Studio (Ladyb
 Android Studio genera il Gradle wrapper all'import (o `gradle wrapper`). Poi:
 
 ```bash
-./gradlew :mobile:assembleDebug     # APK telefono
-./gradlew :wear:assembleDebug       # APK watch
+./gradlew :mobile:assembleStandardDebug   # APK telefono (build di sempre)
+./gradlew :mobile:assembleGlassesDebug    # APK telefono con gli occhiali Meta (GLASSES.md)
+./gradlew :wear:assembleDebug             # APK watch
 ```
 
 ## Setup runtime

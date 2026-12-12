@@ -5,6 +5,11 @@
 # sovrascrivono gli asset (--clobber): la release è "l'ultima build
 # di quella versione". Per una release nuova bumpa versionName/-Code.
 #
+# Telefono: build "standard" (asset jarvis-mobile-v<ver>.apk, come prima dei
+# flavor) e, in più, build "glasses" per gli occhiali Meta (asset
+# jarvis-mobile-glasses-v<ver>.apk). La glasses si builda DOPO la
+# pubblicazione delle standard e un suo errore non le blocca.
+#
 # Setup una tantum (repo Settings → Secrets and variables → Actions):
 #   KEYSTORE_B64      → base64 del keystore:  base64 -i jarvis-release.keystore | pbcopy
 #   KEYSTORE_PASSWORD → password (storePassword = keyPassword, alias "jarvis")
@@ -70,7 +75,7 @@ jobs:
           EOF
 
       - name: Build APK firmate
-        run: ./gradlew --no-daemon :mobile:assembleRelease :wear:assembleRelease
+        run: ./gradlew --no-daemon :mobile:assembleStandardRelease :wear:assembleRelease
 
       - name: Crea/aggiorna release
         env:
@@ -79,7 +84,7 @@ jobs:
           VERSION=$(grep -oP 'versionName\s*=\s*"\K[^"]+' mobile/build.gradle.kts)
           VCODE=$(grep -oP 'versionCode\s*=\s*\K\d+' mobile/build.gradle.kts)
           TAG="mobile-v${VERSION}"
-          cp mobile/build/outputs/apk/release/mobile-release.apk "jarvis-mobile-v${VERSION}.apk"
+          cp mobile/build/outputs/apk/standard/release/mobile-standard-release.apk "jarvis-mobile-v${VERSION}.apk"
           cp wear/build/outputs/apk/release/wear-release.apk "jarvis-wear-v${VERSION}.apk"
           if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
@@ -91,3 +96,18 @@ jobs:
           fi
           gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
             "jarvis-mobile-v${VERSION}.apk" "jarvis-wear-v${VERSION}.apk"
+
+      - name: Build APK occhiali (flavor glasses)
+        id: glasses
+        continue-on-error: true
+        run: ./gradlew --no-daemon :mobile:assembleGlassesRelease
+
+      - name: Allega APK occhiali
+        if: steps.glasses.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=$(grep -oP 'versionName\s*=\s*"\K[^"]+' mobile/build.gradle.kts)
+          TAG="mobile-v${VERSION}"
+          cp mobile/build/outputs/apk/glasses/release/mobile-glasses-release.apk "jarvis-mobile-glasses-v${VERSION}.apk"
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "jarvis-mobile-glasses-v${VERSION}.apk"
