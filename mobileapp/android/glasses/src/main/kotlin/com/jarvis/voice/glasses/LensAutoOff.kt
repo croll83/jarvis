@@ -14,6 +14,8 @@ package com.jarvis.voice.glasses
  *    l'ultima card ("Rispondo", "Ti ascolto") non sarebbe più vera.
  *  - [dismiss] ("Chiudi", turno passato al telefono, prova della lente): spenta subito e niente
  *    riaccensione fino al prossimo ingresso dell'utente ([arm]).
+ *  - [hide] (swipe laterale sugli occhiali): spenta subito, si riaccende alla novità successiva;
+ *    [extend] (scorrimento della card) fa ripartire il tempo.
  *
  * Solo la decisione: aprire, rimuovere il display o chiudere la sessione tocca a chi la usa.
  * Nessun tipo DAT né Android: testabile in JVM con un orologio finto.
@@ -42,6 +44,9 @@ class LensAutoOff(
     private var contentAt: Long? = null
     private var contentBusy = false
     private var dismissed = false
+    /** Chiave nascosta da [hide]: la stessa novità non riaccende, una diversa sì. */
+    private var hiddenKey: Any? = null
+    private var hidden = false
 
     /**
      * Stato corrente da mostrare: [card] null = niente da mostrare, [busy] = turno o live in corso,
@@ -65,6 +70,9 @@ class LensAutoOff(
             content = card
             return false
         }
+        if (hidden && key == hiddenKey) return false
+        hidden = false
+        hiddenKey = null
         content = card
         contentKey = key
         contentAt = clock()
@@ -76,13 +84,40 @@ class LensAutoOff(
     @Synchronized
     fun arm() {
         dismissed = false
+        hidden = false
+        hiddenKey = null
     }
 
     /** Spenta subito e niente riaccensione fino al prossimo [arm]. */
     @Synchronized
     fun dismiss() {
         dismissed = true
+        hidden = false
+        hiddenKey = null
         clear()
+    }
+
+    /**
+     * Comando "nascondi" degli occhiali (swipe laterale): spenta subito, ma a differenza di
+     * [dismiss] la novità successiva (chiave diversa) la riaccende. Niente da mostrare = no-op.
+     */
+    @Synchronized
+    fun hide() {
+        if (contentAt == null) return
+        hiddenKey = contentKey
+        hidden = true
+        clear()
+    }
+
+    /**
+     * Chi legge sta scorrendo la card (Nav su e giù): il tempo riparte da adesso, senza cambiare
+     * la card. false = niente da mostrare.
+     */
+    @Synchronized
+    fun extend(): Boolean {
+        if (contentAt == null) return false
+        contentAt = clock()
+        return true
     }
 
     /** Istante in cui la lente va spenta; null = niente da mostrare. */

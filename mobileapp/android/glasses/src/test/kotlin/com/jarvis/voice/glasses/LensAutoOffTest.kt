@@ -154,4 +154,34 @@ class LensAutoOffTest {
         assertTrue(8 in LensAutoOff.AFTER_TURN_CHOICES_S)
         assertTrue(15 in LensAutoOff.QUIET_CHOICES_S)
     }
+
+    @Test fun hide_offNow_nextNoveltyRelights() {
+        assertTrue(off.update(live("ciao"), busy = true, key = "ciao"))
+        off.hide()
+        assertNull(off.current())
+        // Stessa frase (la card si aggiorna per lo stato): resta spenta
+        assertFalse(off.update(LensStatus.card(HeadState.SPEAKING, true, "ciao"), busy = true, key = "ciao"))
+        assertNull(off.current())
+        // Frase nuova: si riaccende
+        assertTrue(off.update(live("altro"), busy = true, key = "altro"))
+        assertEquals(live("altro"), off.current())
+    }
+
+    @Test fun hide_thenArm_sameKeyCountsAgain() {
+        assertTrue(off.update(answer, busy = false))
+        off.hide()
+        off.arm()
+        assertTrue(off.update(answer, busy = false))
+    }
+
+    @Test fun extend_restartsTheTime() {
+        assertFalse(off.extend())
+        assertTrue(off.update(answer, busy = false))
+        now += 7_000
+        assertTrue(off.extend())
+        now += 7_000
+        assertEquals(answer, off.current())
+        now += 1_001
+        assertNull(off.current())
+    }
 }

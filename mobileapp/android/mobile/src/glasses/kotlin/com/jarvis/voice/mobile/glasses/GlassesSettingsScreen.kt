@@ -37,6 +37,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.jarvis.voice.glasses.GlassesSdk
 import com.jarvis.voice.glasses.GlassesSession
+import com.jarvis.voice.glasses.InputsStatus
 import com.jarvis.voice.glasses.LensAutoOff
 import com.jarvis.voice.glasses.Registration
 import com.jarvis.voice.mobile.core.JarvisRuntime
@@ -53,6 +54,9 @@ fun GlassesSettingsScreen(resumeTick: Int, onWizard: () -> Unit, onClose: () -> 
     val devices by GlassesSdk.devices.collectAsState()
     val lens by GlassesLink.session.status.collectAsState()
     val lensError by GlassesLink.session.error.collectAsState()
+    val inputs by GlassesLink.session.inputs.collectAsState()
+    val inputsError by GlassesLink.session.inputsError.collectAsState()
+    var controls by remember { mutableStateOf(prefs.glassesControls) }
     var glassesId by remember(resumeTick) { mutableStateOf(config.glassesDeviceId) }
     var idSaved by remember { mutableStateOf(false) }
     var tileMode by remember { mutableStateOf(prefs.tileMode) }
@@ -127,6 +131,37 @@ fun GlassesSettingsScreen(resumeTick: Int, onWizard: () -> Unit, onClose: () -> 
                     "come il tap sul volto"
                 },
                 onSelect = { tileMode = m; prefs.tileMode = m },
+            )
+        }
+
+        SectionTitle("Comandi degli occhiali")
+        Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Usa i comandi degli occhiali", color = JarvisColors.textPrimary, fontSize = 14.sp)
+                Text(
+                    "Mentre la lente di Jarvis è accesa: tasto della fotocamera = guarda (in live chiede a Jarvis di " +
+                        "guardare, a riposo apre una live che guarda); doppio tocco o pinch = azione della card (nel " +
+                        "turno come il tap sul volto, nella live la chiude, a riposo chiude la risposta); swipe su e giù " +
+                        "= scorre il testo lungo; swipe laterale = nasconde la card. Il tap singolo è degli occhiali: " +
+                        "mette in pausa e, nella live, spegne il microfono finché non tocchi di nuovo. Il tocco " +
+                        "prolungato chiude la live. Funzione Beta di Meta (Developer Mode).",
+                    color = JarvisColors.textMuted, fontSize = 12.sp,
+                )
+                Text(
+                    "Stato: " + when (inputs) {
+                        InputsStatus.ACTIVE -> "attivi"
+                        InputsStatus.ACTIVATING -> "in attivazione"
+                        InputsStatus.FAILED -> inputsError ?: "non disponibili"
+                        InputsStatus.OFF -> if (controls) "si attivano con la lente" else "spenti"
+                    },
+                    color = if (inputs == InputsStatus.FAILED) JarvisColors.red else JarvisColors.textMuted,
+                    fontSize = 12.sp,
+                )
+            }
+            Switch(
+                checked = controls,
+                onCheckedChange = { controls = it; GlassesLink.setGlassesControls(it) },
+                modifier = Modifier.padding(start = 12.dp),
             )
         }
 

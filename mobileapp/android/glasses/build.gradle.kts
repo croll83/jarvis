@@ -44,7 +44,11 @@ dependencies {
     implementation(libs.mwdat.core)
     implementation(libs.mwdat.display)
     implementation(libs.mwdat.camera)
+    // Inputs (Beta, solo canali development e beta: Developer Mode va bene): touchpad, Neural Band,
+    // tasto di cattura come eventi Nav, Select, Capture
+    implementation(libs.mwdat.inputs)
 
-    // Test JVM della logica pura (card della lente, versioni, spegnimento della lente, attesa del collegamento)
+    // Test JVM della logica pura (card della lente, versioni, spegnimento della lente, attesa del
+    // collegamento, comandi degli occhiali)
     testImplementation(libs.junit)
 }
