@@ -64,6 +64,26 @@ object LensStatus {
         }
     }
 
+    /**
+     * Cosa mostrare sulla lente (vedi [LensAutoOff]): null = niente, la lente si spegne. A riposo
+     * c'è solo la risposta finale [answer] (del turno, o l'ultima frase della live appena chiusa);
+     * il vecchio "Pronto" non si mostra più, perché una lente accesa senza motivo consuma batteria.
+     */
+    fun content(
+        state: HeadState,
+        live: Boolean,
+        line: String? = null,
+        lineFromUser: Boolean = false,
+        error: String? = null,
+        answer: String? = null,
+    ): LensCard? {
+        if (!live && state == HeadState.IDLE) {
+            val a = answer?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            return LensCard("Jarvis", clip(a), icon = LensIcon.CHECK)
+        }
+        return card(state, live, line, lineFromUser, error)
+    }
+
     /** Card di prova dell'onboarding ("Prova la lente"). */
     fun welcome(): LensCard = LensCard(
         "Jarvis",

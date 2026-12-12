@@ -1,0 +1,115 @@
+package com.jarvis.voice.glasses
+
+/**
+ * Spegnimento automatico della lente. Fase 0, T2 e T2b (12/12/2026): con una sessione display
+ * aperta la lente NON si oscura e non si spegne mai da sola (la documentazione diceva 20 s e
+ * 25 s), resta accesa a tempo indeterminato e consuma batteria. Quindi la spegne Jarvis: la lente
+ * è accesa solo quando c'è qualcosa da mostrare.
+ *  - Turno o live in corso ([update] con busy): accesa finché arrivano novità (una card diversa
+ *    dalla precedente: stato, frase del transcript); dopo [Config.quietMs] senza novità si spegne
+ *    e si riaccende alla novità successiva.
+ *  - A riposo: la risposta finale (o un errore) resta visibile [Config.afterTurnMs], poi si spegne.
+ *    Se a riposo non c'è niente da mostrare (card null) dopo un contenuto del turno, si spegne subito:
+ *    l'ultima card ("Rispondo", "Ti ascolto") non sarebbe più vera.
+ *  - [dismiss] ("Chiudi", turno passato al telefono, prova della lente): spenta subito e niente
+ *    riaccensione fino al prossimo ingresso dell'utente ([arm]).
+ *
+ * Solo la decisione: aprire, rimuovere il display o chiudere la sessione tocca a chi la usa.
+ * Nessun tipo DAT né Android: testabile in JVM con un orologio finto.
+ */
+class LensAutoOff(
+    private val config: () -> Config,
+    private val clock: () -> Long,
+) {
+    data class Config(
+        /** Quanto resta visibile la risposta finale dopo il ritorno a riposo. */
+        val afterTurnMs: Long = DEFAULT_AFTER_TURN_MS,
+        /** Turno o live: dopo quanto tempo senza novità la lente si spegne. */
+        val quietMs: Long = DEFAULT_QUIET_MS,
+    ) {
+        companion object {
+            /** Da secondi salvati nelle preferenze; valori fuori intervallo tornano al default. */
+            fun ofSeconds(afterTurnS: Int, quietS: Int) = Config(
+                afterTurnMs = (if (afterTurnS in AFTER_TURN_RANGE_S) afterTurnS * 1_000L else DEFAULT_AFTER_TURN_MS),
+                quietMs = (if (quietS in QUIET_RANGE_S) quietS * 1_000L else DEFAULT_QUIET_MS),
+            )
+        }
+    }
+
+    private var content: LensCard? = null
+    private var contentAt: Long? = null
+    private var contentBusy = false
+    private var dismissed = false
+
+    /**
+     * Stato corrente da mostrare: [card] null = niente da mostrare, [busy] = turno o live in corso.
+     * true = novità (la lente va accesa o aggiornata).
+     */
+    @Synchronized
+    fun update(card: LensCard?, busy: Boolean): Boolean {
+        if (dismissed) {
+            clear()
+            return false
+        }
+        if (card == null) {
+            // A riposo senza risposta: l'ultima card del turno non vale più. Una risposta o un
+            // errore già a riposo restano invece per il loro tempo.
+            if (contentBusy || busy) clear()
+            return false
+        }
+        if (card == content && contentAt != null) return false
+        content = card
+        contentAt = clock()
+        contentBusy = busy
+        return true
+    }
+
+    /** Ingresso dell'utente (turno, live, tile): le card tornano a contare dopo un [dismiss]. */
+    @Synchronized
+    fun arm() {
+        dismissed = false
+    }
+
+    /** Spenta subito e niente riaccensione fino al prossimo [arm]. */
+    @Synchronized
+    fun dismiss() {
+        dismissed = true
+        clear()
+    }
+
+    /** Istante in cui la lente va spenta; null = niente da mostrare. */
+    @Synchronized
+    fun offAt(): Long? {
+        val at = contentAt ?: return null
+        val c = config()
+        return at + if (contentBusy) c.quietMs else c.afterTurnMs
+    }
+
+    /** Card da tenere sulla lente adesso; null = lente spenta. */
+    @Synchronized
+    fun current(now: Long = clock()): LensCard? {
+        val off = offAt() ?: return null
+        return if (now < off) content else null
+    }
+
+    private fun clear() {
+        content = null
+        contentAt = null
+        contentBusy = false
+    }
+
+    companion object {
+        const val DEFAULT_AFTER_TURN_MS = 8_000L
+        const val DEFAULT_QUIET_MS = 15_000L
+
+        val AFTER_TURN_RANGE_S = 3..60
+        val QUIET_RANGE_S = 5..300
+
+        /** Scelte proposte nelle impostazioni, in secondi. */
+        val AFTER_TURN_CHOICES_S = listOf(5, 8, 12, 20)
+        val QUIET_CHOICES_S = listOf(10, 15, 30, 60)
+
+        /** Card di prova dell'onboarding: dopo questo tempo la lente si spegne anche senza risposta. */
+        const val TEST_CARD_MS = 20_000L
+    }
+}

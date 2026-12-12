@@ -37,7 +37,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.jarvis.voice.glasses.GlassesSdk
 import com.jarvis.voice.glasses.GlassesSession
-import com.jarvis.voice.glasses.LensWake
+import com.jarvis.voice.glasses.LensAutoOff
 import com.jarvis.voice.glasses.Registration
 import com.jarvis.voice.mobile.core.JarvisRuntime
 import com.jarvis.voice.mobile.ui.JarvisColors
@@ -57,7 +57,8 @@ fun GlassesSettingsScreen(resumeTick: Int, onWizard: () -> Unit, onClose: () -> 
     var idSaved by remember { mutableStateOf(false) }
     var tileMode by remember { mutableStateOf(prefs.tileMode) }
     var hfp by remember { mutableStateOf(prefs.hfpRoute) }
-    var wake by remember { mutableStateOf(prefs.lensWake) }
+    var afterTurnS by remember { mutableStateOf(prefs.lensAfterTurnS) }
+    var quietS by remember { mutableStateOf(prefs.lensQuietS) }
     var confirmUnregister by remember { mutableStateOf(false) }
 
     Column(
@@ -76,7 +77,8 @@ fun GlassesSettingsScreen(resumeTick: Int, onWizard: () -> Unit, onClose: () -> 
                     it.link.label()
             } ?: "Nessun occhiale visto dal DAT.") +
                 "\nLente: " + when (lens) {
-                    GlassesSession.Status.READY -> "aperta"
+                    GlassesSession.Status.READY -> "accesa"
+                    GlassesSession.Status.LENS_OFF -> "spenta, sessione aperta (si riaccende con una novità)"
                     GlassesSession.Status.FAILED -> lensError ?: "non disponibile"
                     GlassesSession.Status.PAUSED -> "in pausa"
                     GlassesSession.Status.RECONNECTING -> "riaggancio in corso"
@@ -128,6 +130,30 @@ fun GlassesSettingsScreen(resumeTick: Int, onWizard: () -> Unit, onClose: () -> 
             )
         }
 
+        SectionTitle("Spegnimento della lente")
+        Hint(
+            "La lente degli occhiali non si spegne da sola finché Jarvis la usa, e consuma batteria: la spegne " +
+                "Jarvis quando non c'è niente di nuovo da mostrare e la riaccende alla novità successiva."
+        )
+        Text("Risposta visibile a fine turno", color = JarvisColors.textPrimary, fontSize = 14.sp, modifier = Modifier.padding(top = 4.dp))
+        for (sec in LensAutoOff.AFTER_TURN_CHOICES_S) {
+            Choice(
+                selected = afterTurnS == sec,
+                title = "$sec secondi" + if (sec * 1_000L == LensAutoOff.DEFAULT_AFTER_TURN_MS) " (consigliato)" else "",
+                subtitle = "",
+                onSelect = { afterTurnS = sec; prefs.lensAfterTurnS = sec },
+            )
+        }
+        Text("Turno o live senza novità: spegni dopo", color = JarvisColors.textPrimary, fontSize = 14.sp, modifier = Modifier.padding(top = 8.dp))
+        for (sec in LensAutoOff.QUIET_CHOICES_S) {
+            Choice(
+                selected = quietS == sec,
+                title = "$sec secondi" + if (sec * 1_000L == LensAutoOff.DEFAULT_QUIET_MS) " (consigliato)" else "",
+                subtitle = "",
+                onSelect = { quietS = sec; prefs.lensQuietS = sec },
+            )
+        }
+
         SectionTitle("Sperimentale (prove della fase 0)", color = JarvisColors.gold)
         Hint("Valori di default finché le prove con gli occhiali veri non dicono come tararli.")
         Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -140,18 +166,6 @@ fun GlassesSettingsScreen(resumeTick: Int, onWizard: () -> Unit, onClose: () -> 
                 )
             }
             Switch(checked = hfp, onCheckedChange = { hfp = it; prefs.hfpRoute = it }, modifier = Modifier.padding(start = 12.dp))
-        }
-        Text("Lente sempre accesa", color = JarvisColors.textPrimary, fontSize = 14.sp, modifier = Modifier.padding(top = 8.dp))
-        for (w in LensWake.CHOICES) {
-            Choice(
-                selected = wake == w,
-                title = when (w) {
-                    LensWake.None -> "No (la lente si spegne dopo circa 25 s)"
-                    is LensWake.KeepAlive -> "Reinvia la card ogni ${w.seconds} s"
-                },
-                subtitle = "",
-                onSelect = { wake = w; prefs.lensWake = w },
-            )
         }
 
         Spacer(Modifier.height(20.dp))

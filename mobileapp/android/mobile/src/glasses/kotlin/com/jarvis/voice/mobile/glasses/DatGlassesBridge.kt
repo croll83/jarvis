@@ -160,13 +160,14 @@ object DatGlassesBridge : GlassesBridge {
 
     private fun lensLine(lens: GlassesSession.Status, error: String?, attached: Boolean): String = when {
         !attached -> "Occhiali in attesa del microfono (concedi il permesso)"
-        lens == GlassesSession.Status.READY -> "Lente collegata"
+        lens == GlassesSession.Status.READY -> "Lente accesa"
+        lens == GlassesSession.Status.LENS_OFF -> "Lente spenta: si riaccende alla prossima novità"
         lens == GlassesSession.Status.WAITING_DEVICE -> "Aspetto che gli occhiali si colleghino..."
         lens == GlassesSession.Status.OPENING -> "Apro la lente..."
         lens == GlassesSession.Status.PAUSED -> "Lente in pausa: tocca il touchpad per riprendere"
         lens == GlassesSession.Status.RECONNECTING -> "Riaggancio gli occhiali..."
         lens == GlassesSession.Status.FAILED -> error ?: "Lente non disponibile"
-        else -> "Lente chiusa: si apre a ogni richiesta"
+        else -> "Lente spenta: si accende quando c'è qualcosa da mostrare"
     }
 }
 
