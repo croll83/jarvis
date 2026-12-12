@@ -78,7 +78,7 @@ fun GlassesSettingsScreen(resumeTick: Int, onWizard: () -> Unit, onClose: () -> 
             } ?: "Nessun occhiale visto dal DAT.") +
                 "\nLente: " + when (lens) {
                     GlassesSession.Status.READY -> "accesa"
-                    GlassesSession.Status.LENS_OFF -> "spenta, sessione aperta (si riaccende con una novità)"
+                    GlassesSession.Status.LENS_OFF -> "spenta, sessione aperta per fotocamera o HFP (si riaccende con una novità)"
                     GlassesSession.Status.FAILED -> lensError ?: "non disponibile"
                     GlassesSession.Status.PAUSED -> "in pausa"
                     GlassesSession.Status.RECONNECTING -> "riaggancio in corso"
@@ -133,7 +133,8 @@ fun GlassesSettingsScreen(resumeTick: Int, onWizard: () -> Unit, onClose: () -> 
         SectionTitle("Spegnimento della lente")
         Hint(
             "La lente degli occhiali non si spegne da sola finché Jarvis la usa, e consuma batteria: la spegne " +
-                "Jarvis quando non c'è niente di nuovo da mostrare e la riaccende alla novità successiva."
+                "Jarvis quando non c'è niente di nuovo da mostrare (la sessione si chiude e gli occhiali tornano a " +
+                "Meta AI) e la riaccende alla novità successiva. Nella live è una novità solo una frase nuova."
         )
         Text("Risposta visibile a fine turno", color = JarvisColors.textPrimary, fontSize = 14.sp, modifier = Modifier.padding(top = 4.dp))
         for (sec in LensAutoOff.AFTER_TURN_CHOICES_S) {
