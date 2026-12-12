@@ -22,7 +22,10 @@ class RemoteDispatcherTest {
         override fun stop() { calls += "stop" }
     }
 
-    private val now = 50_000L
+    private var now = 50_000L
+    /** Thread principale finto: con [queueMain] i blocchi restano in coda fino a [drainMain]. */
+    private var queueMain = false
+    private val mainQueue = ArrayDeque<() -> Unit>()
     private val target = FakeTarget()
     private val acks = mutableListOf<JSONObject>()
     private val onMain = mutableListOf<String>()
@@ -30,10 +33,13 @@ class RemoteDispatcherTest {
     private val d = RemoteDispatcher(
         target = target,
         gate = RemoteCommandGate({ now }),
-        runOnMain = { onMain += "main"; it() },
+        runOnMain = { onMain += "main"; if (queueMain) mainQueue.addLast(it) else it() },
         wake = { wakes++ },
         ack = { acks += it },
+        clock = { now },
     )
+
+    private fun drainMain() { while (mainQueue.isNotEmpty()) mainQueue.removeFirst()() }
     private var n = 0
 
     private fun send(cmd: String, exp: Long = now + 10_000): JSONObject {
@@ -115,5 +121,40 @@ class RemoteDispatcherTest {
         d.onCmd(JSONObject(m.toString()))
         assertEquals(1, acks.size)
         assertEquals(listOf("start:ask"), target.calls)
+    }
+
+    @Test fun `annullato prima dell'esecuzione non parte`() {
+        queueMain = true
+        d.onCmd(JSONObject().put("t", "cmd").put("id", "c1").put("cmd", "ask").put("exp", now + 4_000))
+        d.onCancel(JSONObject().put("t", "cancel").put("id", "c1"))
+        drainMain()
+        assertFail(RemoteReason.EXPIRED, acks.single())
+        assertTrue(target.calls.isEmpty())
+    }
+
+    @Test fun `scaduto mentre aspettava il thread principale non parte`() {
+        queueMain = true
+        d.onCmd(JSONObject().put("t", "cmd").put("id", "c2").put("cmd", "live").put("exp", now + 4_000))
+        now += 4_000
+        drainMain()
+        assertFail(RemoteReason.EXPIRED, acks.single())
+        assertTrue(target.calls.isEmpty())
+    }
+
+    @Test fun `annullato dopo l'avvio si chiude`() {
+        assertEquals(true, send("ask").getBoolean("ok"))
+        d.onCancel(JSONObject().put("t", "cancel").put("id", "id1"))
+        assertEquals(listOf("start:ask", "stop"), target.calls)
+        // un secondo cancel, o quello di un altro comando, non tocca nulla
+        d.onCancel(JSONObject().put("t", "cancel").put("id", "id1"))
+        d.onCancel(JSONObject().put("t", "cancel").put("id", "altro"))
+        assertEquals(listOf("start:ask", "stop"), target.calls)
+    }
+
+    @Test fun `cancel di un comando rifiutato non chiude nulla`() {
+        target.isBusy = true
+        assertFail(RemoteReason.BUSY, send("ask"))
+        d.onCancel(JSONObject().put("t", "cancel").put("id", "id1"))
+        assertTrue(target.calls.isEmpty())
     }
 }

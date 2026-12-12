@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 11 e precedenti: le preferenze degli occhiali (token del telecomando, PHONE_TOKEN
+     di glasses-remote) non vanno nel backup. Vedi glasses_data_extraction_rules.xml. -->
+<full-backup-content>
+    <exclude domain="sharedpref" path="jarvis_glasses.xml" />
+</full-backup-content>

@@ -3,7 +3,9 @@ package com.jarvis.voice.mobile.glasses.remote
 import com.jarvis.voice.glasses.GlassesLinkState
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RemoteCommandTest {
@@ -19,9 +21,28 @@ class RemoteCommandTest {
         }
 
     @Test fun `comando valido accettato`() {
-        assertEquals(RemoteCommandGate.Verdict.Accept("a1", RemoteCmd.ASK), gate.check(cmd("a1")))
-        assertEquals(RemoteCommandGate.Verdict.Accept("a2", RemoteCmd.LIVE), gate.check(cmd("a2", "live")))
-        assertEquals(RemoteCommandGate.Verdict.Accept("a3", RemoteCmd.STOP), gate.check(cmd("a3", "stop")))
+        assertEquals(RemoteCommandGate.Verdict.Accept("a1", RemoteCmd.ASK, now + 10_000), gate.check(cmd("a1")))
+        assertEquals(RemoteCommandGate.Verdict.Accept("a2", RemoteCmd.LIVE, now + 10_000), gate.check(cmd("a2", "live")))
+        assertEquals(RemoteCommandGate.Verdict.Accept("a3", RemoteCmd.STOP, now + 10_000), gate.check(cmd("a3", "stop")))
+    }
+
+    @Test fun `annullato o scaduto non piu valido all'esecuzione`() {
+        val exp = now + 4_000
+        assertTrue(gate.stillValid("v1", exp))
+        gate.cancel("v1")
+        assertFalse(gate.stillValid("v1", exp))
+        assertTrue(gate.stillValid("v2", exp))
+        now = exp
+        assertFalse(gate.stillValid("v2", exp))
+    }
+
+    @Test fun `codice di abbinamento scritto`() {
+        assertTrue(PairCode.matches("012345", "012345"))
+        assertTrue(PairCode.matches("012 345", "012345"))
+        assertFalse(PairCode.matches("012346", "012345"))
+        assertFalse(PairCode.matches("01234", "012345"))
+        assertFalse(PairCode.matches("", "012345"))
+        assertEquals("012345", PairCode.normalize("0a1 2-3456789"))
     }
 
     @Test fun `scaduto rifiutato`() {
@@ -46,7 +67,7 @@ class RemoteCommandTest {
     @Test fun `id dimenticati oltre la capacita`() {
         for (i in 1..5) gate.check(cmd("c$i"))
         // c1 è uscito dagli ultimi 4
-        assertEquals(RemoteCommandGate.Verdict.Accept("c1", RemoteCmd.ASK), gate.check(cmd("c1")))
+        assertEquals(RemoteCommandGate.Verdict.Accept("c1", RemoteCmd.ASK, now + 10_000), gate.check(cmd("c1")))
         assertEquals(RemoteCommandGate.Verdict.Drop, gate.check(cmd("c5")))
     }
 

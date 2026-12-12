@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 12+: le preferenze degli occhiali (token del telecomando, PHONE_TOKEN di
+     glasses-remote) restano solo su questo telefono, né backup Google né trasferimento su un
+     altro telefono (Smart Switch). Sul telefono nuovo si rifanno configurazione e token. -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="jarvis_glasses.xml" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="jarvis_glasses.xml" />
+    </device-transfer>
+</data-extraction-rules>
