@@ -17,6 +17,10 @@
     <application
         android:dataExtractionRules="@xml/glasses_data_extraction_rules"
         android:fullBackupContent="@xml/glasses_backup_rules">
+        <!-- Firebase: solo Messaging. Analytics spento anche se una libreria lo tirasse dentro. -->
+        <meta-data
+            android:name="firebase_analytics_collection_deactivated"
+            android:value="true" />
         <!-- DAT: in Developer Mode entrambi "0"; valori veri solo da local.properties
              (mwdat_application_id, mwdat_client_token), mai nel repo pubblico. -->
         <meta-data
