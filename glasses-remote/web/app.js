@@ -1,0 +1,208 @@
+'use strict';
+// Telecomando Jarvis per Meta Ray-Ban Display. Firma: vedi glasses_remote/auth.py.
+var DEV_KEY = 'jr.dev';
+var enc = new TextEncoder();
+
+function b64u(buf) {
+  var b = new Uint8Array(buf), s = '';
+  for (var i = 0; i < b.length; i++) s += String.fromCharCode(b[i]);
+  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function b64uDec(s) {
+  s = s.replace(/-/g, '+').replace(/_/g, '/');
+  while (s.length % 4) s += '=';
+  var bin = atob(s), out = new Uint8Array(bin.length);
+  for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+function hex(buf) {
+  return Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+function importKey(raw) {
+  return crypto.subtle.importKey('raw', raw, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+}
+async function signCmd(key, ts, nonce, body) {
+  var h = hex(await crypto.subtle.digest('SHA-256', enc.encode(body)));
+  var msg = 'jr1\nPOST\n/api/v1/cmd\n' + ts + '\n' + nonce + '\n' + h;
+  return b64u(await crypto.subtle.sign('HMAC', key, enc.encode(msg)));
+}
+
+var dev = null, skew = 0, busy = false, polling = false, needPair = false;
+var state = null, fastUntil = 0, holdUntil = 0, timer = 0;
+
+var REASONS = {
+  phone_offline: 'Telefono non pronto', phone_timeout: 'Il telefono non risponde',
+  mic_not_armed: 'Apri Jarvis sul telefono', glasses_disconnected: 'Occhiali non collegati al telefono',
+  busy: 'Jarvis è già attivo', disabled: 'Telecomando spento', rate: 'Piano, riprova tra poco',
+  phone_error: 'Errore sul telefono', expired: 'Comando scaduto, riprova'
+};
+var DONE = { ask: 'Parla pure', live: 'Live avviata', stop: 'Fermato' };
+
+function $(id) { return document.getElementById(id); }
+function say(t) { $('status').textContent = t; }
+function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
+
+function describe(s) {
+  if (!s || s.phone !== 'online') return 'Telefono non pronto';
+  var t = s.mode === 'turn' ? 'Turno in corso' : s.mode === 'live' ? 'Live in corso' : 'Pronto';
+  if (s.mic === 'not_armed') t = 'Microfono spento: apri Jarvis sul telefono';
+  else if (s.glasses === 'disconnected') t += ', occhiali non collegati';
+  if (s.audio === 'phone') t += ', audio dal telefono';
+  return t;
+}
+
+function render() {
+  var active = !!state && (state.mode === 'turn' || state.mode === 'live');
+  $('ask').hidden = !dev || needPair;
+  $('live').hidden = !dev || needPair;
+  $('stop').hidden = !dev || needPair || !active;
+  $('pair').hidden = !!dev && !needPair;
+  var a = document.activeElement;
+  if (!a || a === document.body || a.hidden) {
+    var b = document.querySelector('button:not([hidden])');
+    if (b) b.focus();
+  }
+}
+
+async function post(path, body, headers) {
+  var ctl = new AbortController(), to = setTimeout(() => ctl.abort(), 8000);
+  var h = { 'Content-Type': 'application/json' };
+  for (var k in headers || {}) h[k] = headers[k];
+  var t0 = Date.now();
+  try {
+    var res = await fetch(path, { method: 'POST', headers: h, body: body, signal: ctl.signal,
+      cache: 'no-store', credentials: 'omit' });
+    var d = Date.parse(res.headers.get('Date') || '');
+    // Date ha la risoluzione del secondo: se ne prende il centro
+    if (!isNaN(d)) skew = d + 500 - (t0 + Date.now()) / 2;
+    var data = null;
+    try { data = await res.json(); } catch (e) { /* non JSON */ }
+    return { status: res.status, data: data };
+  } finally { clearTimeout(to); }
+}
+
+async function sendCmd(cmd, retried) {
+  var body = JSON.stringify({ cmd: cmd });
+  var ts = String(Math.round(Date.now() + skew));
+  var nonce = b64u(crypto.getRandomValues(new Uint8Array(16)));
+  var sig = await signCmd(dev.key, ts, nonce, body);
+  var r = await post('/api/v1/cmd', body,
+    { 'X-JR-Device': dev.id, 'X-JR-Ts': ts, 'X-JR-Nonce': nonce, 'X-JR-Sig': sig });
+  // dopo un 401 si riprova una volta, con l'orario corretto dall'intestazione Date
+  if (r.status === 401 && !retried) return sendCmd(cmd, true);
+  if (r.status === 401) { needPair = true; render(); }
+  return r;
+}
+
+function failText(r) {
+  if (r.status === 401) return 'Chiave non valida: abbina di nuovo';
+  if (r.status === 429) return 'Troppe richieste, aspetta un momento';
+  return 'Errore ' + r.status;
+}
+
+async function act(cmd) {
+  if (busy || !dev) return;
+  busy = true;
+  say('Invio');
+  try {
+    var r = await sendCmd(cmd, false);
+    if (r.status === 200 && r.data) {
+      if (r.data.state) state = r.data.state;
+      say(r.data.ok ? DONE[cmd] : (REASONS[r.data.reason] || 'Errore'));
+    } else say(failText(r));
+  } catch (e) { say('Rete non disponibile'); }
+  busy = false;
+  holdUntil = Date.now() + 4000;
+  fastUntil = Date.now() + 30000;
+  render();
+  schedule();
+}
+
+async function refresh() {
+  if (!dev || needPair || polling) return;
+  polling = true;
+  try {
+    var r = await sendCmd('status', false);
+    var show = !busy && Date.now() > holdUntil;
+    if (r.status === 200 && r.data) {
+      if (r.data.state) state = r.data.state;
+      if (show) say(r.data.ok ? describe(state) : (REASONS[r.data.reason] || 'Errore'));
+    } else if (show || r.status === 401) say(failText(r));
+  } catch (e) { if (!busy) say('Rete non disponibile'); }
+  polling = false;
+  render();
+}
+
+function schedule() {
+  clearTimeout(timer);
+  if (!dev || needPair || document.hidden) return;
+  timer = setTimeout(() => refresh().then(schedule), Date.now() < fastUntil ? 3000 : 15000);
+}
+
+async function loadDev() {
+  dev = null;
+  var j = null;
+  try { j = JSON.parse(localStorage.getItem(DEV_KEY) || 'null'); } catch (e) { j = null; }
+  if (!j || typeof j.device_id !== 'string' || typeof j.key !== 'string') return;
+  dev = { id: j.device_id, key: await importKey(b64uDec(j.key)) };
+}
+
+async function pair() {
+  if (busy) return;
+  busy = true;
+  var code = $('code');
+  try {
+    say('Abbinamento');
+    var r = await post('/api/pair/start', '{}');
+    if (r.status === 403) { say('Apri "Abbina telecomando" sul telefono, poi riprova'); return; }
+    if (r.status === 409) { say('Abbinamento già in corso, riprova tra poco'); return; }
+    if (r.status !== 200 || !r.data) { say(failText(r)); return; }
+    var p = r.data;
+    code.textContent = p.code.slice(0, 3) + ' ' + p.code.slice(3);
+    code.hidden = false;
+    say('Confronta il codice sul telefono e approva');
+    var end = Date.now() + (p.ttl_s + 5) * 1000;
+    while (Date.now() < end) {
+      await sleep(2000);
+      var q;
+      try { q = await post('/api/pair/poll', JSON.stringify({ pair_id: p.pair_id, poll_secret: p.poll_secret })); }
+      catch (e) { continue; }
+      if (q.status === 429) continue;
+      var st = q.data && q.data.status;
+      if (st === 'pending') continue;
+      if (st === 'approved') {
+        localStorage.setItem(DEV_KEY, JSON.stringify({ device_id: q.data.device_id, key: q.data.key }));
+        await loadDev();
+        needPair = false;
+        say('Abbinato');
+      } else say(st === 'denied' ? 'Abbinamento negato' : 'Abbinamento scaduto');
+      return;
+    }
+    say('Abbinamento scaduto');
+  } catch (e) {
+    say('Rete non disponibile');
+  } finally {
+    code.hidden = true;
+    busy = false;
+    render();
+    if (dev && !needPair) { holdUntil = Date.now() + 3000; refresh().then(schedule); }
+  }
+}
+
+async function init() {
+  if (!window.crypto || !crypto.subtle) { say('Browser senza WebCrypto'); return; }
+  ['ask', 'live', 'stop'].forEach((c) => $(c).addEventListener('click', () => act(c)));
+  $('pair').addEventListener('click', pair);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) clearTimeout(timer);
+    else refresh().then(schedule);
+  });
+  try { await loadDev(); } catch (e) { dev = null; }
+  render();
+  if (!dev) { say('Non abbinato: premi Abbina'); return; }
+  say('Collegamento');
+  await refresh();
+  schedule();
+}
+
+if (typeof document !== 'undefined') init();
