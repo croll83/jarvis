@@ -1,0 +1,73 @@
+package com.jarvis.voice.glasses
+
+/**
+ * Errori del DAT spiegati in italiano semplice, per nome (i nomi degli enum DeviceSessionError,
+ * RegistrationError e DisplayError dell'SDK 1.1.1). Nessun tipo DAT qui: testabile in JVM.
+ */
+object GlassesErrors {
+
+    fun session(name: String): String = when (name) {
+        "CAPABILITY_DENIED" ->
+            "Meta non ha abilitato questa funzione per il tuo account. Controlla Developer Mode e account di test, poi riprova."
+        "NO_ELIGIBLE_DEVICE" ->
+            "Nessun paio di occhiali disponibile: accendili, indossali e controlla in Meta AI che siano collegati."
+        "DEVICE_DISCONNECTED" -> "Gli occhiali si sono scollegati dal telefono."
+        "SESSION_ENDED_BY_DEVICE" ->
+            "Gli occhiali hanno chiuso la sessione: tocco prolungato sul touchpad, \"Hey Meta\" o un'altra app."
+        "SESSION_ALREADY_EXISTS" -> "C'è già una sessione aperta con gli occhiali: chiudila e riprova."
+        "SESSION_ALREADY_STOPPED", "SESSION_IDLE" -> "La sessione con gli occhiali non è attiva: riprova."
+        "THERMAL_CRITICAL", "THERMAL_EMERGENCY" -> "Gli occhiali sono troppo caldi: toglili e lasciali raffreddare."
+        "PEAK_POWER_SHUTDOWN" -> "Gli occhiali hanno chiuso per un picco di consumo: riprova tra poco."
+        "BATTERY_CRITICAL" -> "La batteria degli occhiali è quasi scarica: mettili in carica."
+        "DAT_APP_ON_THE_GLASSES_UPDATE_REQUIRED" ->
+            "Il componente DAT sugli occhiali va installato o aggiornato: Meta AI, Developer Mode, Install (occhiali indossati, batteria sopra il 10%)."
+        "DWA_UNAVAILABLE", "DWA_OUT_OF_STU_RANGE" ->
+            "Il componente DAT sugli occhiali non risponde o non è compatibile: reinstallalo da Meta AI con gli occhiali indossati."
+        "INSUFFICIENT_SDK_VERSION" ->
+            "Firmware degli occhiali o app Meta AI troppo vecchi: aggiorna gli occhiali (versione 130 o successiva) e Meta AI."
+        "NOT_REGISTERED" ->
+            "Jarvis non è registrata in Meta AI. Rifai la registrazione: in Developer Mode resta registrata una sola app di terze parti."
+        "CAPABILITY_ALREADY_ADDED", "CAPABILITY_NOT_FOUND" -> "La lente era in uno stato inatteso: riprova."
+        else -> "Errore degli occhiali ($name)."
+    }
+
+    /**
+     * Errori di sessione dopo cui NON si riprova da soli: servono un intervento (aggiornamento,
+     * registrazione, permessi) o una pausa (caldo, batteria). Gli altri (scollegati, chiusi,
+     * piegati) passano dal riaggancio automatico.
+     */
+    fun isTerminal(name: String): Boolean = name in TERMINAL
+
+    private val TERMINAL = setOf(
+        "CAPABILITY_DENIED", "THERMAL_CRITICAL", "THERMAL_EMERGENCY", "PEAK_POWER_SHUTDOWN",
+        "BATTERY_CRITICAL", "DAT_APP_ON_THE_GLASSES_UPDATE_REQUIRED", "DWA_UNAVAILABLE",
+        "DWA_OUT_OF_STU_RANGE", "INSUFFICIENT_SDK_VERSION", "NOT_REGISTERED",
+    )
+
+    fun registration(name: String): String = when (name) {
+        "META_AI_NOT_INSTALLED" -> "L'app Meta AI non è installata sul telefono."
+        "UNAUTHORIZED" ->
+            "Meta AI ha rifiutato la registrazione: controlla Developer Mode, verifica dell'identità e account di test collegato."
+        "FAILED_TO_REGISTER" ->
+            "Registrazione non riuscita. Riapri Meta AI, controlla che gli occhiali siano collegati e riprova."
+        "FAILED_TO_UNREGISTER" -> "Annullamento della registrazione non riuscito: riprova da Meta AI."
+        "ALREADY_REGISTERED" -> "Jarvis risulta già registrata."
+        "ALREADY_UNREGISTERED" -> "Jarvis risulta già non registrata."
+        else -> "Errore di registrazione ($name)."
+    }
+
+    fun display(name: String): String = when (name) {
+        "DEVICE_DISCONNECTED" -> "Gli occhiali si sono scollegati mentre arrivava la card."
+        "INVALID_SESSION_STATE" -> "La lente non è pronta (sessione in pausa o chiusa): riprova."
+        "RENDERING_FAILED" -> "La lente non è riuscita a disegnare la card."
+        else -> "La lente non ha accettato il contenuto ($name)."
+    }
+
+    fun permission(name: String): String = when (name) {
+        "NO_DEVICE", "NO_DEVICE_WITH_CONNECTION" -> "Occhiali non collegati: accendili e riprova."
+        "META_AI_NOT_INSTALLED" -> "L'app Meta AI non è installata sul telefono."
+        "REQUEST_IN_PROGRESS" -> "C'è già una richiesta di permesso aperta in Meta AI."
+        "REQUEST_TIMEOUT" -> "Meta AI non ha risposto in tempo: riprova."
+        else -> "Richiesta di permesso non riuscita ($name)."
+    }
+}
