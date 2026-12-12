@@ -10,6 +10,7 @@ base64url sempre senza padding. La chiave è di 32 byte.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -23,6 +24,7 @@ SIG_VERSION = "jr1"
 CMD_PATH = "/api/v1/cmd"
 TS_WINDOW_MS = 30_000
 NONCE_TTL_S = 120.0
+ONCE_TTL_S = 120.0
 
 RE_ID22 = re.compile(r"^[A-Za-z0-9_-]{22}$")  # 16 byte in base64url
 RE_SIG = re.compile(r"^[A-Za-z0-9_-]{43}$")  # 32 byte in base64url
@@ -200,6 +202,60 @@ class MinInterval:
         now = self.clock()
         for k in [k for k, t in self._last.items() if now - t >= self.interval]:
             del self._last[k]
+
+
+class OnceCache:
+    """Esito dei comandi per (dispositivo, `once`), per ONCE_TTL_S secondi.
+
+    `once` è l'id di un'intenzione della pagina (un'apertura dell'icona, un tocco su un
+    pulsante). La pagina lo riusa solo per ripetere la stessa richiesta dopo un errore di
+    rete, sempre con nonce e firma nuovi: il doppione non arriva al telefono e riceve
+    l'esito del primo, aspettandolo se è ancora in corso. Senza limite di memoria
+    pericoloso: ogni voce richiede una firma valida; oltre `max_entries` si scarta la
+    più vecchia (si perde solo l'idempotenza di quella).
+    """
+
+    def __init__(self, ttl_s: float = ONCE_TTL_S, max_entries: int = 1024,
+                 clock: Clock = time.monotonic) -> None:
+        self.ttl = ttl_s
+        self.max = max_entries
+        self.clock = clock
+        self._items: OrderedDict[tuple[str, str], tuple[float, asyncio.Future[dict]]] = \
+            OrderedDict()
+
+    def prune(self) -> None:
+        now = self.clock()
+        while self._items:
+            _, (exp, _fut) = next(iter(self._items.items()))
+            if exp > now:
+                break
+            self._items.popitem(last=False)
+
+    def get(self, device_id: str, once: str) -> asyncio.Future[dict] | None:
+        self.prune()
+        item = self._items.get((device_id, once))
+        return item[1] if item else None
+
+    def begin(self, device_id: str, once: str) -> asyncio.Future[dict]:
+        self.prune()
+        fut: asyncio.Future[dict] = asyncio.get_running_loop().create_future()
+        self._items[(device_id, once)] = (self.clock() + self.ttl, fut)
+        while len(self._items) > self.max:
+            self._items.popitem(last=False)
+        return fut
+
+    def finish(self, device_id: str, once: str, fut: asyncio.Future[dict], result: dict,
+               keep: bool = True) -> None:
+        """Consegna l'esito a chi aspetta; `keep=False` toglie la voce (nessun effetto)."""
+        if not fut.done():
+            fut.set_result(result)
+        if not keep:
+            item = self._items.get((device_id, once))
+            if item and item[1] is fut:
+                del self._items[(device_id, once)]
+
+    def __len__(self) -> int:
+        return len(self._items)
 
 
 class IpGuard:

@@ -26,7 +26,7 @@ from typing import Any
 from aiohttp import web
 
 from . import auth
-from .auth import Alerts, IpGuard, MinInterval, NonceCache
+from .auth import Alerts, IpGuard, MinInterval, NonceCache, OnceCache
 from .fcm import FcmSender
 from .pairing import Pairing
 from .phone import PhoneHub
@@ -38,6 +38,11 @@ MAX_BODY = 512
 PHONE_MAX_BODY = 2048
 COMMANDS = ("ask", "live", "stop", "status")
 
+# Web App a un'icona per azione (GESTI-ATTIVAZIONE.md 1.3): una cartella per comando, con
+# il suo manifest e la sua icona; la pagina manda il comando appena si apre. Script e stile
+# restano quelli della radice (stessa origine, quindi anche la stessa chiave in localStorage).
+ACTION_APPS: dict[str, str] = {"chiedi": "ask", "live": "live", "stop": "stop"}
+
 STATIC_FILES: dict[str, tuple[str, str]] = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
@@ -46,6 +51,12 @@ STATIC_FILES: dict[str, tuple[str, str]] = {
     "/.well-known/meta-wearables-manifest.json": (
         ".well-known/meta-wearables-manifest.json", "application/json; charset=utf-8"),
 }
+for _folder in ACTION_APPS:
+    STATIC_FILES[f"/{_folder}/"] = (f"{_folder}/index.html", "text/html; charset=utf-8")
+    STATIC_FILES[f"/{_folder}/icon.svg"] = (f"{_folder}/icon.svg", "image/svg+xml")
+    STATIC_FILES[f"/{_folder}/.well-known/meta-wearables-manifest.json"] = (
+        f"{_folder}/.well-known/meta-wearables-manifest.json",
+        "application/json; charset=utf-8")
 
 SECURITY_HEADERS = {
     "Content-Security-Policy": (
@@ -136,6 +147,7 @@ class Remote:
     store: Store = field(init=False)
     guard: IpGuard = field(init=False)
     nonces: NonceCache = field(init=False)
+    once: OnceCache = field(init=False)
     dev_cmd: MinInterval = field(init=False)
     dev_status: MinInterval = field(init=False)
     dev_stop: MinInterval = field(init=False)
@@ -153,6 +165,7 @@ class Remote:
         self.store = Store(self.cfg.data_dir)
         self.guard = IpGuard(api_per_min=self.cfg.ip_rate_per_min)
         self.nonces = NonceCache()
+        self.once = OnceCache()
         self.dev_cmd = MinInterval(2.0)
         self.dev_status = MinInterval(1.0)
         self.dev_stop = MinInterval(2.0)
@@ -179,6 +192,7 @@ class Remote:
         self.dev_cmd.prune()
         self.dev_status.prune()
         self.dev_stop.prune()
+        self.once.prune()
 
 
 REMOTE_KEY = web.AppKey("remote", Remote)
@@ -336,37 +350,58 @@ async def cmd_handler(request: web.Request) -> web.Response:
         return await _auth_failed(r, ip)
     # firma valida: da qui in poi la richiesta è di un dispositivo abbinato
     r.store.touch(device_id)
-    if (not isinstance(data, dict) or set(data) != {"cmd"}
+    if (not isinstance(data, dict) or "cmd" not in data or not set(data) <= {"cmd", "once"}
             or data.get("cmd") not in COMMANDS):
         return jerr(400, "bad_request")
     cmd = data["cmd"]
+    if "once" not in data:
+        return web.json_response(await _run_cmd(r, cmd, device_id, nonce, ip))
+    once = data["once"]
+    if cmd == "status" or not isinstance(once, str) or not auth.RE_ID22.match(once):
+        return jerr(400, "bad_request")
+    # stessa intenzione già ricevuta (ripetizione dopo un errore di rete): niente secondo
+    # comando al telefono, si risponde con l'esito del primo
+    prev = r.once.get(device_id, once)
+    if prev is not None:
+        res = dict(await asyncio.shield(prev))
+        log.info("comando %s da %s: doppione di un'intenzione già ricevuta", cmd, ip)
+        res["dup"] = True
+        res["state"] = r.phone.public_state()
+        return web.json_response(res)
+    fut = r.once.begin(device_id, once)
+    res = {"ok": False, "reason": "phone_error"}
+    try:
+        res = await _run_cmd(r, cmd, device_id, nonce, ip)
+    finally:
+        # "rate" non ha fatto nulla: la stessa intenzione si può ripetere
+        r.once.finish(device_id, once, fut, res, keep=res.get("reason") != "rate")
+    return web.json_response(res)
+
+
+async def _run_cmd(r: Remote, cmd: str, device_id: str, nonce: str, ip: str) -> dict[str, Any]:
     # Stop passa sempre (spegnere il microfono non è mai un rischio): niente interruttore e
     # niente limite condiviso con ask/live, così arriva anche subito dopo un ask. Ha un suo
     # limite solo quando costa un messaggio FCM ad alta priorità (telefono non a riposo).
     if cmd == "stop":
         if not r.phone.known_idle() and not r.dev_stop.hit(device_id):
-            return web.json_response({"ok": False, "reason": "rate",
-                                      "state": r.phone.public_state()})
+            return {"ok": False, "reason": "rate", "state": r.phone.public_state()}
         log.info("comando stop da %s", ip)
         ack = await r.phone.command(cmd, nonce)
         ack["state"] = r.phone.public_state()
-        return web.json_response(ack)
+        return ack
     # 6: telecomando acceso
     if not r.enabled():
-        return web.json_response({"ok": False, "reason": "disabled",
-                                  "state": r.phone.public_state()})
+        return {"ok": False, "reason": "disabled", "state": r.phone.public_state()}
     # 7: limite per dispositivo
     limiter = r.dev_status if cmd == "status" else r.dev_cmd
     if not limiter.hit(device_id):
-        return web.json_response({"ok": False, "reason": "rate",
-                                  "state": r.phone.public_state()})
+        return {"ok": False, "reason": "rate", "state": r.phone.public_state()}
     if cmd == "status":
-        return web.json_response({"ok": True, "result": "status",
-                                  "state": r.phone.public_state()})
+        return {"ok": True, "result": "status", "state": r.phone.public_state()}
     log.info("comando %s da %s", cmd, ip)
     ack = await r.phone.command(cmd, nonce)
     ack["state"] = r.phone.public_state()
-    return web.json_response(ack)
+    return ack
 
 
 # ---- costruzione delle app ----------------------------------------------------

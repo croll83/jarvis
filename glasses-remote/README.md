@@ -9,6 +9,11 @@ in HTTP dentro Tailscale. Da lì l'app apre la sessione DAT e parla con orchestr
 hub come sempre. Niente connessione persistente né servizio sempre acceso sul
 telefono (TELECOMANDO.md, sezione 11).
 
+Accanto alla pagina con i pulsanti ci sono tre Web App a un'icona, una per azione
+(`/chiedi/`, `/live/`, `/stop/`, GESTI-ATTIVAZIONE.md 1.3): ognuna ha il suo manifest e
+la sua icona nella griglia e manda il comando appena si apre (vedi "Web App a
+un'icona").
+
 L'orchestrator e l'hub non si toccano e restano privati: la superficie pubblica è
 solo questo processo, con una lista chiusa di percorsi e di comandi.
 
@@ -27,7 +32,7 @@ Un solo processo aiohttp, due porte:
 
 | Porta | Chi la raggiunge | Cosa serve |
 |:-|:-|:-|
-| 5011 | solo cloudflared (loopback) | `GET /`, `/app.js`, `/style.css`, `/icon.svg`, `/.well-known/meta-wearables-manifest.json`; `POST /api/pair/start`, `/api/pair/poll`, `/api/v1/cmd` |
+| 5011 | solo cloudflared (loopback) | `GET /`, `/app.js`, `/style.css`, `/icon.svg`, `/.well-known/meta-wearables-manifest.json` e, per ogni cartella `chiedi`, `live`, `stop`, `/<cartella>/`, `/<cartella>/icon.svg`, `/<cartella>/.well-known/meta-wearables-manifest.json`; `POST /api/pair/start`, `/api/pair/poll`, `/api/v1/cmd` |
 | 5012 | solo la tailnet (`tailscale serve --tcp`) | `/phone/*` in HTTP con `Authorization: Bearer <PHONE_TOKEN>` (vedi "Canale del telefono") |
 
 | File | Contenuto |
@@ -39,7 +44,7 @@ Un solo processo aiohttp, due porte:
 | `glasses_remote/fcm.py` | invio FCM HTTP v1: JWT RS256 del service account, token OAuth in memoria rinnovato in background, errori, firma dei messaggi |
 | `glasses_remote/store.py` | `data/devices.json` e `data/phone.json` (0600, scrittura atomica, lock condiviso con la CLI) |
 | `glasses_remote/cli.py` | `list`, `revoke`, `disable`, `enable` |
-| `web/` | la Web App (meno di 12 KB in tutto) |
+| `web/` | la Web App con i pulsanti e, in `chiedi/`, `live/`, `stop/`, le Web App a un'icona (stesso `app.js` e `style.css`; meno di 18 KB per apertura) |
 
 ## Sicurezza in breve
 
@@ -55,6 +60,10 @@ Un solo processo aiohttp, due porte:
   `"jr1\nPOST\n/api/v1/cmd\n" + ts + "\n" + nonce + "\n" + hex(SHA-256(corpo))`, con
   orario entro 30 s e nonce di 16 byte mai visto. La chiave non viaggia più dopo
   l'abbinamento: Cloudflare vede solo firme monouso.
+- **Una sola esecuzione per intenzione.** Il corpo può portare `once` (16 byte
+  base64url, scelto dalla pagina a ogni apertura o tocco): un secondo comando dello
+  stesso dispositivo con lo stesso `once` entro 120 s, sempre con firma e nonce nuovi,
+  non arriva al telefono e riceve l'esito del primo (`"dup":true`).
 - **Comandi chiusi:** `ask`, `live`, `stop`, `status`. Un comando vale 4 s
   sull'orologio del servizio (`exp`), il servizio aspetta l'ack 6 s (invio FCM
   compreso) e a un ack arrivato dopo risponde `{"keep":false}`: il telefono chiude il
@@ -101,6 +110,11 @@ chiave, revoca, limiti e blocco IP, e il percorso FCM con un server finto
 pubblica, token in cache, formato del messaggio, ack, `phone_timeout` con ack in
 ritardo (`keep:false`), `UNREGISTERED`, `INVALID_ARGUMENT`, 403, 429, 503 con un nuovo
 tentativo, timeout, credenziali assenti, endpoint `/phone/*` con e senza Bearer.
+`tests/test_action_apps.py` copre le Web App a un'icona (pagine, manifest e icone
+risolti come fa il Display, file di `web/` tutti in lista, espressione WAF di questo
+README uguale alla lista dei GET) e `once`; `tests/js_auto.mjs` il comportamento della
+pagina (un comando all'apertura, ricarica e Resume senza secondo invio, stesso `once`
+dopo un errore di rete, Riprova, ripiego su `sessionStorage`).
 Vettori condivisi: `tests/hmac_vector.json` (firma della pagina; `tests/js_vector.mjs`
 controlla che `web/app.js` firmi come `auth.py`, serve `node`, altrimenti il test
 viene saltato) e `tests/push_vector.json` (firma dei messaggi FCM, da usare anche nei
@@ -160,16 +174,60 @@ il suo via libera esplicito.
 2. Security, WAF, Custom rules, azione **Block**:
    ```
    (http.host eq "<host>" and not (
-     (http.request.method eq "GET" and http.request.uri.path in {"/" "/app.js" "/style.css" "/icon.svg" "/.well-known/meta-wearables-manifest.json"})
+     (http.request.method eq "GET" and http.request.uri.path in {"/" "/app.js" "/style.css" "/icon.svg" "/.well-known/meta-wearables-manifest.json"
+       "/chiedi/" "/chiedi/icon.svg" "/chiedi/.well-known/meta-wearables-manifest.json"
+       "/live/" "/live/icon.svg" "/live/.well-known/meta-wearables-manifest.json"
+       "/stop/" "/stop/icon.svg" "/stop/.well-known/meta-wearables-manifest.json"})
      or (http.request.method eq "POST" and http.request.uri.path in {"/api/pair/start" "/api/pair/poll" "/api/v1/cmd"})
    ))
    ```
+   Il test `test_readme_waf_allowlist_matches_static_files` controlla che questa lista
+   coincida con quella del servizio: se cambia una, va cambiata l'altra (e la regola su
+   Cloudflare).
 3. Facoltativo: rate limiting sull'edge per `starts_with(http.request.uri.path, "/api/")`
    su quell'hostname. Il servizio ha comunque i suoi limiti.
 
 **App Meta AI** (Developer Mode): Impostazioni app, Apps, Web Apps, Connect Web App,
 URL `https://<host>/` con la barra finale. Dopo un aggiornamento della pagina: menu
-universale degli occhiali, Restart.
+universale degli occhiali, Restart. Le Web App a un'icona si aggiungono allo stesso
+modo, una per URL, sempre con la barra finale: `https://<host>/chiedi/`,
+`https://<host>/live/`, `https://<host>/stop/` (oppure con il link
+`fb-viewapp://web_app_deep_link?appName=...&appUrl=...`). Poi si fissano in cima alla
+griglia.
+
+## Web App a un'icona
+
+Ogni cartella è una Web App indipendente: il Display cerca il manifest in
+`.well-known/` accanto alla cartella dell'URL di lancio, e l'icona `../icon.svg` si
+risolve in `/<cartella>/icon.svg`. Nomi: "Jarvis Chiedi", "Jarvis Live", "Jarvis Stop".
+La pagina ha `<body data-cmd="ask|live|stop">`, carica `/app.js` e `/style.css` della
+radice e mostra solo lo stato, **Riprova** (manda di nuovo il comando), **Stop** se è
+in corso un turno o una live (non nella Web App Stop) e **Abbina** senza chiave.
+
+Quando manda il comando:
+- **all'apertura** (caricamento, anche dopo Restart) e al ritorno dalla cache
+  avanti/indietro (`pageshow` con `persisted`), **salvo** un invio dello stesso comando
+  negli ultimi 20 s: allora dice "Live avviata, 5 s fa. Riprova per mandarlo di nuovo";
+- **mai** su Resume o quando la pagina torna visibile (`visibilitychange`): lì aggiorna
+  solo lo stato. Il ritorno in primo piano non si distingue dal ritorno dopo la sessione
+  della lente, e una live non voluta è peggio di un tocco su Riprova (che ha già il
+  fuoco).
+
+Contro i doppi invii, due livelli:
+1. **Marcatore** `jr.auto.<cmd>` (`{"t":<ms>,"txt":"<esito>"}`) scritto prima dell'invio
+   e aggiornato con l'esito, in `localStorage` e in `sessionStorage` (se `localStorage`
+   è pieno o negato), e in memoria; vale il più recente.
+2. **`once` sul servizio**: la pagina sceglie un `once` per ogni intenzione. Dopo un
+   errore di rete ripete la richiesta una volta, dopo 1 s, con lo stesso `once` e firma
+   e nonce nuovi; se la prima era arrivata, il servizio risponde con il suo esito senza
+   un secondo messaggio al telefono. Riprova è un'intenzione nuova (`once` nuovo).
+
+**Chiave condivisa.** `localStorage` è per origine, quindi `/`, `/chiedi/`, `/live/` e
+`/stop/` vedono la stessa chiave (`jr.dev`) e basta un abbinamento. Non è verificato
+che il runtime del Display non isoli lo storage per singola Web App: in quel caso ogni
+icona mostra "Abbina" e si abbina per conto suo (un dispositivo in più nella lista del
+telefono, revocabile come gli altri). Lo stesso vale per il marcatore: isolato per Web
+App resta comunque per comando.
 
 ## Operazioni
 
@@ -191,7 +249,9 @@ Le chiavi non vengono mai stampate. Il log di accesso riporta l'IP reale
 
 Intestazioni `X-JR-Device` (22 caratteri base64url), `X-JR-Ts` (millisecondi epoch),
 `X-JR-Nonce` (16 byte, base64url), `X-JR-Sig` (base64url senza padding), corpo
-`{"cmd":"ask"}`. Controlli in quest'ordine: limite per IP, dispositivo, firma (a tempo
+`{"cmd":"ask"}` oppure `{"cmd":"ask","once":"<16 byte base64url>"}` (`once` vale per
+`ask`, `live`, `stop`, non per `status`; altri campi danno 400). Controlli in
+quest'ordine: limite per IP, dispositivo, firma (a tempo
 costante), orario, nonce, poi (tranne `stop`) telecomando acceso e limite per
 dispositivo. Ogni errore di autenticazione risponde 401 `{"err":"auth"}` senza
 dettagli e conta per il blocco dell'IP; la pagina allora dimentica la chiave e mostra
@@ -204,6 +264,10 @@ del servizio, perché la cache dei nonce riparte vuota) la risposta è 401
 {"ok":true,"result":"started","state":{"phone":"registered","remote_on":true,"seen_s":3,"mode":"idle"}}
 {"ok":false,"reason":"no_phone","state":{"phone":"none","remote_on":true}}
 ```
+
+Con `once` già visto (stesso dispositivo, 120 s) la risposta è quella del primo comando
+più `"dup":true` e lo stato aggiornato; se il primo è ancora in attesa dell'ack, la si
+aspetta. Un `rate` non si ricorda: la stessa intenzione si può ripetere.
 
 `reason`:
 - `no_phone`: nessuna registrazione FCM, oppure Google l'ha data per non valida

@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="mrbd-web-app-capable" content="yes">
+<meta name="application-name" content="Jarvis Stop">
+<meta name="description" content="Chiude subito il turno o la live di Jarvis">
+<title>Jarvis Stop</title>
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body data-cmd="stop">
+<main id="app" class="app-shell">
+  <div class="content">
+    <h1>Jarvis Stop</h1>
+    <p id="status" class="status big" role="status" aria-live="polite">Avvio</p>
+    <div class="buttons">
+      <button id="retry" type="button" hidden>Riprova</button>
+      <button id="stop" type="button" hidden>Stop</button>
+      <button id="pair" type="button" hidden>Abbina</button>
+    </div>
+    <p id="code" class="code" hidden></p>
+  </div>
+</main>
+</body>
+</html>
