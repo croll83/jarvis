@@ -15,6 +15,8 @@ class GlassesPrefs(context: Context) {
     init {
         // Hook "lente sempre accesa" della 0.5.0, superato dalla fase 0 (la lente non si spegne da sola)
         if (prefs.contains(KEY_LENS_WAKE_OLD)) prefs.edit().remove(KEY_LENS_WAKE_OLD).apply()
+        // URL della WebSocket del telecomando (0.6.0): ora il canale è HTTP, si riparte dal default
+        if (prefs.contains(KEY_REMOTE_URL_WS_OLD)) prefs.edit().remove(KEY_REMOTE_URL_WS_OLD).apply()
     }
 
     /** Configurazione guidata completata almeno una volta (al primo avvio si apre da sola). */
@@ -73,23 +75,41 @@ class GlassesPrefs(context: Context) {
         set(v) = prefs.edit().putInt(KEY_LENS_QUIET_S, v).apply()
 
     /**
-     * Telecomando degli occhiali (Web App sulla lente, servizio glasses-remote): acceso = i comandi
-     * arrivati dal servizio si eseguono. Spento = il collegamento resta (abbinamento e revoca
-     * funzionano) ma ogni comando risponde "disabled".
+     * Telecomando degli occhiali (Web App sulla lente, servizio glasses-remote): acceso = FCM
+     * registrato e i comandi arrivati dal servizio si eseguono. Spento = il servizio risponde
+     * "disabled" senza svegliare il telefono (abbinamento e revoca funzionano lo stesso).
      */
     var remoteEnabled: Boolean
         get() = prefs.getBoolean(KEY_REMOTE_ENABLED, false)
         set(v) = prefs.edit().putBoolean(KEY_REMOTE_ENABLED, v).apply()
 
-    /** WebSocket del servizio glasses-remote, dentro Tailscale. */
+    /** Indirizzo HTTP del servizio glasses-remote, dentro Tailscale (senza barra finale). */
     var remoteUrl: String
         get() = prefs.getString(KEY_REMOTE_URL, null)?.takeIf { it.isNotBlank() } ?: DEFAULT_REMOTE_URL
-        set(v) = prefs.edit().putString(KEY_REMOTE_URL, v.trim()).apply()
+        set(v) = prefs.edit().putString(KEY_REMOTE_URL, v.trim().trimEnd('/')).apply()
 
-    /** Token del telefono (PHONE_TOKEN nel .env del servizio). Vuoto = nessun collegamento. */
+    /** Token del telefono (PHONE_TOKEN nel .env del servizio). Vuoto = nessun contatto col servizio. */
     var remoteToken: String
         get() = prefs.getString(KEY_REMOTE_TOKEN, "") ?: ""
         set(v) = prefs.edit().putString(KEY_REMOTE_TOKEN, v.trim()).apply()
+
+    /** Firebase Installation ID di questa installazione (da onRegistered), "" = non ancora. */
+    var remoteFid: String
+        get() = prefs.getString(KEY_REMOTE_FID, "") ?: ""
+        set(v) = prefs.edit().putString(KEY_REMOTE_FID, v).apply()
+
+    /** Ultimo invio riuscito del FID al servizio, millisecondi epoch (0 = da rifare). */
+    var remoteFidSentAt: Long
+        get() = prefs.getLong(KEY_REMOTE_FID_SENT_AT, 0L)
+        set(v) = prefs.edit().putLong(KEY_REMOTE_FID_SENT_AT, v).apply()
+
+    /**
+     * Finestra calda del telecomando, in minuti: il foreground service avviato da un comando resta
+     * acceso tanto dopo l'ultimo turno, così il comando dopo non riaccende lo schermo.
+     */
+    var remoteWarmMin: Int
+        get() = prefs.getInt(KEY_REMOTE_WARM_MIN, DEFAULT_WARM_MIN).coerceIn(0, MAX_WARM_MIN)
+        set(v) = prefs.edit().putInt(KEY_REMOTE_WARM_MIN, v.coerceIn(0, MAX_WARM_MIN)).apply()
 
     /** Tempi dello spegnimento automatico della lente (valori non validi = default). */
     val lensAutoOff: LensAutoOff.Config get() = LensAutoOff.Config.ofSeconds(lensAfterTurnS, lensQuietS)
@@ -104,7 +124,10 @@ class GlassesPrefs(context: Context) {
 
     companion object {
         /** glasses-remote su CT 100 (jarvis-wagmi), porta privata esposta solo con tailscale serve. */
-        const val DEFAULT_REMOTE_URL = "ws://100.88.84.81:5012/phone"
+        const val DEFAULT_REMOTE_URL = "http://100.88.84.81:5012"
+        const val DEFAULT_WARM_MIN = 5
+        const val MAX_WARM_MIN = 30
+        val WARM_CHOICES_MIN = listOf(0, 1, 5, 10, 30)
 
         private const val KEY_ONBOARDING_DONE = "onboarding_done"
         private const val KEY_ONBOARDING_STEP = "onboarding_step"
@@ -117,7 +140,12 @@ class GlassesPrefs(context: Context) {
         private const val KEY_LENS_QUIET_S = "lens_quiet_s"
         private const val KEY_GLASSES_CONTROLS = "glasses_controls"
         private const val KEY_REMOTE_ENABLED = "remote_enabled"
-        private const val KEY_REMOTE_URL = "remote_url"
+        /** URL della WebSocket della 0.6.0, tolto all'avvio. */
+        private const val KEY_REMOTE_URL_WS_OLD = "remote_url"
+        private const val KEY_REMOTE_URL = "remote_base_url"
         private const val KEY_REMOTE_TOKEN = "remote_token"
+        private const val KEY_REMOTE_FID = "remote_fid"
+        private const val KEY_REMOTE_FID_SENT_AT = "remote_fid_sent_at"
+        private const val KEY_REMOTE_WARM_MIN = "remote_warm_min"
     }
 }

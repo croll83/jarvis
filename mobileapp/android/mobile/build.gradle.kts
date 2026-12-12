@@ -21,6 +21,9 @@ val localProps = Properties().apply {
     if (localPropsFile.exists()) FileInputStream(localPropsFile).use { load(it) }
 }
 
+// Valori del progetto Firebase (vedi il flavor "glasses"), stessi nomi in local.properties.
+val FCM_KEYS = listOf("fcm_project_id", "fcm_application_id", "fcm_api_key", "fcm_sender_id")
+
 android {
     namespace = "com.jarvis.voice.mobile"
     compileSdk = 36
@@ -52,6 +55,14 @@ android {
             versionNameSuffix = "-glasses"
             manifestPlaceholders["mwdat_application_id"] = localProps.getProperty("mwdat_application_id", "0")
             manifestPlaceholders["mwdat_client_token"] = localProps.getProperty("mwdat_client_token", "0")
+            // Firebase Cloud Messaging (telecomando degli occhiali): niente plugin google-services e
+            // niente google-services.json nel repo pubblico. I quattro valori del progetto arrivano
+            // da local.properties (fcm_project_id, fcm_application_id, fcm_api_key, fcm_sender_id;
+            // in CI dai secret FCM_*) e diventano stringhe di risorsa lette da FirebaseInit.
+            // Mancanti = stringhe vuote: la build riesce, Firebase resta spento e il telecomando lo dice.
+            for (key in FCM_KEYS) {
+                resValue("string", "jarvis_$key", localProps.getProperty(key, "").trim())
+            }
         }
     }
 
@@ -109,6 +120,9 @@ dependencies {
     implementation(project(":shared"))
     // Occhiali Meta (DAT): solo nella build "glasses"
     "glassesImplementation"(project(":glasses"))
+    // Firebase Cloud Messaging: risveglio del telefono dal telecomando degli occhiali, solo "glasses"
+    "glassesImplementation"(platform(libs.firebase.bom))
+    "glassesImplementation"(libs.firebase.messaging)
 
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)

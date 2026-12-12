@@ -35,9 +35,17 @@ interface GlassesBridge {
     fun onServiceDestroy()
 
     /**
+     * onStartCommand del foreground service, dopo l'eventuale riarmo del microfono: il risultato
+     * è quello di onStartCommand. Standard: START_STICKY, come sempre. "glasses": comandi del
+     * telecomando (azione propria, da WakeActivity o dalla notifica "tocca per parlare") e
+     * START_NOT_STICKY.
+     */
+    fun onServiceStart(service: LifecycleService, intent: Intent?): Int
+
+    /**
      * Tipi del foreground service da provare in ordine (Android 10+): vale il primo che Android
-     * accetta. Da Android 14 il tipo microphone si ottiene solo con l'app visibile; un riavvio da
-     * background (START_STICKY, boot) ripiega sui tipi successivi. Standard: solo microphone.
+     * accetta. Da Android 14 il tipo microphone si ottiene solo con l'app visibile o dal tocco di
+     * una notifica; un avvio da background ripiega sui tipi successivi. Standard: solo microphone.
      */
     fun fgsTypeAttempts(): IntArray
 

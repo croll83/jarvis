@@ -1,6 +1,7 @@
 package com.jarvis.voice.mobile.glasses
 
 import android.content.Context
+import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import androidx.activity.ComponentActivity
@@ -24,6 +25,7 @@ private object NoGlassesBridge : GlassesBridge {
     override fun onNewIntent(activity: ComponentActivity, intent: Intent) {}
     override fun onServiceCreate(service: LifecycleService) {}
     override fun onServiceDestroy() {}
+    override fun onServiceStart(service: LifecycleService, intent: Intent?): Int = Service.START_STICKY
     // Come sempre: solo microphone, e un rifiuto di Android resta un errore del service
     override fun fgsTypeAttempts(): IntArray = intArrayOf(ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
     override fun onMicArmed(context: Context, armed: Boolean) {}

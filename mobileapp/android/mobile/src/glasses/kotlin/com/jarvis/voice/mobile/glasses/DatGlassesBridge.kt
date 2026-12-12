@@ -56,9 +56,13 @@ object DatGlassesBridge : GlassesBridge {
 
     override fun onActivityCreate(activity: ComponentActivity, intent: Intent?, firstCreate: Boolean) {
         GlassesLink.init(activity)
-        // App visibile: un service disarmato (riavvio da background) riprende il microfono
+        // App visibile: un service disarmato riprende il microfono, e un service del telecomando
+        // (o nessun service) diventa dell'app, che lo tiene acceso come sempre
         activity.lifecycle.addObserver(LifecycleEventObserver { _, e ->
-            if (e == Lifecycle.Event.ON_RESUME) rearmIfNeeded(activity)
+            if (e == Lifecycle.Event.ON_RESUME) {
+                claimServiceForApp(activity)
+                rearmIfNeeded(activity)
+            }
         })
         // Registrazione avviata da Meta AI o ritorno arrivato qui invece che in GlassesActivity;
         // solo alla prima creazione, una ricreazione ripresenterebbe lo stesso intent
@@ -84,18 +88,26 @@ object DatGlassesBridge : GlassesBridge {
 
     override fun onServiceCreate(service: LifecycleService) {
         GlassesLink.attach(service)
-        RemoteControl.start(service)
+        RemoteControl.onServiceCreate(service)
     }
 
     override fun onServiceDestroy() {
-        RemoteControl.stop()
+        RemoteControl.onServiceDestroy()
         GlassesLink.detach()
+        // Il prossimo service deve riprendersi il microfono: WakeActivity aspetta questo flag
+        GlassesLink.setMicArmed(false)
     }
 
+    /** Telecomando (WakeActivity, notifica "tocca per parlare") e niente riavvio automatico. */
+    override fun onServiceStart(service: LifecycleService, intent: Intent?): Int =
+        RemoteControl.onServiceStart(service, intent)
+
     /**
-     * microphone per gli occhiali e il telecomando; connectedDevice (BLUETOOTH_CONNECT, già dato
-     * per il DAT) tiene vivo il service e il telecomando anche quando Android il microfono non lo
-     * dà (riavvio da background). Solo microphone se BLUETOOTH_CONNECT non c'è ancora (onboarding).
+     * microphone per gli occhiali e il telecomando, con connectedDevice (BLUETOOTH_CONNECT, già
+     * dato per il DAT) per la sessione con gli occhiali. Se Android il microfono non lo dà (avvio
+     * da background) resta connectedDevice: il service è "disarmato", il telecomando risponde
+     * mic_denied e propone la notifica "tocca per parlare". Solo microphone se BLUETOOTH_CONNECT
+     * non c'è ancora (onboarding).
      */
     override fun fgsTypeAttempts(): IntArray = intArrayOf(
         ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
@@ -106,7 +118,17 @@ object DatGlassesBridge : GlassesBridge {
     override fun onMicArmed(context: Context, armed: Boolean) {
         GlassesLink.init(context)
         GlassesLink.setMicArmed(armed)
-        RemoteControl.onMicArmed(context, armed)
+    }
+
+    /**
+     * MainActivity in primo piano: il foreground service avviato dal telecomando si fermerebbe
+     * dopo la finestra calda anche con l'app aperta, e uno fermato nel frattempo lascerebbe la
+     * home senza microfono. Un avvio dall'app lo rende dell'app (vedi RemoteControl.onServiceStart).
+     */
+    private fun claimServiceForApp(context: Context) {
+        if (GlassesLink.attached.value && !RemoteControl.serviceOwnedByRemote) return
+        if (!GlassesChecks.granted(context, android.Manifest.permission.RECORD_AUDIO)) return
+        runCatching { JarvisForegroundService.start(context) }
     }
 
     /** Solo con il service vivo e disarmato: altrimenti non c'è niente da riarmare. */

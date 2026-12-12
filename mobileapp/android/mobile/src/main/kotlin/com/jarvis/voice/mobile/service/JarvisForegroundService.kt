@@ -27,10 +27,11 @@ import com.jarvis.voice.shared.protocol.EndReason
  * Parte on-demand (primo tap) e si autospegne quando il controller torna IDLE a TTL scaduto.
  *
  * NB: FGS di tipo "microphone" richiede RECORD_AUDIO concesso a runtime (Android 14+), e da
- * Android 14 si ottiene solo con l'app visibile: i tipi da provare li dà il bridge degli occhiali
- * ([com.jarvis.voice.mobile.glasses.GlassesBridge.fgsTypeAttempts]). Nella build "glasses" un
- * riavvio da background (START_STICKY, boot) parte senza microfono ("disarmato") e si riarma
- * alla prima apertura dell'app ([rearm]).
+ * Android 14 si ottiene solo con l'app visibile o dal tocco di una notifica: i tipi da provare li
+ * dà il bridge degli occhiali ([com.jarvis.voice.mobile.glasses.GlassesBridge.fgsTypeAttempts]).
+ * Nella build "glasses" un avvio senza microfono resta "disarmato" e si riarma alla prima
+ * apertura dell'app ([rearm]); lì il service lo avvia anche il telecomando degli occhiali (FCM,
+ * WakeActivity), e onStartCommand lo decide il bridge ([GlassesBridge.onServiceStart]).
  */
 class JarvisForegroundService : LifecycleService() {
 
@@ -63,11 +64,8 @@ class JarvisForegroundService : LifecycleService() {
 
         started = startAsForeground()
         if (!started) {
-            // Solo build "glasses": nessun tipo accettato (riavvio da background senza
-            // BLUETOOTH_CONNECT). Meglio fermo che un ciclo di crash; riparte all'apertura dell'app.
-            // Notifica "tocca per riattivare" comunque, altrimenti il telecomando resta offline
-            // senza dirlo. NB: dopo startForegroundService Android segnala lo stesso il mancato
-            // startForeground; RemoteBootReceiver evita il caso controllando BLUETOOTH_CONNECT.
+            // Solo build "glasses": nessun tipo accettato (avvio da background senza permessi).
+            // Meglio fermo che un ciclo di crash; riparte all'apertura dell'app o dal telecomando.
             GlassesBridgeProvider.bridge.onMicArmed(this, false)
             stopSelf()
             return
@@ -79,10 +77,11 @@ class JarvisForegroundService : LifecycleService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
         if (!started) return START_NOT_STICKY
-        // Avvio dall'app visibile con il service disarmato: si riprende il microfono. Mai dal
-        // riavvio automatico (intent nullo) né dagli avvii da background dichiarati.
-        if (intent != null && intent.action != ACTION_BACKGROUND_START && !micArmed) rearm()
-        return START_STICKY
+        // Avvio dall'app visibile (o dal telecomando con un'activity visibile o il tocco di una
+        // notifica) con il service disarmato: si riprende il microfono. Mai dal riavvio
+        // automatico (intent nullo).
+        if (intent != null && !micArmed) rearm()
+        return GlassesBridgeProvider.bridge.onServiceStart(this, intent)
     }
 
     override fun onDestroy() {
@@ -197,20 +196,12 @@ class JarvisForegroundService : LifecycleService() {
     companion object {
         private const val TAG = "JarvisFGS"
         private const val CHANNEL_ID = "jarvis_voice"
-        /** Avvio da background (boot, aggiornamento): nessun tentativo di riarmo del microfono. */
-        const val ACTION_BACKGROUND_START = "com.jarvis.voice.action.BACKGROUND_START"
         private const val ACTION_REARM = "com.jarvis.voice.action.REARM"
         private const val NOTIF_ID = 42
         private const val TAP_VIBRATION_MS = 40L
 
         fun start(context: Context) {
             val i = Intent(context, JarvisForegroundService::class.java)
-            ContextCompat.startForegroundService(context, i)
-        }
-
-        /** Avvio da un receiver di boot o di aggiornamento: Android dà solo tipi senza microfono. */
-        fun startInBackground(context: Context) {
-            val i = Intent(context, JarvisForegroundService::class.java).setAction(ACTION_BACKGROUND_START)
             ContextCompat.startForegroundService(context, i)
         }
 

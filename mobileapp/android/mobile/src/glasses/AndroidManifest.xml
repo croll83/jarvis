@@ -4,14 +4,14 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
-    <!-- Telecomando degli occhiali (TELECOMANDO.md): il foreground service è anche
-         connectedDevice, così sopravvive a un riavvio da background senza microfono; riavvio
-         dopo boot e aggiornamenti; approvazione dell'abbinamento con l'impronta; callback
-         della rete predefinita per ricollegarsi subito. -->
+    <!-- Telecomando degli occhiali (TELECOMANDO.md, sezione 11): il foreground service è anche
+         connectedDevice (sessione con gli occhiali); approvazione dell'abbinamento con
+         l'impronta; "Mostra sopra altre app" per aprire WakeActivity da un messaggio FCM (l'avvio
+         di un'activity da background è permesso solo così). ACCESS_NETWORK_STATE, WAKE_LOCK e
+         POST_NOTIFICATIONS arrivano anche da firebase-messaging. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
-    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.USE_BIOMETRIC" />
-    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
 
     <!-- Preferenze degli occhiali (token del telecomando) escluse da backup e trasferimento -->
     <application
@@ -29,6 +29,34 @@
         <meta-data
             android:name="com.meta.wearable.mwdat.ANALYTICS_OPT_OUT"
             android:value="true" />
+
+        <!-- Firebase Cloud Messaging (telecomando). Niente google-services.json: l'app Firebase
+             la crea FcmInitProvider con i valori di local.properties (fcm_*), quindi il
+             FirebaseInitProvider di Firebase non serve. Registrazione con il Firebase
+             Installation ID (onRegistered, firebase-messaging 25.1.0+); auto-init spento finché
+             "Telecomando attivo" non lo accende. -->
+        <provider
+            android:name="com.google.firebase.provider.FirebaseInitProvider"
+            android:authorities="${applicationId}.firebaseinitprovider"
+            tools:node="remove" />
+        <provider
+            android:name=".glasses.remote.FcmInitProvider"
+            android:authorities="${applicationId}.jarvisfcminit"
+            android:exported="false"
+            android:initOrder="100" />
+        <meta-data
+            android:name="firebase_messaging_installation_id_enabled"
+            android:value="true" />
+        <meta-data
+            android:name="firebase_messaging_auto_init_enabled"
+            android:value="false" />
+        <service
+            android:name=".glasses.remote.JarvisMessagingService"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.google.firebase.MESSAGING_EVENT" />
+            </intent-filter>
+        </service>
 
         <!-- Configurazione guidata e impostazioni degli occhiali. Riceve il ritorno da Meta AI
              dopo la registrazione (schema jarvisglasses) e le registrazioni avviate da Meta AI. -->
@@ -62,7 +90,8 @@
         </service>
 
         <!-- Foreground service: in questa build anche connectedDevice (vedi
-             DatGlassesBridge.fgsTypeAttempts). Il manifest della standard resta solo microphone. -->
+             DatGlassesBridge.fgsTypeAttempts). Il manifest della standard resta solo microphone.
+             Lo avvia anche il telecomando, solo per un turno o una live più la finestra calda. -->
         <service
             android:name="com.jarvis.voice.mobile.service.JarvisForegroundService"
             android:foregroundServiceType="microphone|connectedDevice"
@@ -76,15 +105,19 @@
             android:launchMode="singleTop"
             android:theme="@style/Theme.JarvisVoice" />
 
-        <!-- Telecomando: riavvio del service dopo l'accensione e dopo un aggiornamento -->
-        <receiver
-            android:name=".glasses.remote.RemoteBootReceiver"
-            android:exported="false">
-            <intent-filter>
-                <action android:name="android.intent.action.BOOT_COMPLETED" />
-                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
-            </intent-filter>
-        </receiver>
+        <!-- Telecomando: finestra nera che rende l'app visibile per un attimo, così il foreground
+             service prende il microfono (Android 14+). Sopra la schermata di blocco, fuori dai
+             recenti, con un task suo. -->
+        <activity
+            android:name=".glasses.remote.WakeActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:taskAffinity="com.jarvis.voice.remote.wake"
+            android:showWhenLocked="true"
+            android:turnScreenOn="true"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|density"
+            android:theme="@style/Theme.JarvisWake" />
 
         <!-- Azioni "Occhiali" nella notifica del foreground service -->
         <receiver

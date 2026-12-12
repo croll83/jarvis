@@ -5,8 +5,11 @@ import android.app.Activity
 import android.app.StatusBarManager
 import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
 import android.graphics.drawable.Icon
+import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -358,7 +361,7 @@ private fun PermissionsStep(resumeTick: Int) {
             Manifest.permission.RECORD_AUDIO -> "Microfono" to "Per parlare con Jarvis (turni e sessione live)."
             Manifest.permission.BLUETOOTH_CONNECT -> "Dispositivi nelle vicinanze" to
                 "Il DAT lo usa per parlare con gli occhiali: va concesso prima della registrazione."
-            else -> "Notifiche" to "Per la notifica di Jarvis con i comandi \"Occhiali: parla\" e \"Occhiali: live\"."
+            else -> "Notifiche" to "Per la notifica di Jarvis con i comandi \"Occhiali: parla\" e \"Occhiali: live\", e per il telecomando (abbinamento, \"tocca per parlare\")."
         }
         CheckCard(
             state = if (ok) CheckState.OK else CheckState.KO,
@@ -369,6 +372,28 @@ private fun PermissionsStep(resumeTick: Int) {
                 OutlinedButton(onClick = { launcher.launch(arrayOf(p)) }) { Text("Concedi") }
                 TextButton(onClick = { GlassesChecks.openAppSettings(ctx) }) { Text("Impostazioni app") }
             }
+        }
+    }
+
+    // Telecomando degli occhiali (Web App): un comando FCM apre Jarvis per un attimo solo con
+    // "Mostra sopra altre app"; senza, ogni comando chiede di toccare una notifica
+    val overlay = remember(resumeTick) { Settings.canDrawOverlays(ctx) }
+    CheckCard(
+        state = if (overlay) CheckState.OK else CheckState.UNKNOWN,
+        title = "Mostra sopra altre app (telecomando), facoltativo",
+        detail = "Serve al telecomando degli occhiali: con il telefono bloccato in tasca Jarvis si apre per un attimo " +
+            "(schermo nero) e il microfono parte da solo. Senza, ogni comando chiede di toccare una notifica sul telefono." +
+            if (overlay) "" else " Si concede in una schermata di sistema: Jarvis, Consentito, poi torna qui.",
+    ) {
+        if (!overlay) {
+            OutlinedButton(onClick = {
+                runCatching {
+                    ctx.startActivity(
+                        Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${ctx.packageName}"))
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    )
+                }.onFailure { GlassesChecks.openAppSettings(ctx) }
+            }) { Text("Apri \"Mostra sopra altre app\"") }
         }
     }
 
@@ -632,6 +657,14 @@ private fun SummaryStep(resumeTick: Int) {
             OutlinedButton(onClick = { requestTile(ctx) { tileResult = it } }) { Text("Aggiungi il tile") }
         }
     }
+    CheckCard(
+        CheckState.INFO, "Dal telecomando sulla lente (Web App)",
+        "L'icona Jarvis nella griglia delle app degli occhiali: \"Chiedi\" o \"Live\", anche con il telefono " +
+            "bloccato in tasca. Si configura nelle impostazioni degli occhiali, sezione Telecomando: token del " +
+            "telefono, \"Telecomando attivo\", \"Abbina telecomando\" e \"Prova\". Consigliati \"Mostra sopra " +
+            "altre app\" (passo 2) e Jarvis tra le \"App mai in sospensione\" di Samsung." +
+            if (Settings.canDrawOverlays(ctx)) "" else "\n\"Mostra sopra altre app\" non è consentito: ogni comando chiederà un tocco sul telefono.",
+    )
     CheckCard(
         CheckState.INFO, "Sulla lente",
         "La card mostra lo stato: ascolto, penso, parlo, live con l'ultima frase. La lente si accende solo " +

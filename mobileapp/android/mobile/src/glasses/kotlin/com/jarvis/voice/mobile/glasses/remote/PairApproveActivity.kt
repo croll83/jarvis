@@ -35,17 +35,20 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.lifecycleScope
 import com.jarvis.voice.mobile.glasses.GlassesLink
 import com.jarvis.voice.mobile.glasses.GlassesTheme
 import com.jarvis.voice.mobile.ui.AuroraBackground
 import com.jarvis.voice.mobile.ui.JarvisColors
+import kotlinx.coroutines.launch
 
 /**
  * Approvazione di un abbinamento del telecomando: Marco scrive il codice che vede sulla lente (il
  * telefono non lo mostra, [PairCode]), "Approva" solo con il codice giusto e dopo BiometricPrompt
  * (impronta forte o credenziale del dispositivo), "Nega". Due codici sbagliati negano la
  * richiesta: vuol dire che non viene dai suoi occhiali. IP e browser della richiesta in evidenza.
- * La richiesta si legge da [RemoteControl.pairRequest], mai dagli extra dell'intent.
+ * La richiesta si scarica dal servizio (GET /phone/pair/pending, in Tailscale) all'apertura: il
+ * messaggio FCM che apre la notifica non contiene né codice né IP, e gli extra non contano.
  *
  * BiometricPrompt di piattaforma (API 28+, il flavor glasses parte da 29): androidx.biometric
  * 1.4.0 vuole compileSdk 36.1 e la 1.1.0 una FragmentActivity e AppCompat.
@@ -54,6 +57,8 @@ class PairApproveActivity : ComponentActivity() {
 
     private val message = mutableStateOf<String?>(null)
     private val typed = mutableStateOf("")
+    /** Richiesta in caricamento dal servizio. */
+    private val loading = mutableStateOf(true)
     private var wrong = 0
     private var wrongFor: String? = null
 
@@ -61,6 +66,10 @@ class PairApproveActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         GlassesLink.init(this)
         RemoteControl.init(this)
+        lifecycleScope.launch {
+            RemoteControl.fetchPairRequest()
+            loading.value = false
+        }
         setContent {
             GlassesTheme {
                 AuroraBackground {
@@ -75,8 +84,14 @@ class PairApproveActivity : ComponentActivity() {
                         Spacer(Modifier.height(16.dp))
                         val r = req
                         if (r == null) {
+                            val contact by RemoteControl.contact.collectAsState()
                             Text(
-                                msg ?: "Nessuna richiesta di abbinamento in sospeso.",
+                                when {
+                                    msg != null -> msg!!
+                                    loading.value -> "Chiedo la richiesta al servizio..."
+                                    contact?.ok == false -> "Servizio non raggiungibile (${contact?.why}): Tailscale acceso?"
+                                    else -> "Nessuna richiesta di abbinamento in sospeso."
+                                },
                                 color = JarvisColors.textMuted, fontSize = 15.sp, textAlign = TextAlign.Center,
                             )
                             Spacer(Modifier.height(20.dp))
@@ -122,8 +137,10 @@ class PairApproveActivity : ComponentActivity() {
                         Spacer(Modifier.height(24.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                             OutlinedButton(onClick = {
-                                RemoteControl.deny(r)
-                                finish()
+                                lifecycleScope.launch {
+                                    RemoteControl.deny(r)
+                                    finish()
+                                }
                             }) { Text("Nega") }
                             Button(
                                 onClick = { checkCode(r) },
@@ -134,6 +151,17 @@ class PairApproveActivity : ComponentActivity() {
                     }
                 }
             }
+        }
+    }
+
+    /** Notifica toccata con l'activity già aperta (singleTop): può essere una richiesta nuova. */
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        message.value = null
+        loading.value = true
+        lifecycleScope.launch {
+            RemoteControl.fetchPairRequest()
+            loading.value = false
         }
     }
 
@@ -150,7 +178,7 @@ class PairApproveActivity : ComponentActivity() {
         typed.value = ""
         wrong++
         if (wrong >= PairCode.MAX_WRONG) {
-            RemoteControl.deny(req)
+            lifecycleScope.launch { RemoteControl.deny(req) }
             message.value = "Codice diverso da quello della richiesta per $wrong volte: richiesta negata. " +
                 "Se non eri tu, qualcuno conosce l'indirizzo del telecomando: guarda gli avvisi e i dispositivi abbinati."
         } else {
@@ -188,8 +216,14 @@ class PairApproveActivity : ComponentActivity() {
                 when {
                     current?.pairId != req.pairId -> message.value = "La richiesta non è più valida."
                     expired(req) -> message.value = "Richiesta scaduta: rifai l'abbinamento dagli occhiali."
-                    !RemoteControl.approve(req, DEVICE_NAME) -> message.value = "Telecomando non collegato: approvazione non inviata."
-                    else -> finish()
+                    else -> lifecycleScope.launch {
+                        if (RemoteControl.approve(req, DEVICE_NAME)) {
+                            finish()
+                        } else {
+                            message.value = "Approvazione non accettata dal servizio (richiesta scaduta o servizio " +
+                                "non raggiungibile): rifai l'abbinamento dagli occhiali."
+                        }
+                    }
                 }
             }
 
