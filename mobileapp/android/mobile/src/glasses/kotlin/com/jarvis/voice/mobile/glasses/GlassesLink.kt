@@ -110,9 +110,10 @@ object GlassesLink {
         // Turno classico: stesso MicRecorder del telefono (FGS microphone già avviato)
         c.onLocalMicStart = { if (hasMic()) mic.start { f -> c.feedMicFrame(f) } }
         c.onLocalMicStop = { mic.stop() }
-        // Live: pattern VoIP del telefono, rotta scelta a ogni apertura (hook HFP, default spento)
+        // Live: pattern VoIP del telefono, rotta scelta a ogni apertura (hook HFP, default spento).
+        // Spento = vivavoce forzato: con "Chiamate" attivo Android sceglierebbe da solo lo SCO degli occhiali.
         val la = LocalLiveAudio(service, route = {
-            if (prefs.hfpRoute) LiveAudioRouting.Route.BLUETOOTH_SCO else LiveAudioRouting.Route.DEFAULT
+            if (prefs.hfpRoute) LiveAudioRouting.Route.BLUETOOTH_SCO else LiveAudioRouting.Route.PHONE_SPEAKER
         }) { f -> c.feedMicFrame(f) }
         liveAudio = la
         c.liveAudio = la
@@ -148,6 +149,20 @@ object GlassesLink {
         ContextCompat.checkSelfPermission(appCtx, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
     // ── ingressi ─────────────────────────────────────────────────────────────
+
+    /**
+     * Il telefono sta per avviare un turno o una live: un turno o una live degli occhiali in corso
+     * si chiude (simmetrico a [start]). Due live insieme aprirebbero due LiveAudioRouting e il primo
+     * exit() riporterebbe la modalità audio a NORMAL sotto l'altra, senza AEC.
+     */
+    fun stopForPhone() {
+        if (!_attached.value) return
+        val c = controller
+        if (c.liveHub.value || (c.state.value != HeadState.IDLE && c.state.value != HeadState.ERROR)) {
+            Log.i(TAG, "turno del telefono: chiudo quello degli occhiali")
+            c.stopEverything()
+        }
+    }
 
     /**
      * Avvia un turno o una live dagli occhiali (bottone, notifica, tile). Se c'è già un turno o
@@ -207,7 +222,7 @@ object GlassesLink {
         val c = controller
         val s = session
         val cards = combine(c.state, c.liveHub, c.liveLine, c.statusMessage) { st, live, line, err ->
-            LensStatus.card(st, live, line?.text, line?.role == "user", err)
+            LensStatus.card(st, live, line?.text, line?.fromUser == true, err)
         }
         loops = listOf(
             // Card di stato a ogni cambio, al più una ogni MIN_SEND_INTERVAL_MS (conflate tiene l'ultima)

@@ -34,6 +34,12 @@ interface GlassesBridge {
 
     fun onServiceDestroy()
 
+    /**
+     * Sta per partire un turno o una live del telefono (tap sul volto, auto_tap): un turno o una
+     * live degli occhiali in corso si chiude, un solo microfono e una sola modalità audio.
+     */
+    fun beforePhoneTurn()
+
     /** Azioni in più nella notifica del foreground service. */
     fun notificationActions(context: Context): List<NotificationCompat.Action>
 

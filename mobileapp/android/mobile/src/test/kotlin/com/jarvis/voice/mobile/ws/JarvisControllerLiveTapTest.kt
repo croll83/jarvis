@@ -573,9 +573,13 @@ class JarvisControllerLiveTapTest {
         hub.send("""{"type":"accept","call_id":"$CALL"}""")
         assertEquals(req, orch.next("live_session_active").getString("req_id"))
 
-        hub.send("""{"type":"transcript","call_id":"$CALL","role":"model","text":"Eccomi."}""")
+        hub.send("""{"type":"transcript","call_id":"$CALL","role":"caller","text":"Ci sei?"}""")
+        awaitLiveLine("Ci sei?")
+        assertTrue(c.liveLine.value!!.fromUser)
+        hub.send("""{"type":"transcript","call_id":"$CALL","role":"assistant","text":"Eccomi."}""")
         awaitLiveLine("Eccomi.")
-        assertEquals("model", c.liveLine.value!!.role)
+        assertEquals("assistant", c.liveLine.value!!.role)
+        assertFalse(c.liveLine.value!!.fromUser)
 
         // nessuna fotocamera collegata: l'hub riceve no_video
         hub.send("""{"type":"snapshot","call_id":"$CALL","req_id":"n1","fresh":true}""")
