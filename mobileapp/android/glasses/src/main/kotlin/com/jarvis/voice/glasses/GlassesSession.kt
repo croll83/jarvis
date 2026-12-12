@@ -372,8 +372,8 @@ class GlassesSession(private val scope: CoroutineScope) {
 
     /**
      * Sessione fermata mentre serviva, con i comandi degli occhiali accesi: se l'ha chiusa chi li
-     * indossa ([GlassesControls.endedByWearer]: errore SESSION_ENDED_BY_DEVICE, oppure occhiali
-     * ancora collegati e aperti) si chiude tutto e si avvisa [onEndedByWearer]; altrimenti
+     * indossa ([GlassesControls.endedByWearer]: occhiali ancora collegati, aperti e indossati) si
+     * chiude tutto e si avvisa [onEndedByWearer]; altrimenti
      * riaggancio come sempre. Lo stato della cerniera arriva dopo lo STOPPED: si guarda dopo
      * [WEARER_CHECK_DELAY_MS].
      */
@@ -387,12 +387,12 @@ class GlassesSession(private val scope: CoroutineScope) {
             if (!wanted || session !== s) return@launch
             val g = GlassesSdk.firstGlasses()
             val err = lastSessionError
-            if (!GlassesControls.endedByWearer(err, g?.link, g?.hingeOpen)) {
-                Log.i(tag, "sessione ferma (errore ${err ?: "-"}, link ${g?.link}, cerniera aperta ${g?.hingeOpen}): riaggancio")
+            if (!GlassesControls.endedByWearer(err, g?.link, g?.hingeOpen, g?.worn)) {
+                Log.i(tag, "sessione ferma (errore ${err ?: "-"}, link ${g?.link}, cerniera aperta ${g?.hingeOpen}, indossati ${g?.worn}): riaggancio")
                 scheduleReconnect()
                 return@launch
             }
-            Log.i(tag, "sessione chiusa da chi indossa gli occhiali (errore ${err ?: "-"}, link ${g?.link}): niente riaggancio")
+            Log.i(tag, "sessione chiusa da chi indossa gli occhiali (errore ${err ?: "-"}, link ${g?.link}, indossati ${g?.worn}): niente riaggancio")
             val closed = mutex.withLock {
                 if (!wanted || session !== s) return@withLock false
                 wanted = false
@@ -579,7 +579,12 @@ class GlassesSession(private val scope: CoroutineScope) {
                 inputs.errors.collect { e ->
                     if (e == null) return@collect
                     Log.w(tag, "comandi degli occhiali, errore ${e.name}: ${e.description}")
-                    if (inputsCap === inputs) inputsFailed(e.name)
+                    if (inputsCap === inputs) {
+                        inputsFailed(e.name)
+                        // Tolti dalla sessione: la prossima apertura (anche sulla stessa sessione,
+                        // lente spenta e riaccesa) li riaggancia invece di trovarli "già agganciati"
+                        scope.launch { mutex.withLock { if (session === s && inputsCap === inputs) detachInputs(s) } }
+                    }
                 }
             },
             scope.launch {
@@ -601,21 +606,30 @@ class GlassesSession(private val scope: CoroutineScope) {
     /**
      * Comandi tornati INACTIVE senza errore con la sessione ancora avviata (BirdSpotter: dopo una
      * foto tacciono e non tornano da soli): si tolgono e si riagganciano, al più
-     * [MAX_INPUTS_REVIVALS] volte per sessione. Tolti gli occhiali (doff) non si insiste.
+     * [MAX_INPUTS_REVIVALS] volte per sessione. Se il DAT li sta già riavviando (riaggancio della
+     * sessione) non si tocca niente. Tolti gli occhiali (doff) o finiti i tentativi si tolgono
+     * dalla sessione, così la prossima apertura della lente li riaggancia.
      */
     private fun reviveInputs(s: DeviceSession, dead: Inputs) {
         scope.launch {
             delay(INPUTS_REVIVE_DELAY_MS)
             mutex.withLock {
                 if (session !== s || inputsCap !== dead || s.state.value != DeviceSessionState.STARTED) return@withLock
+                // Dopo un riaggancio della sessione il DAT li riavvia da solo (INACTIVE senza
+                // errore, poi ACTIVATING e ACTIVE): se non sono più INACTIVE non si tocca niente
+                if (dead.state.value != InputsState.INACTIVE) {
+                    Log.i(tag, "comandi degli occhiali ${dead.state.value}: si riprendono da soli, niente riaggancio")
+                    return@withLock
+                }
                 if (GlassesSdk.firstGlasses()?.worn == false) {
-                    Log.i(tag, "comandi degli occhiali inattivi: occhiali tolti, non li riaggancio")
-                    _inputs.value = InputsStatus.OFF
+                    // Tolti dalla sessione: la prossima apertura della lente li riaggancia
+                    Log.i(tag, "comandi degli occhiali inattivi: occhiali tolti, li riaggancio alla prossima apertura")
+                    detachInputs(s)
                     return@withLock
                 }
                 if (inputsRevivals >= MAX_INPUTS_REVIVALS) {
                     Log.w(tag, "comandi degli occhiali inattivi: già riagganciati $inputsRevivals volte, lascio stare")
-                    _inputs.value = InputsStatus.OFF
+                    detachInputs(s)
                     return@withLock
                 }
                 inputsRevivals++
@@ -631,7 +645,16 @@ class GlassesSession(private val scope: CoroutineScope) {
         inputsJobs = emptyList()
         if (inputsCap != null) {
             inputsCap = null
-            runCatching { s.removeInputs() }.onFailure { Log.w(tag, "removeInputs: ${it.message}") }
+            try {
+                s.removeInputs().fold(
+                    onSuccess = {},
+                    onFailure = { e, _ -> Log.w(tag, "removeInputs: ${e.name} ${e.description}") },
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(tag, "removeInputs: ${e.javaClass.simpleName} ${e.message}")
+            }
         }
         if (_inputs.value != InputsStatus.FAILED) _inputs.value = InputsStatus.OFF
     }

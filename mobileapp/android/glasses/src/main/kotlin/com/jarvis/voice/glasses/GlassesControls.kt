@@ -47,8 +47,14 @@ enum class InputsStatus {
  * tocca a chi la usa (GlassesLink).
  *
  * Mappatura:
- *  - tasto di cattura (pressione breve o lunga) = "guarda": in live si chiede all'hub di guardare,
- *    a riposo parte una live che guarda subito; durante un turno classico niente (log);
+ *  - tasto di cattura (pressione breve o lunga) = "guarda". Oggi non può guardare davvero: la
+ *    fotocamera degli occhiali non c'è ([GlassesCamera.IMPLEMENTED] false), l'offer non dichiara
+ *    `video` e quindi l'hub non dichiara a Gemini lo strumento `guarda` (session.py, solo con
+ *    `channel.video_allowed`). In live si avvisa sulla lente ("Fotocamera non ancora collegata"),
+ *    a riposo parte una live normale; durante un turno classico niente (log). Quando arriverà la
+ *    fotocamera serve un messaggio `look` dedicato nell'hub, che chiami `_take_frame` con una nota
+ *    di sistema sua: il messaggio `announce` NON va bene (l'hub lo incornicia come "annuncio da
+ *    dare adesso" e Gemini lo leggerebbe ad alta voce);
  *  - Select (doppio tocco, pinch) = azione della card: nel turno come il tap sul volto (ho finito
  *    di parlare, oppure smetti di parlare), nella live chiude la live, a riposo chiude la risposta;
  *  - Nav su e giù = scorre il testo della card a pagine; Nav destra e sinistra, Back = nascondi;
@@ -57,10 +63,10 @@ enum class InputsStatus {
 object GlassesControls {
 
     enum class Action {
-        /** Live in corso: chiedere all'hub di guardare. */
-        LOOK,
-        /** A riposo: aprire una live e chiedere subito di guardare. */
-        START_LOOK,
+        /** Live in corso: "guarda" non disponibile (niente fotocamera), avviso sulla lente. */
+        NO_CAMERA,
+        /** A riposo: aprire una live normale (senza fotocamera non si può guardare). */
+        START_LIVE,
         /** Come il tap sul volto (turno classico: flush o stop della voce). */
         TAP,
         /** Chiudere live o turno e la sessione, come il tasto "Chiudi". */
@@ -72,23 +78,19 @@ object GlassesControls {
         NONE,
     }
 
-    /**
-     * Nota per il modello della live (messaggio `announce` dell'hub, unico canale oggi da telefono a
-     * Gemini): chiede di usare lo strumento `guarda`.
-     */
-    const val LOOK_NOTE =
-        "chi indossa gli occhiali ha premuto il tasto della fotocamera: usa subito lo strumento guarda e descrivi in breve cosa vedi."
+    /** Avviso sulla lente quando si preme il tasto di cattura in live senza fotocamera. */
+    const val NO_CAMERA_NOTICE = "Fotocamera non ancora collegata"
 
-    /** Tra due "guarda" dal tasto di cattura: una pressione ripetuta non apre due richieste. */
-    const val LOOK_DEBOUNCE_MS = 3_000L
+    /** Tra due pressioni del tasto di cattura: una pressione ripetuta non apre due live. */
+    const val CAPTURE_DEBOUNCE_MS = 3_000L
 
     fun decide(input: GlassesInput, live: Boolean, state: HeadState): Action {
         val idle = !live && (state == HeadState.IDLE || state == HeadState.ERROR)
         return when (input) {
             is GlassesInput.Capture -> when {
                 input.press == GlassesInput.CapturePress.DOUBLE_PRESS -> Action.NONE
-                live -> Action.LOOK
-                idle -> Action.START_LOOK
+                live -> Action.NO_CAMERA
+                idle -> Action.START_LIVE
                 else -> Action.NONE
             }
             is GlassesInput.Select -> when {
@@ -109,12 +111,16 @@ object GlassesControls {
 
     /**
      * La sessione si è fermata da sola mentre serviva: è stato chi indossa gli occhiali (tocco
-     * prolungato sul touchpad, "Hey Meta", un'altra app) e non una caduta? Sì se il DAT lo dice
-     * (SESSION_ENDED_BY_DEVICE) o se gli occhiali risultano ancora collegati e aperti: allora la
-     * live si chiude pulita invece di riagganciare. Occhiali piegati o scollegati = riaggancio.
+     * prolungato sul touchpad, "Hey Meta", un'altra app) e non una caduta? Non misurato sugli
+     * occhiali veri (T8 della lab, fase "piega e riapri"), quindi la regola è stretta: occhiali
+     * ancora collegati, aperti e indossati, oppure collegati e aperti con SESSION_ENDED_BY_DEVICE se
+     * lo stato "indossati" non è noto. Allora la live si chiude pulita invece di riagganciare.
+     * Piegati, scollegati, tolti o stato sconosciuto = riaggancio, come nella 0.5.0.
      */
-    fun endedByWearer(lastError: String?, link: GlassesLinkState?, hingeOpen: Boolean?): Boolean =
-        lastError == "SESSION_ENDED_BY_DEVICE" || (link == GlassesLinkState.CONNECTED && hingeOpen == true)
+    fun endedByWearer(lastError: String?, link: GlassesLinkState?, hingeOpen: Boolean?, worn: Boolean?): Boolean {
+        if (link != GlassesLinkState.CONNECTED || hingeOpen != true) return false
+        return worn == true || (worn == null && lastError == "SESSION_ENDED_BY_DEVICE")
+    }
 }
 
 /**

@@ -955,18 +955,6 @@ class JarvisController(
         else Log.w(tag, "announce non inoltrato: sessione hub non attiva")
     }
 
-    /**
-     * Nota del device per il modello della live in corso (messaggio `announce` dell'hub, lo stesso
-     * degli annunci dell'orchestrator): occhiali, tasto di cattura = "guarda". false = nessuna
-     * sessione hub accettata, non inviata.
-     */
-    fun sendHubAnnounce(text: String, urgent: Boolean = false): Boolean {
-        val h = hub ?: return false
-        if (!hubAccepted) return false
-        val msg = JSONObject().put("type", "announce").put("call_id", h.callId).put("text", text).put("urgent", urgent)
-        return h.sendControl(msg.toString())
-    }
-
     private fun newReqId(): String = java.util.UUID.randomUUID().toString().replace("-", "").take(16)
     private fun setState(s: HeadState) {
         if (s != HeadState.ERROR) _statusMessage.value = null  // il messaggio vive solo in ERROR

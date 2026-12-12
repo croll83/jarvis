@@ -12,6 +12,7 @@ import com.jarvis.voice.glasses.GlassesControls
 import com.jarvis.voice.glasses.GlassesInput
 import com.jarvis.voice.glasses.GlassesSdk
 import com.jarvis.voice.glasses.GlassesSession
+import com.jarvis.voice.glasses.InputsStatus
 import com.jarvis.voice.glasses.LensAutoOff
 import com.jarvis.voice.glasses.LensCard
 import com.jarvis.voice.glasses.LensFrames
@@ -55,11 +56,13 @@ import kotlinx.coroutines.launch
  *    Display ([LensPolicy]). Da sola la lente non si spegne mai (fase 0, T2/T2b);
  *  - ogni card ha il tasto "Chiudi", che chiude la live o il turno e la sessione.
  *  - comandi degli occhiali ([GlassesPrefs.glassesControls], capability Inputs, Beta), vedi
- *    [GlassesControls]: tasto di cattura = guarda, doppio tocco o pinch = azione della card,
- *    swipe su e giù = scorri, swipe laterale = nascondi; tap singolo (pausa di sistema) = microfono
- *    della live muto finché non si riprende; tocco prolungato (sessione chiusa dagli occhiali) =
- *    live o turno chiusi invece del riaggancio. Senza Inputs (negata, non disponibile) restano il
- *    tasto "Chiudi" e i comandi del telefono.
+ *    [GlassesControls]: tasto di cattura = guarda (senza fotocamera: avviso in live, live normale
+ *    a riposo), doppio tocco o pinch = azione della card, swipe su e giù = scorri, swipe laterale =
+ *    nascondi; tap singolo (pausa di sistema) = microfono della live muto finché non si riprende;
+ *    tocco prolungato (sessione chiusa dagli occhiali) = live o turno chiusi invece del riaggancio.
+ *    Con i comandi attivi la sessione resta aperta per tutta la live (a lente spenta resta solo
+ *    Inputs) e si chiude a live finita. Senza Inputs (negata, non disponibile) tutto come nella
+ *    0.5.0: tasto "Chiudi" e comandi del telefono.
  *
  * Audio: per ora quello del telefono (mic del telefono, voce sul Bluetooth che Android sceglie).
  * L'HFP degli occhiali è un hook spento ([GlassesPrefs.hfpRoute], TODO fase 0).
@@ -107,8 +110,9 @@ object GlassesLink {
     private val inputQueue = Channel<GlassesInput>(64, BufferOverflow.DROP_OLDEST)
     /** Doppio tocco e tasto "Chiudi" della card per lo stesso gesto: se ne esegue uno. */
     private val selectDedupe = SelectDedupe(SystemClock::elapsedRealtime)
-    @Volatile private var lastLookAt = 0L
-    private var lookJob: Job? = null
+    @Volatile private var lastCaptureAt = 0L
+    /** Avviso temporaneo nel meta della card ("Fotocamera non ancora collegata") e sua scadenza. */
+    @Volatile private var notice: Pair<String, Long>? = null
     /** Pagina della card sulla lente (Nav su e giù), azzerata a ogni novità. */
     @Volatile private var pageIndex = 0
 
@@ -128,11 +132,8 @@ object GlassesLink {
 
     /** Pausa minima prima di riprovare ad aprire dopo un'apertura fallita (e solo con una card nuova). */
     private const val FAILED_RETRY_MS = 3_000L
-    /** "Guarda": quanto si aspetta che l'hub accetti la live per mandare la nota. */
-    private const val LOOK_WAIT_MS = 12_000L
-    /** "Guarda" a riposo: senza sessione hub dopo questo tempo la live è stata rifiutata. */
-    private const val LOOK_NO_LIVE_MS = 4_000L
-    private const val LOOK_POLL_MS = 250L
+    /** Quanto resta l'avviso del tasto di cattura nel meta della card. */
+    private const val NOTICE_MS = 4_000L
 
     /** Sveglia il pilota della lente (card nuova, stato della sessione, scadenza): conflated. */
     private val lensKick = Channel<Unit>(Channel.CONFLATED)
@@ -195,7 +196,7 @@ object GlassesLink {
         loops.forEach { it.cancel() }
         loops = emptyList()
         offTimer?.cancel()
-        lookJob?.cancel()
+        notice = null
         val c = controller
         c.liveMicMuted = false
         _micMuted.value = false
@@ -310,16 +311,22 @@ object GlassesLink {
             Log.i(TAG, "comando occhiali $input ignorato: comandi spenti nelle impostazioni")
             return
         }
-        if (input is GlassesInput.Select && !selectDedupe.accept(SelectDedupe.Kind.SELECT)) {
+        val c = controller
+        val action = GlassesControls.decide(input, c.liveHub.value, c.state.value)
+        // Dedup solo per un Select che fa qualcosa: uno a vuoto (CONNECTING) non deve scartare
+        // un vero tocco su "Chiudi" subito dopo
+        if (input is GlassesInput.Select && action != GlassesControls.Action.NONE &&
+            !selectDedupe.accept(SelectDedupe.Kind.SELECT)
+        ) {
             Log.i(TAG, "Select subito dopo il tasto della card: già eseguito")
             return
         }
-        val c = controller
-        val action = GlassesControls.decide(input, c.liveHub.value, c.state.value)
         Log.i(TAG, "comando occhiali $input: $action")
         when (action) {
-            GlassesControls.Action.LOOK -> requestLook(startLive = false)
-            GlassesControls.Action.START_LOOK -> requestLook(startLive = true)
+            GlassesControls.Action.NO_CAMERA -> if (captureDebounced()) showNotice(GlassesControls.NO_CAMERA_NOTICE)
+            GlassesControls.Action.START_LIVE -> if (captureDebounced()) {
+                if (!start(Mode.LIVE)) Log.w(TAG, "tasto di cattura: service non attivo, live non avviata")
+            }
             GlassesControls.Action.TAP -> {
                 autoOff.arm()
                 lensFrames.userInput()
@@ -333,36 +340,34 @@ object GlassesLink {
         }
     }
 
+    /** Tasto di cattura: true = da eseguire, false = ripetuto entro [GlassesControls.CAPTURE_DEBOUNCE_MS]. */
+    private fun captureDebounced(): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastCaptureAt < GlassesControls.CAPTURE_DEBOUNCE_MS) {
+            Log.i(TAG, "tasto di cattura ripetuto entro ${GlassesControls.CAPTURE_DEBOUNCE_MS} ms: ignorato")
+            return false
+        }
+        lastCaptureAt = now
+        return true
+    }
+
     /**
-     * "Guarda" dal tasto di cattura: la nota [GlassesControls.LOOK_NOTE] va all'hub appena la live
-     * è accettata. [startLive] = a riposo: prima si apre la live (se l'orchestrator la rifiuta si
-     * resta nel turno classico e la nota non parte: basta dire "cosa vedi?").
+     * Avviso per [NOTICE_MS] nel meta della card in corso (riaccende la lente se si era spenta per
+     * il silenzio). TODO(fase 2 DAT): con la fotocamera degli occhiali il tasto di cattura manderà
+     * all'hub un messaggio `look` dedicato (da aggiungere all'hub, vedi [GlassesControls]).
      */
-    private fun requestLook(startLive: Boolean) {
-        val t0 = SystemClock.elapsedRealtime()
-        if (t0 - lastLookAt < GlassesControls.LOOK_DEBOUNCE_MS) {
-            Log.i(TAG, "guarda: richiesta ripetuta entro ${GlassesControls.LOOK_DEBOUNCE_MS} ms, ignorata")
+    private fun showNotice(text: String) {
+        if (!autoOff.extend()) {
+            Log.i(TAG, "avviso \"$text\": niente card sulla lente, solo log")
             return
         }
-        lastLookAt = t0
-        autoOff.arm()
-        if (startLive && !start(Mode.LIVE)) {
-            Log.w(TAG, "guarda: service non attivo, live non avviata")
-            return
-        }
-        lookJob?.cancel()
-        lookJob = scope.launch {
-            val c = controller
-            while (SystemClock.elapsedRealtime() - t0 < LOOK_WAIT_MS) {
-                if (c.sendHubAnnounce(GlassesControls.LOOK_NOTE)) {
-                    Log.i(TAG, "guarda: richiesta all'hub dopo ${SystemClock.elapsedRealtime() - t0} ms")
-                    return@launch
-                }
-                // Live rifiutata (turno classico) o già chiusa: niente nota
-                if (!c.liveHub.value && SystemClock.elapsedRealtime() - t0 > LOOK_NO_LIVE_MS) break
-                delay(LOOK_POLL_MS)
-            }
-            Log.w(TAG, "guarda: nessuna live accettata dall'hub, richiesta non inviata")
+        val until = SystemClock.elapsedRealtime() + NOTICE_MS
+        notice = text to until
+        lensKick.trySend(Unit)
+        scope.launch {
+            delay(NOTICE_MS)
+            if (notice?.second == until) notice = null
+            lensKick.trySend(Unit)
         }
     }
 
@@ -402,8 +407,21 @@ object GlassesLink {
         _micMuted.value = mute
     }
 
-    /** Card da tenere sulla lente adesso, alla pagina scelta. */
-    private fun currentCard(): LensCard? = autoOff.current()?.let { LensStatus.page(it, pageIndex) }
+    /**
+     * Card da tenere sulla lente adesso. Con i comandi attivi alla pagina scelta (Nav su e giù) e
+     * con l'eventuale avviso nel meta; senza, la card tagliata com'è (come nella 0.5.0).
+     */
+    private fun currentCard(): LensCard? {
+        val card = autoOff.current() ?: return null
+        if (!controlsActive()) return card
+        val paged = LensStatus.page(card, pageIndex)
+        val n = notice?.takeIf { SystemClock.elapsedRealtime() < it.second } ?: return paged
+        return paged.copy(meta = n.first)
+    }
+
+    /** Preferenza accesa e Inputs attiva sulla sessione: solo allora i comandi degli occhiali contano. */
+    private fun controlsActive(): Boolean =
+        prefs.glassesControls && session.inputs.value == InputsStatus.ACTIVE
 
     // ── onboarding: prova della lente ───────────────────────────────────────
 
@@ -538,13 +556,16 @@ object GlassesLink {
 
     /** Niente da mostrare: sessione chiusa, o solo il Display tolto se un'altra capability la usa. */
     private suspend fun lensOff(s: GlassesSession) {
-        val keepSession = GlassesCamera.IMPLEMENTED || prefs.hfpRoute
+        // Con i comandi attivi la sessione resta per tutta la live: a lente spenta il tasto di
+        // cattura e il tap singolo (pausa) restano a Jarvis invece di tornare a Meta. A live
+        // finita (busy false) si chiude come sempre.
+        val keepSession = GlassesCamera.IMPLEMENTED || prefs.hfpRoute || (controlsActive() && controller.liveHub.value)
         // In pausa con i comandi accesi la sessione resta: il tap che la riprende riaccende il mic
         when (LensPolicy.whenOff(s.status.value, busyNow, keepSession, holdPaused = prefs.glassesControls)) {
             // Chiusa, oppure un'apertura in corso: il cambio di stato sveglia di nuovo il pilota
             LensPolicy.OffAction.NONE -> {}
             LensPolicy.OffAction.RELEASE_DISPLAY -> {
-                Log.i(TAG, "niente di nuovo da mostrare: lente spenta, sessione aperta per fotocamera o HFP")
+                Log.i(TAG, "niente di nuovo da mostrare: lente spenta, sessione aperta (fotocamera, HFP o comandi in live)")
                 s.releaseDisplay()
             }
             // Anche dopo un errore: smonta una sessione rimasta a metà (close è idempotente)
