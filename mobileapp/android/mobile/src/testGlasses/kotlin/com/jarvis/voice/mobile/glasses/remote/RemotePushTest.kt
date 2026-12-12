@@ -136,6 +136,13 @@ class RemotePushTest {
         assertTrue(gate.check(signed("t" to "pair", "id" to "p2", "exp" to (now + 60_000).toString()), key) is RemotePushGate.Verdict.Drop)
     }
 
+    @Test fun `abbinamento con pair_id diverso dall'id firmato scartato`() {
+        val m = signed("t" to "pair", "id" to "p3", "exp" to (now + 60_000).toString()) + ("pair_id" to "altro")
+        assertTrue(gate.check(m, key) is RemotePushGate.Verdict.Drop)
+        val ok = signed("t" to "pair", "id" to "p4", "exp" to (now + 60_000).toString()) + ("pair_id" to "p4")
+        assertEquals(RemotePushGate.Verdict.Accept(RemotePush.Pair("p4", "p4", now + 60_000)), gate.check(ok, key))
+    }
+
     @Test fun `avviso in ritardo accettato comunque`() {
         now = 1765627200000L + 3_600_000L
         assertTrue(gate.check(vAlert, key) is RemotePushGate.Verdict.Accept)

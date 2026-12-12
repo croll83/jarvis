@@ -35,6 +35,8 @@ object RemoteReason {
     const val EXPIRED = "expired"
     /** Il telefono ha mostrato la notifica "tocca per parlare": il comando parte al tocco. */
     const val TAP_NEEDED = "tap_needed"
+    /** Servirebbe la notifica "tocca per parlare", ma le notifiche di Jarvis sono spente. */
+    const val NOTIFICATIONS_OFF = "notifications_off"
     /** Comando fuori dalla lista: per il servizio diventa `phone_error`. */
     const val UNKNOWN_CMD = "unknown_cmd"
 }

@@ -35,12 +35,14 @@ class RemoteDispatcherTest {
     /** Risposta del servizio all'ack: true = keep, false = chiudi, null = rete giù. */
     private var keep: Boolean? = true
     private val micDenied = mutableListOf<String>()
+    /** La notifica "tocca per parlare" si può mostrare (notifiche accese). */
+    private var tapShown = false
     private val d = RemoteDispatcher(
         target = target,
         runOnMain = { if (queueMain) mainQueue.addLast(it) else it() },
         runIo = { if (queueIo) ioQueue.addLast(it) else it() },
         ack = { acks += it; if (it.id in keepFor) keepFor[it.id] else keep },
-        onMicDenied = { micDenied += it.id },
+        onMicDenied = { micDenied += it.id; tapShown },
         clock = { now },
     )
     private val meta = PushMeta(PushMeta.HIGH, 300)
@@ -85,9 +87,15 @@ class RemoteDispatcherTest {
 
     @Test fun `microfono negato propone la notifica`() {
         target.armed = false
-        assertFail(RemoteReason.MIC_DENIED, send(RemoteCmd.LIVE))
+        tapShown = true
+        // notifica mostrata: la lente dice di toccarla, come per il ripiego di RemoteWake
+        assertFail(RemoteReason.TAP_NEEDED, send(RemoteCmd.LIVE))
         assertTrue(target.calls.isEmpty())
         assertEquals(listOf("id1"), micDenied)
+        // notifiche spente: resta mic_denied
+        tapShown = false
+        assertFail(RemoteReason.MIC_DENIED, send(RemoteCmd.ASK))
+        assertEquals(listOf("id1", "id2"), micDenied)
     }
 
     @Test fun `telecomando spento`() {

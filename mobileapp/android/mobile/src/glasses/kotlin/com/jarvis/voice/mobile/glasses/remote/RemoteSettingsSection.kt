@@ -71,7 +71,7 @@ fun RemoteSettingsSection(resumeTick: Int) {
     var busy by remember { mutableStateOf(false) }
     var confirmRevoke by remember { mutableStateOf<PairedDevice?>(null) }
     val overlay = remember(resumeTick) { Settings.canDrawOverlays(ctx) }
-    val notifications = remember(resumeTick) { notificationsOk(ctx) }
+    val notifications = remember(resumeTick) { notificationsOk(ctx) && RemoteControl.commandNotificationsOk(ctx) }
     val mic = remember(resumeTick) { GlassesChecks.granted(ctx, Manifest.permission.RECORD_AUDIO) }
     val firebase = FirebaseInit.status
 
@@ -149,25 +149,32 @@ fun RemoteSettingsSection(resumeTick: Int) {
             "Consentito: un comando dagli occhiali apre Jarvis per un attimo anche a telefono bloccato, e il microfono parte da solo."
         } else {
             "Non consentito: a ogni comando compare la notifica \"tocca per parlare\" e la lente dice di toccarla. " +
-                "Impostazioni, App, Jarvis, \"Mostra sopra altre app\": Consentito."
+                "Impostazioni, App, Jarvis, \"Mostra sopra altre app\": Consentito. Se l'interruttore è grigio " +
+                "(\"Impostazione con limitazioni\", app installata fuori dal Play Store): prima \"Info app\", " +
+                "menu ⋮ in alto a destra, \"Consenti impostazioni con limitazioni\", conferma, poi di nuovo qui."
         },
     ) {
         if (!overlay) {
-            OutlinedButton(onClick = {
-                runCatching {
-                    ctx.startActivity(
-                        Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${ctx.packageName}"))
-                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    )
-                }.onFailure { GlassesChecks.openAppSettings(ctx) }
-            }) { Text("Apri \"Mostra sopra altre app\"") }
+            Row {
+                OutlinedButton(onClick = {
+                    runCatching {
+                        ctx.startActivity(
+                            Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${ctx.packageName}"))
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        )
+                    }.onFailure { GlassesChecks.openAppSettings(ctx) }
+                }) { Text("Apri \"Mostra sopra altre app\"") }
+                // Il menu ⋮ con "Consenti impostazioni con limitazioni" sta in Info app
+                TextButton(onClick = { GlassesChecks.openAppSettings(ctx) }) { Text("Info app") }
+            }
         }
     }
     CheckCard(
         state = if (notifications) CheckState.OK else CheckState.KO,
         title = "Notifiche",
         detail = "Servono per \"tocca per parlare\", le richieste di abbinamento, la prova e la notifica di Jarvis " +
-            "durante il turno. Anche sulla schermata di blocco.",
+            "durante il turno, anche sulla schermata di blocco. Anche il canale \"Comandi del telecomando\" deve " +
+            "restare acceso: senza, la lente dice \"Notifiche di Jarvis spente sul telefono\".",
     ) {
         if (!notifications) TextButton(onClick = { GlassesChecks.openAppSettings(ctx) }) { Text("Impostazioni app") }
     }
@@ -257,8 +264,9 @@ fun RemoteSettingsSection(resumeTick: Int) {
 
     Text("Finestra calda", color = JarvisColors.textPrimary, fontSize = 14.sp, modifier = Modifier.padding(top = 10.dp))
     Hint(
-        "Dopo un comando dagli occhiali Jarvis resta pronto per questo tempo: il comando dopo parte subito, senza " +
-            "riaccendere lo schermo. Intanto la notifica di Jarvis è visibile."
+        "Dopo un comando dagli occhiali, o dopo che hai chiuso l'app, Jarvis resta pronto per questo tempo: il " +
+            "comando dopo parte subito, senza riaccendere lo schermo. Intanto la notifica di Jarvis è visibile, poi " +
+            "sparisce da sola."
     )
     for (m in GlassesPrefs.WARM_CHOICES_MIN) {
         Row(

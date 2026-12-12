@@ -123,7 +123,8 @@ object DatGlassesBridge : GlassesBridge {
     /**
      * MainActivity in primo piano: il foreground service avviato dal telecomando si fermerebbe
      * dopo la finestra calda anche con l'app aperta, e uno fermato nel frattempo lascerebbe la
-     * home senza microfono. Un avvio dall'app lo rende dell'app (vedi RemoteControl.onServiceStart).
+     * home senza microfono. Un avvio dall'app lo rende dell'app (vedi RemoteControl.onServiceStart)
+     * finché Jarvis resta in primo piano; poi torna alla finestra calda e si ferma da solo.
      */
     private fun claimServiceForApp(context: Context) {
         if (GlassesLink.attached.value && !RemoteControl.serviceOwnedByRemote) return

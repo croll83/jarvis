@@ -18,8 +18,11 @@ class RemoteDispatcher(
     private val runIo: (() -> Unit) -> Unit,
     /** POST /phone/ack: true = il comando vale ancora; false o null (rete) = da chiudere. */
     private val ack: (RemoteAck) -> Boolean?,
-    /** Rifiuto per microfono negato: si mostra la notifica "tocca per parlare". */
-    private val onMicDenied: (RemotePush.Cmd) -> Unit = {},
+    /**
+     * Rifiuto per microfono negato: si mostra la notifica "tocca per parlare". true = mostrata,
+     * e l'ack diventa `tap_needed` (la lente dice di toccarla); false = notifiche spente.
+     */
+    private val onMicDenied: (RemotePush.Cmd) -> Boolean = { false },
     private val clock: () -> Long = System::currentTimeMillis,
 ) {
     /** Ultimo comando avviato (solo thread principale): un `keep:false` lo chiude. */
@@ -52,9 +55,13 @@ class RemoteDispatcher(
         runOnMain {
             val result = execute(cmd, tapped, checkGlasses)
             if (tapped) return@runOnMain
-            if (!result.ok && result.reason == RemoteReason.MIC_DENIED) onMicDenied(cmd)
+            val reason = if (!result.ok && result.reason == RemoteReason.MIC_DENIED && onMicDenied(cmd)) {
+                RemoteReason.TAP_NEEDED
+            } else {
+                result.reason
+            }
             val started = result.ok && result.result == RemoteAck.RESULT_STARTED
-            val out = if (result.ok) RemoteAck.ok(cmd.id, result.result!!, meta) else RemoteAck.fail(cmd.id, result.reason!!, meta)
+            val out = if (result.ok) RemoteAck.ok(cmd.id, result.result!!, meta) else RemoteAck.fail(cmd.id, reason!!, meta)
             runIo {
                 val keep = ack(out)
                 if (started && keep != true) {
