@@ -150,6 +150,18 @@ object GlassesLink {
     /** true con il foreground service vivo: solo allora gli occhiali possono usare il microfono. */
     val attached: StateFlow<Boolean> = _attached.asStateFlow()
 
+    private val _micArmed = MutableStateFlow(false)
+    /**
+     * Il foreground service ha il tipo microphone: solo allora un ingresso a telefono bloccato
+     * registra davvero. false dopo un riavvio da background (Android 14+); torna true alla prima
+     * apertura dell'app ([com.jarvis.voice.mobile.service.JarvisForegroundService.rearm]).
+     */
+    val micArmed: StateFlow<Boolean> = _micArmed.asStateFlow()
+
+    fun setMicArmed(armed: Boolean) {
+        _micArmed.value = armed
+    }
+
     @Volatile private var pendingStart: Pair<Mode, Long>? = null
     /** Card di prova dell'onboarding sulla lente: la card di stato e la chiusura a riposo aspettano. */
     @Volatile private var lensTest = false
@@ -241,7 +253,7 @@ object GlassesLink {
     fun start(mode: Mode): Boolean {
         if (!_attached.value) return false
         val c = controller
-        val idle = !c.liveHub.value && (c.state.value == HeadState.IDLE || c.state.value == HeadState.ERROR)
+        val idle = !isBusy()
         if (idle) {
             // Un solo microfono: un turno o una live del telefono in corso si chiude
             val phone = JarvisRuntime.controller
@@ -255,6 +267,12 @@ object GlassesLink {
         Log.i(TAG, "ingresso occhiali $mode (idle=$idle)")
         if (mode == Mode.LIVE) c.requestLive() else c.onTap()
         return true
+    }
+
+    /** Turno o live degli occhiali in corso (un ingresso adesso varrebbe come un tap). */
+    fun isBusy(): Boolean {
+        val c = controller
+        return c.liveHub.value || (c.state.value != HeadState.IDLE && c.state.value != HeadState.ERROR)
     }
 
     /** Come [start], ma se il service non c'è ancora parte appena arriva (app aperta dal tile). */

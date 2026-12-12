@@ -35,6 +35,20 @@ interface GlassesBridge {
     fun onServiceDestroy()
 
     /**
+     * Tipi del foreground service da provare in ordine (Android 10+): vale il primo che Android
+     * accetta. Da Android 14 il tipo microphone si ottiene solo con l'app visibile; un riavvio da
+     * background (START_STICKY, boot) ripiega sui tipi successivi. Standard: solo microphone.
+     */
+    fun fgsTypeAttempts(): IntArray
+
+    /**
+     * Esito di startForeground: [armed] = il service ha il tipo microphone (il microfono si può
+     * usare anche a telefono bloccato). Chiamato a ogni avvio e a ogni riarmo, prima di
+     * [onServiceCreate] al primo avvio.
+     */
+    fun onMicArmed(context: Context, armed: Boolean)
+
+    /**
      * Sta per partire un turno o una live del telefono (tap sul volto, auto_tap): un turno o una
      * live degli occhiali in corso si chiude, un solo microfono e una sola modalità audio.
      */

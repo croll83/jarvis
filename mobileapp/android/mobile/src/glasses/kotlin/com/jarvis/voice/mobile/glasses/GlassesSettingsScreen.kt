@@ -41,6 +41,8 @@ import com.jarvis.voice.glasses.InputsStatus
 import com.jarvis.voice.glasses.LensAutoOff
 import com.jarvis.voice.glasses.Registration
 import com.jarvis.voice.mobile.core.JarvisRuntime
+import com.jarvis.voice.mobile.glasses.remote.RemoteControl
+import com.jarvis.voice.mobile.glasses.remote.RemoteSettingsSection
 import com.jarvis.voice.mobile.ui.JarvisColors
 
 /** Impostazioni degli occhiali: stato, registrazione, device_id, ingresso del tile, hook di fase 0. */
@@ -166,6 +168,8 @@ fun GlassesSettingsScreen(resumeTick: Int, onWizard: () -> Unit, onClose: () -> 
             )
         }
 
+        RemoteSettingsSection(resumeTick)
+
         SectionTitle("Spegnimento della lente")
         Hint(
             "La lente degli occhiali non si spegne da sola finché Jarvis la usa, e consuma batteria: la spegne " +
@@ -202,7 +206,7 @@ fun GlassesSettingsScreen(resumeTick: Int, onWizard: () -> Unit, onClose: () -> 
                     color = JarvisColors.textMuted, fontSize = 12.sp,
                 )
             }
-            Switch(checked = hfp, onCheckedChange = { hfp = it; prefs.hfpRoute = it }, modifier = Modifier.padding(start = 12.dp))
+            Switch(checked = hfp, onCheckedChange = { hfp = it; prefs.hfpRoute = it; RemoteControl.refreshState() }, modifier = Modifier.padding(start = 12.dp))
         }
 
         Spacer(Modifier.height(20.dp))
