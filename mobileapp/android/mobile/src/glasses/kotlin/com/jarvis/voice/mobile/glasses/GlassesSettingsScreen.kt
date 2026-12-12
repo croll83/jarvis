@@ -1,0 +1,193 @@
+package com.jarvis.voice.mobile.glasses
+
+import android.app.Activity
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.jarvis.voice.glasses.GlassesSdk
+import com.jarvis.voice.glasses.GlassesSession
+import com.jarvis.voice.glasses.LensWake
+import com.jarvis.voice.glasses.Registration
+import com.jarvis.voice.mobile.core.JarvisRuntime
+import com.jarvis.voice.mobile.ui.JarvisColors
+
+/** Impostazioni degli occhiali: stato, registrazione, device_id, ingresso del tile, hook di fase 0. */
+@Composable
+fun GlassesSettingsScreen(resumeTick: Int, onWizard: () -> Unit, onClose: () -> Unit) {
+    val ctx = LocalContext.current
+    val activity = ctx as? Activity
+    val prefs = GlassesLink.prefs
+    val config = JarvisRuntime.config
+    val registration by GlassesSdk.registration.collectAsState()
+    val devices by GlassesSdk.devices.collectAsState()
+    val lens by GlassesLink.session.status.collectAsState()
+    val lensError by GlassesLink.session.error.collectAsState()
+    var glassesId by remember(resumeTick) { mutableStateOf(config.glassesDeviceId) }
+    var idSaved by remember { mutableStateOf(false) }
+    var tileMode by remember { mutableStateOf(prefs.tileMode) }
+    var hfp by remember { mutableStateOf(prefs.hfpRoute) }
+    var wake by remember { mutableStateOf(prefs.lensWake) }
+    var confirmUnregister by remember { mutableStateOf(false) }
+
+    Column(
+        Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()
+            .padding(horizontal = 20.dp, vertical = 12.dp).verticalScroll(rememberScrollState()),
+    ) {
+        Text("Occhiali Meta", color = JarvisColors.textPrimary, fontWeight = FontWeight.Bold, fontSize = 26.sp)
+
+        SectionTitle("Stato")
+        val g = devices.values.firstOrNull()
+        CheckCard(
+            state = if (registration == Registration.REGISTERED) CheckState.OK else CheckState.KO,
+            title = "Registrazione: ${registration.label()}",
+            detail = (g?.let {
+                "${it.name.ifEmpty { it.model }}: firmware ${it.firmware.ifEmpty { "?" }}, batteria ${it.batteryPct}%, " +
+                    (if (it.connected) "collegati" else "non collegati")
+            } ?: "Nessun occhiale visto dal DAT.") +
+                "\nLente: " + when (lens) {
+                    GlassesSession.Status.READY -> "aperta"
+                    GlassesSession.Status.FAILED -> lensError ?: "non disponibile"
+                    GlassesSession.Status.PAUSED -> "in pausa"
+                    GlassesSession.Status.RECONNECTING -> "riaggancio in corso"
+                    GlassesSession.Status.OPENING -> "in apertura"
+                    GlassesSession.Status.CLOSED -> "chiusa (si apre a ogni richiesta)"
+                },
+        ) {
+            OutlinedButton(onClick = onWizard) { Text("Configurazione guidata") }
+            TextButton(onClick = { prefs.resetOnboarding(); onWizard() }) { Text("Rifai da capo") }
+            if (registration == Registration.REGISTERED) {
+                TextButton(onClick = { confirmUnregister = true }) { Text("Annulla registrazione", color = JarvisColors.red) }
+            }
+        }
+
+        SectionTitle("device_id degli occhiali")
+        OutlinedTextField(
+            value = glassesId,
+            onValueChange = { glassesId = it.uppercase(); idSaved = false },
+            label = { Text("device_id occhiali") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Hint(
+            "Un dispositivo a sé per l'orchestrator, come il watch (tipo AndroidPhone, nessuna modifica lato " +
+                "server). Nel pannello imposta forced_user_id e la casa. Il cambio vale dal prossimo avvio dell'app." +
+                if (idSaved) "\nSalvato." else ""
+        )
+        Row {
+            OutlinedButton(onClick = {
+                if (glassesId.isNotBlank()) config.glassesDeviceId = glassesId
+                glassesId = config.glassesDeviceId
+                idSaved = true
+            }) { Text("Salva device_id") }
+        }
+
+        SectionTitle("Ingresso principale")
+        Hint("Cosa fa il tile \"Jarvis occhiali\". Con una live o un turno in corso, il tile li chiude.")
+        for (m in GlassesLink.Mode.values()) {
+            Choice(
+                selected = tileMode == m,
+                title = if (m == GlassesLink.Mode.LIVE) "Sessione live" else "Turno classico",
+                subtitle = if (m == GlassesLink.Mode.LIVE) {
+                    "live_start all'orchestrator; se non la concede, turno classico"
+                } else {
+                    "come il tap sul volto"
+                },
+                onSelect = { tileMode = m; prefs.tileMode = m },
+            )
+        }
+
+        SectionTitle("Sperimentale (prove della fase 0)", color = JarvisColors.gold)
+        Hint("Valori di default finché le prove con gli occhiali veri non dicono come tararli.")
+        Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Voce e microfono sugli occhiali (HFP)", color = JarvisColors.textPrimary, fontSize = 14.sp)
+                Text(
+                    "Spento = audio del telefono come oggi. Acceso = la live usa il Bluetooth \"Chiamate\" degli " +
+                        "occhiali. Da provare: con alcuni firmware chiude la sessione della lente.",
+                    color = JarvisColors.textMuted, fontSize = 12.sp,
+                )
+            }
+            Switch(checked = hfp, onCheckedChange = { hfp = it; prefs.hfpRoute = it }, modifier = Modifier.padding(start = 12.dp))
+        }
+        Text("Lente sempre accesa", color = JarvisColors.textPrimary, fontSize = 14.sp, modifier = Modifier.padding(top = 8.dp))
+        for (w in LensWake.CHOICES) {
+            Choice(
+                selected = wake == w,
+                title = when (w) {
+                    LensWake.None -> "No (la lente si spegne dopo circa 25 s)"
+                    is LensWake.KeepAlive -> "Reinvia la card ogni ${w.seconds} s"
+                },
+                subtitle = "",
+                onSelect = { wake = w; prefs.lensWake = w },
+            )
+        }
+
+        Spacer(Modifier.height(20.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+            Button(onClick = onClose, colors = ButtonDefaults.buttonColors(containerColor = JarvisColors.cyan)) { Text("Chiudi") }
+        }
+        Spacer(Modifier.height(24.dp))
+    }
+
+    if (confirmUnregister) {
+        AlertDialog(
+            onDismissRequest = { confirmUnregister = false },
+            title = { Text("Annullare la registrazione?") },
+            text = { Text("Jarvis non potrà più usare gli occhiali finché non rifai la registrazione (passo 3 della configurazione).") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmUnregister = false
+                    GlassesLink.closeFromLens()
+                    activity?.let { GlassesSdk.startUnregistration(it) }
+                    prefs.onboardingDone = false
+                }) { Text("Annulla registrazione") }
+            },
+            dismissButton = { TextButton(onClick = { confirmUnregister = false }) { Text("Indietro") } },
+        )
+    }
+}
+
+@Composable
+private fun Choice(selected: Boolean, title: String, subtitle: String, onSelect: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().selectable(selected = selected, onClick = onSelect).padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        RadioButton(selected = selected, onClick = onSelect)
+        Column(Modifier.padding(start = 4.dp)) {
+            Text(title, color = JarvisColors.textPrimary, fontSize = 14.sp)
+            if (subtitle.isNotEmpty()) Text(subtitle, color = JarvisColors.textMuted, fontSize = 12.sp)
+        }
+    }
+}

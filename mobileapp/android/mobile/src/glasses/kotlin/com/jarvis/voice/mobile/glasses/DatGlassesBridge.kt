@@ -1,0 +1,174 @@
+package com.jarvis.voice.mobile.glasses
+
+import android.content.Context
+import android.content.Intent
+import androidx.activity.ComponentActivity
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.app.NotificationCompat
+import androidx.lifecycle.LifecycleService
+import com.jarvis.voice.glasses.GlassesSdk
+import com.jarvis.voice.glasses.GlassesSession
+import com.jarvis.voice.glasses.Registration
+import com.jarvis.voice.mobile.ui.JarvisColors
+import com.jarvis.voice.mobile.ws.DialogTurn
+import com.jarvis.voice.shared.HeadState
+import kotlinx.coroutines.flow.StateFlow
+
+/** Aggancio vero della build "glasses" (vedi [GlassesBridge]). */
+object DatGlassesBridge : GlassesBridge {
+
+    /** Extra di MainActivity: ingresso occhiali da avviare appena c'è il service (dal tile). */
+    const val EXTRA_START = "glasses_start"
+
+    override val available = true
+
+    override val history: StateFlow<List<DialogTurn>> get() = GlassesLink.controller.history
+
+    override fun onActivityCreate(activity: ComponentActivity, intent: Intent?, firstCreate: Boolean) {
+        GlassesLink.init(activity)
+        // Registrazione avviata da Meta AI o ritorno arrivato qui invece che in GlassesActivity
+        GlassesSdk.handleIntent(activity, intent)
+        if (firstCreate) consumeStart(intent)
+        if (firstCreate && !GlassesLink.prefs.onboardingDone) {
+            activity.startActivity(GlassesActivity.intent(activity, wizard = true))
+        }
+    }
+
+    override fun onNewIntent(activity: ComponentActivity, intent: Intent) {
+        GlassesSdk.handleIntent(activity, intent)
+        consumeStart(intent)
+    }
+
+    private fun consumeStart(intent: Intent?) {
+        val mode = intent?.getStringExtra(EXTRA_START) ?: return
+        intent.removeExtra(EXTRA_START)   // una ricreazione dell'activity non lo ripete
+        runCatching { GlassesLink.Mode.valueOf(mode) }.getOrNull()?.let { GlassesLink.startWhenAttached(it) }
+    }
+
+    override fun onServiceCreate(service: LifecycleService) = GlassesLink.attach(service)
+
+    override fun onServiceDestroy() = GlassesLink.detach()
+
+    override fun notificationActions(context: Context): List<NotificationCompat.Action> =
+        GlassesActionReceiver.actions(context)
+
+    @Composable
+    override fun HomeActions(modifier: Modifier) {
+        val context = LocalContext.current
+        val registration by GlassesSdk.registration.collectAsState()
+        val c = GlassesLink.controller
+        val state by c.state.collectAsState()
+        val live by c.liveHub.collectAsState()
+        val lens by GlassesLink.session.status.collectAsState()
+        val lensError by GlassesLink.session.error.collectAsState()
+        val attached by GlassesLink.attached.collectAsState()
+
+        Column(modifier.padding(horizontal = 28.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            if (registration != Registration.REGISTERED) {
+                OutlinedButton(onClick = { context.startActivity(GlassesActivity.intent(context, wizard = true)) }) {
+                    Text("Configura gli occhiali")
+                }
+                return@Column
+            }
+            val busy = live || (state != HeadState.IDLE && state != HeadState.ERROR)
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (busy) {
+                    Button(
+                        onClick = { GlassesLink.closeFromLens() },
+                        colors = ButtonDefaults.buttonColors(containerColor = JarvisColors.red),
+                    ) { Text(if (live) "Chiudi live occhiali" else "Ferma occhiali") }
+                } else {
+                    OutlinedButton(onClick = { GlassesLink.start(GlassesLink.Mode.TURN) }, enabled = attached) {
+                        Text("👓 Parla")
+                    }
+                    Button(
+                        onClick = { GlassesLink.start(GlassesLink.Mode.LIVE) },
+                        enabled = attached,
+                        colors = ButtonDefaults.buttonColors(containerColor = JarvisColors.cyan),
+                    ) { Text("👓 Live") }
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = lensLine(lens, lensError, attached),
+                color = if (lens == GlassesSession.Status.FAILED) JarvisColors.red else JarvisColors.textMuted,
+                fontSize = 12.sp,
+                textAlign = TextAlign.Center,
+            )
+        }
+    }
+
+    @Composable
+    override fun SettingsSection() {
+        val context = LocalContext.current
+        val registration by GlassesSdk.registration.collectAsState()
+        val devices by GlassesSdk.devices.collectAsState()
+        val g = devices.values.firstOrNull()
+        Spacer(Modifier.height(18.dp))
+        Column(
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(JarvisColors.panel).padding(14.dp),
+        ) {
+            Text("Occhiali Meta", color = JarvisColors.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "Registrazione: ${registration.label()}" +
+                    (g?.let { "\n${it.name.ifEmpty { it.model }}, firmware ${it.firmware.ifEmpty { "?" }}, batteria ${it.batteryPct}%" } ?: ""),
+                color = JarvisColors.textMuted, fontSize = 12.sp,
+            )
+            Spacer(Modifier.height(10.dp))
+            Row {
+                OutlinedButton(onClick = { context.startActivity(GlassesActivity.intent(context, wizard = false)) }) {
+                    Text("Impostazioni occhiali")
+                }
+                Spacer(Modifier.width(8.dp))
+                OutlinedButton(onClick = { context.startActivity(GlassesActivity.intent(context, wizard = true)) }) {
+                    Text("Configurazione guidata")
+                }
+            }
+        }
+    }
+
+    private fun lensLine(lens: GlassesSession.Status, error: String?, attached: Boolean): String = when {
+        !attached -> "Occhiali in attesa del microfono (concedi il permesso)"
+        lens == GlassesSession.Status.READY -> "Lente collegata"
+        lens == GlassesSession.Status.OPENING -> "Apro la lente..."
+        lens == GlassesSession.Status.PAUSED -> "Lente in pausa: tocca il touchpad per riprendere"
+        lens == GlassesSession.Status.RECONNECTING -> "Riaggancio gli occhiali..."
+        lens == GlassesSession.Status.FAILED -> error ?: "Lente non disponibile"
+        else -> "Lente chiusa: si apre a ogni richiesta"
+    }
+}
+
+/** Etichetta italiana dello stato di registrazione. */
+fun Registration.label(): String = when (this) {
+    Registration.UNKNOWN -> "da verificare"
+    Registration.UNAVAILABLE -> "non disponibile (Meta AI assente o Developer Mode spenta?)"
+    Registration.AVAILABLE -> "non registrata"
+    Registration.REGISTERING -> "in corso..."
+    Registration.REGISTERED -> "registrata"
+    Registration.UNREGISTERING -> "annullamento in corso..."
+}

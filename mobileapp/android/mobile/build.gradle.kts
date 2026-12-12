@@ -14,6 +14,13 @@ val keystoreProps = Properties().apply {
     if (keystorePropsFile.exists()) FileInputStream(keystorePropsFile).use { load(it) }
 }
 
+// Credenziali DAT (occhiali Meta) da local.properties, mai nel repo (è pubblico). In Developer
+// Mode valgono entrambe "0" (build-integration-android), che è il default.
+val localPropsFile = rootProject.file("local.properties")
+val localProps = Properties().apply {
+    if (localPropsFile.exists()) FileInputStream(localPropsFile).use { load(it) }
+}
+
 android {
     namespace = "com.jarvis.voice.mobile"
     compileSdk = 36
@@ -24,6 +31,28 @@ android {
         targetSdk = 35
         versionCode = 5
         versionName = "0.4.0"
+    }
+
+    // Due build dalla stessa base di codice:
+    //  - "standard": l'app di sempre, per qualsiasi telefono. Nessun modulo :glasses, nessun DAT.
+    //  - "glasses": in più gli occhiali Meta Ray-Ban Display (DAT), sempre attivi, senza
+    //    interruttore. Stesso applicationId: è la stessa app (stessi dati, stesso device_id del
+    //    telefono, relay del watch che si accoppia per applicationId e firma), installata al
+    //    posto della standard sul telefono di chi ha gli occhiali.
+    flavorDimensions += "target"
+    productFlavors {
+        create("standard") {
+            dimension = "target"
+            isDefault = true
+        }
+        create("glasses") {
+            dimension = "target"
+            // minSdk dei moduli DAT 1.1.1
+            minSdk = 29
+            versionNameSuffix = "-glasses"
+            manifestPlaceholders["mwdat_application_id"] = localProps.getProperty("mwdat_application_id", "0")
+            manifestPlaceholders["mwdat_client_token"] = localProps.getProperty("mwdat_client_token", "0")
+        }
     }
 
     signingConfigs {
@@ -68,8 +97,18 @@ android {
     }
 }
 
+// Build "glasses": Rive e fbjni (dal DAT) portano entrambi libc++_shared.so, dello stesso NDK
+// r27; se ne tiene uno. Solo per questo flavor: il packaging della standard non cambia.
+androidComponents {
+    onVariants(selector().withFlavor("target" to "glasses")) { variant ->
+        variant.packaging.jniLibs.pickFirsts.add("lib/**/libc++_shared.so")
+    }
+}
+
 dependencies {
     implementation(project(":shared"))
+    // Occhiali Meta (DAT): solo nella build "glasses"
+    "glassesImplementation"(project(":glasses"))
 
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)

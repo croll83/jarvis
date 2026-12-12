@@ -69,6 +69,7 @@ import com.jarvis.voice.mobile.R
 import com.jarvis.voice.mobile.core.RiveAvailability
 import com.jarvis.voice.mobile.config.JarvisConfig
 import com.jarvis.voice.mobile.core.JarvisRuntime
+import com.jarvis.voice.mobile.glasses.GlassesBridgeProvider
 import com.jarvis.voice.mobile.service.JarvisForegroundService
 import com.jarvis.voice.shared.HeadState
 
@@ -82,6 +83,8 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         JarvisRuntime.init(this)
         RiveAvailability.tryInit(this)  // init Rive guardato; se fallisce RiveFace usa il fallback
+        // Occhiali Meta: solo nella build "glasses" (nella standard è un no-op)
+        GlassesBridgeProvider.bridge.onActivityCreate(this, intent, savedInstanceState == null)
         // Il foreground service (tipo microphone) va avviato SOLO dopo RECORD_AUDIO
         // (lo fa AppRoot nel callback dei permessi), altrimenti Android 14+ crasha.
         setContent {
@@ -103,6 +106,7 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         maybeAutoTap(intent)
+        GlassesBridgeProvider.bridge.onNewIntent(this, intent)
     }
 
     private fun maybeAutoTap(intent: Intent?) {
@@ -200,11 +204,13 @@ private fun ResponsiveHome(
 
 @Composable
 private fun HistoryPane(modifier: Modifier = Modifier) {
-    // Storico UNIFICATO: turni del telefono (📱) + del watch (⌚), in ordine cronologico.
+    // Storico UNIFICATO: turni del telefono (📱) + del watch (⌚) + degli occhiali (👓, solo
+    // build "glasses"), in ordine cronologico.
     val phone by JarvisRuntime.controller.history.collectAsState()
     val watch by JarvisRuntime.relayController.history.collectAsState()
-    val merged = remember(phone, watch) {
-        (phone.map { it to "📱" } + watch.map { it to "⌚" })
+    val glasses by GlassesBridgeProvider.bridge.history.collectAsState()
+    val merged = remember(phone, watch, glasses) {
+        (phone.map { it to "📱" } + watch.map { it to "⌚" } + glasses.map { it to "👓" })
             .sortedBy { it.first.ts }
             .takeLast(20)
     }
@@ -334,6 +340,8 @@ private fun HomeScreen(
                 Spacer(Modifier.height(12.dp))
                 OutlinedButton(onClick = { controller.endLiveSession() }) { Text("Termina sessione") }
             }
+            // Occhiali Meta (solo build "glasses")
+            GlassesBridgeProvider.bridge.HomeActions(Modifier.padding(top = 18.dp))
         }
 
         // Banner permesso microfono negato: senza mic l'app non può funzionare.
@@ -470,6 +478,9 @@ private fun SettingsScreen(config: JarvisConfig, onDone: () -> Unit) {
             subtitle = "Spento = 16 kHz. Acceso = qualità piena ma +50% di banda Bluetooth: " +
                 "se l'audio si spezza, spegnilo.",
         )
+
+        // Occhiali Meta (solo build "glasses"): stato e accesso alla loro configurazione
+        GlassesBridgeProvider.bridge.SettingsSection()
 
         Spacer(Modifier.height(24.dp))
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
