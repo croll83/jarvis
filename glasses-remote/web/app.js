@@ -32,8 +32,9 @@ var dev = null, skew = 0, busy = false, polling = false, needPair = false;
 var state = null, fastUntil = 0, holdUntil = 0, timer = 0;
 
 var REASONS = {
-  phone_offline: 'Telefono non pronto', phone_timeout: 'Il telefono non risponde',
-  mic_not_armed: 'Apri Jarvis sul telefono', glasses_disconnected: 'Occhiali non collegati al telefono',
+  no_phone: 'Apri Jarvis sul telefono', push_failed: 'Servizio push non disponibile',
+  phone_timeout: 'Il telefono non risponde', tap_needed: 'Tocca la notifica sul telefono',
+  mic_denied: 'Microfono negato sul telefono', glasses_disconnected: 'Occhiali non collegati al telefono',
   busy: 'Jarvis è già attivo', disabled: 'Telecomando spento', rate: 'Piano, riprova tra poco',
   phone_error: 'Errore sul telefono', expired: 'Comando scaduto, riprova'
 };
@@ -60,11 +61,12 @@ function forgetKey() {
   needPair = true;
 }
 
+// stato senza presenza: il telefono si sveglia solo al comando (FCM)
 function describe(s) {
-  if (!s || s.phone !== 'online') return 'Telefono non pronto';
+  if (!s || s.phone !== 'registered') return 'Apri Jarvis sul telefono';
+  if (s.remote_on === false) return 'Telecomando spento';
   var t = s.mode === 'turn' ? 'Turno in corso' : s.mode === 'live' ? 'Live in corso' : 'Pronto';
-  if (s.mic === 'not_armed') t = 'Microfono spento: apri Jarvis sul telefono';
-  else if (s.glasses === 'disconnected') t += ', occhiali non collegati';
+  if (s.glasses === 'disconnected') t += ', occhiali non collegati';
   if (s.audio === 'phone') t += ', audio dal telefono';
   return t;
 }
@@ -83,7 +85,7 @@ function render() {
 }
 
 async function post(path, body, headers) {
-  var ctl = new AbortController(), to = setTimeout(() => ctl.abort(), 8000);
+  var ctl = new AbortController(), to = setTimeout(() => ctl.abort(), 10000);
   var h = { 'Content-Type': 'application/json' };
   for (var k in headers || {}) h[k] = headers[k];
   var t0 = Date.now();
@@ -130,7 +132,7 @@ function failText(r) {
 async function act(cmd) {
   if (busy || !dev) return;
   busy = true;
-  say('Invio');
+  say(cmd === 'stop' ? 'Inviato' : 'Inviato, sveglio il telefono');
   try {
     var r = await sendCmd(cmd, false);
     if (r.status === 200 && r.data) {

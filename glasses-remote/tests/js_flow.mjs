@@ -1,4 +1,5 @@
-// Comportamento di web/app.js sui 401 (review, punto 2), con fetch, DOM e localStorage finti.
+// Comportamento di web/app.js sui 401 (review, punto 2) e sugli esiti dei comandi (FCM),
+// con fetch, DOM e localStorage finti.
 // Uso: node tests/js_flow.mjs <app.js>
 import fs from 'node:fs';
 import vm from 'node:vm';
@@ -7,7 +8,14 @@ const appPath = process.argv[2];
 const fail = (m) => { console.error(m); process.exit(1); };
 
 function makeCtx(replies, store) {
-  const el = () => ({ hidden: false, textContent: '', addEventListener() {}, focus() {} });
+  const el = () => {
+    const e = { hidden: false, said: [], listeners: {}, focus() {},
+      addEventListener(ev, fn) { this.listeners[ev] = fn; } };
+    let text = '';
+    Object.defineProperty(e, 'textContent', {
+      get: () => text, set: (v) => { text = v; e.said.push(v); } });
+    return e;
+  };
   const els = {};
   const calls = [];
   const document = {
@@ -21,7 +29,7 @@ function makeCtx(replies, store) {
     removeItem: (k) => { delete store[k]; },
   };
   const fetch = async (path, opt) => {
-    calls.push({ path, ts: Number(opt.headers['X-JR-Ts']) });
+    calls.push({ path, ts: Number(opt.headers['X-JR-Ts']), body: opt.body });
     const r = replies.shift() || { status: 200, body: { ok: true, result: 'status', state: {} } };
     return {
       status: r.status,
@@ -70,5 +78,31 @@ const settle = () => new Promise((r) => setTimeout(r, 300));
   const next = makeCtx([], store);
   await settle();
   if (Math.abs(next.calls[0].ts - (Date.now() + 120_000)) > 2_000) fail('orologio: scarto non riusato');
+}
+
+// 3) comando: "Inviato" subito, poi l'esito dell'ack o il motivo
+{
+  const store = { 'jr.dev': dev };
+  const ready = { status: 200, body: { ok: true, result: 'status',
+    state: { phone: 'registered', remote_on: true, seen_s: 5, mode: 'idle' } } };
+  const replies = [ready, { status: 200, body: { ok: false, reason: 'tap_needed', state: ready.body.state } }];
+  const { calls, els } = makeCtx(replies, store);
+  await settle();
+  if (els.status.textContent !== 'Pronto') fail(`stato: "${els.status.textContent}" invece di Pronto`);
+  if (!els.stop.hidden) fail('stato: Stop visibile senza turno');
+  els.ask.listeners.click();
+  await settle();
+  if (calls[1].body !== '{"cmd":"ask"}') fail('comando: corpo sbagliato');
+  if (!els.status.said.includes('Inviato, sveglio il telefono')) fail('comando: niente "Inviato"');
+  if (els.status.textContent !== 'Tocca la notifica sul telefono') fail(`comando: "${els.status.textContent}"`);
+}
+
+// 4) nessuna registrazione del telefono
+{
+  const store = { 'jr.dev': dev };
+  const { els } = makeCtx([{ status: 200, body: { ok: true, result: 'status',
+    state: { phone: 'none', remote_on: true } } }], store);
+  await settle();
+  if (els.status.textContent !== 'Apri Jarvis sul telefono') fail(`nessun telefono: "${els.status.textContent}"`);
 }
 console.log('ok');
