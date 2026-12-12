@@ -47,9 +47,11 @@ import kotlinx.coroutines.withTimeoutOrNull
  * Le sessioni si aprono quando servono e si chiudono subito dopo ([close]): mentre è aperta, il
  * Display è in uso esclusivo e il touchpad mette in pausa invece di servire Meta AI.
  *
- * La lente da sola non si spegne mai (fase 0, T2/T2b): [releaseDisplay] toglie solo la capability
- * Display e lascia la sessione (stato [Status.LENS_OFF]) per un turno o una live ancora in corso;
- * [open] la riaccende (addDisplay misurato in 52 ms). Chi decide quando è [LensAutoOff].
+ * La lente da sola non si spegne mai (fase 0, T2/T2b): chi la usa la spegne con [close] oppure,
+ * se un'altra capability (fotocamera, HFP) usa ancora la sessione, con [releaseDisplay], che toglie
+ * solo il Display (stato [Status.LENS_OFF]); [open] la riaccende (addDisplay misurato in 52 ms) e,
+ * se la lente non riparte sulla sessione già aperta, riapre da zero. Chi decide quando è
+ * [LensAutoOff] con [LensPolicy].
  */
 class GlassesSession(private val scope: CoroutineScope) {
 
@@ -113,13 +115,22 @@ class GlassesSession(private val scope: CoroutineScope) {
         if (GlassesSdk.registration.value != Registration.REGISTERED) {
             return fail("Jarvis non è registrata in Meta AI: completa la configurazione degli occhiali.")
         }
+        val before = session
         val s = ensureSession() ?: return false
         if (!displayWanted) {
             _error.value = null
             _status.value = Status.LENS_OFF
             return true
         }
-        return ensureDisplay(s)
+        if (ensureDisplay(s)) return true
+        // Lente non riaccesa sulla sessione già aperta (dopo LENS_OFF, per esempio
+        // CAPABILITY_ALREADY_ADDED con la removeDisplay non ancora finita): sessione nuova, il
+        // percorso misurato in fase 0 (134 ms la sessione, 52 ms la lente).
+        if (s !== before || !wanted || !displayWanted) return false
+        Log.w(tag, "lente non riaccesa sulla sessione aperta: riapro la sessione")
+        teardown()
+        val fresh = ensureSession() ?: return false
+        return ensureDisplay(fresh)
     }
 
     /**
@@ -199,7 +210,11 @@ class GlassesSession(private val scope: CoroutineScope) {
             s.state.first { it == DeviceSessionState.STARTED || it == DeviceSessionState.STOPPED }
         }
         if (st != DeviceSessionState.STARTED) {
-            fail(_error.value ?: "Gli occhiali non hanno aperto la sessione (stato ${s.state.value}).")
+            val state = s.state.value
+            // Smontata subito: una sessione che parte in ritardo non deve restare aperta (né il
+            // touchpad tolto a Meta AI) senza che nessuno la chiuda
+            teardown()
+            fail(_error.value ?: "Gli occhiali non hanno aperto la sessione (stato $state).")
             return null
         }
         Log.i(tag, "sessione STARTED in ${SystemClock.elapsedRealtime() - t0} ms")
@@ -269,7 +284,13 @@ class GlassesSession(private val scope: CoroutineScope) {
             }
         }
         if (st != DisplayState.STARTED) {
-            return fail("La lente non si è accesa (stato ${d.state.value}). Riprova; se continua, controlla il componente DAT sugli occhiali.")
+            val state = d.state.value
+            // Tolta subito: una lente che parte in ritardo resterebbe accesa senza limite
+            displayJob?.cancel(); displayJob = null
+            display = null
+            displayState = null
+            runCatching { s.removeDisplay() }
+            return fail("La lente non si è accesa (stato $state). Riprova; se continua, controlla il componente DAT sugli occhiali.")
         }
         ready()
         return true
@@ -360,7 +381,10 @@ class GlassesSession(private val scope: CoroutineScope) {
         )
     }
 
-    /** Chiude lente e sessione e ferma il riaggancio. Idempotente. */
+    /**
+     * Chiude lente e sessione e ferma il riaggancio. Idempotente. Dopo un errore lo stato resta
+     * [Status.FAILED] (senza sessione), così l'errore resta visibile fino alla prossima apertura.
+     */
     fun close() {
         wanted = false
         displayWanted = false
@@ -373,7 +397,7 @@ class GlassesSession(private val scope: CoroutineScope) {
                 // aperto (o riusato) la sessione: non va smontata.
                 if (wanted) return@withLock
                 teardown()
-                _status.value = Status.CLOSED
+                if (_status.value != Status.FAILED) _status.value = Status.CLOSED
             }
         }
     }

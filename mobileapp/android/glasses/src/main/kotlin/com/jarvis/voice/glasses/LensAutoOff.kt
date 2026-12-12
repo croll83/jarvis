@@ -5,9 +5,10 @@ package com.jarvis.voice.glasses
  * aperta la lente NON si oscura e non si spegne mai da sola (la documentazione diceva 20 s e
  * 25 s), resta accesa a tempo indeterminato e consuma batteria. Quindi la spegne Jarvis: la lente
  * è accesa solo quando c'è qualcosa da mostrare.
- *  - Turno o live in corso ([update] con busy): accesa finché arrivano novità (una card diversa
- *    dalla precedente: stato, frase del transcript); dopo [Config.quietMs] senza novità si spegne
- *    e si riaccende alla novità successiva.
+ *  - Turno o live in corso ([update] con busy): accesa finché arrivano novità; dopo
+ *    [Config.quietMs] senza novità si spegne e si riaccende alla novità successiva. Novità = la
+ *    chiave di [update] cambia: nel turno la card (stato), nella live solo la frase del
+ *    transcript, perché un VAD che oscilla col rumore cambierebbe di continuo la riga di stato.
  *  - A riposo: la risposta finale (o un errore) resta visibile [Config.afterTurnMs], poi si spegne.
  *    Se a riposo non c'è niente da mostrare (card null) dopo un contenuto del turno, si spegne subito:
  *    l'ultima card ("Rispondo", "Ti ascolto") non sarebbe più vera.
@@ -37,16 +38,19 @@ class LensAutoOff(
     }
 
     private var content: LensCard? = null
+    private var contentKey: Any? = null
     private var contentAt: Long? = null
     private var contentBusy = false
     private var dismissed = false
 
     /**
-     * Stato corrente da mostrare: [card] null = niente da mostrare, [busy] = turno o live in corso.
-     * true = novità (la lente va accesa o aggiornata).
+     * Stato corrente da mostrare: [card] null = niente da mostrare, [busy] = turno o live in corso,
+     * [key] = cosa conta come novità (default la card). true = novità (la lente va accesa e il
+     * tempo riparte). Stessa chiave con una card diversa: la card si aggiorna (se la lente è
+     * ancora accesa la si ridisegna) ma il tempo non riparte.
      */
     @Synchronized
-    fun update(card: LensCard?, busy: Boolean): Boolean {
+    fun update(card: LensCard?, busy: Boolean, key: Any? = card): Boolean {
         if (dismissed) {
             clear()
             return false
@@ -57,8 +61,12 @@ class LensAutoOff(
             if (contentBusy || busy) clear()
             return false
         }
-        if (card == content && contentAt != null) return false
+        if (contentAt != null && busy == contentBusy && key == contentKey) {
+            content = card
+            return false
+        }
         content = card
+        contentKey = key
         contentAt = clock()
         contentBusy = busy
         return true
@@ -94,6 +102,7 @@ class LensAutoOff(
 
     private fun clear() {
         content = null
+        contentKey = null
         contentAt = null
         contentBusy = false
     }

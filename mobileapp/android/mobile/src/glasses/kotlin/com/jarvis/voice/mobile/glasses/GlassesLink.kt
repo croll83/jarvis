@@ -12,10 +12,11 @@ import com.jarvis.voice.glasses.GlassesSdk
 import com.jarvis.voice.glasses.GlassesSession
 import com.jarvis.voice.glasses.LensAutoOff
 import com.jarvis.voice.glasses.LensCard
+import com.jarvis.voice.glasses.LensFrames
+import com.jarvis.voice.glasses.LensPolicy
 import com.jarvis.voice.glasses.LensStatus
 import com.jarvis.voice.mobile.core.JarvisRuntime
 import com.jarvis.voice.mobile.live.LocalLiveAudio
-import com.jarvis.voice.mobile.ws.DialogTurn
 import com.jarvis.voice.mobile.ws.JarvisController
 import com.jarvis.voice.shared.HeadState
 import com.jarvis.voice.shared.audio.LiveAudioRouting
@@ -44,10 +45,10 @@ import kotlinx.coroutines.launch
  *    meno sensibile del watch (altoparlanti open ear vicini al microfono);
  *  - la [session] DAT con la lente: si apre a ogni ingresso (app, notifica, tile);
  *  - la lente è accesa solo quando c'è qualcosa da mostrare ([LensAutoOff]): stato del turno o
- *    della live e frasi del transcript; dopo un po' senza novità si spegne (removeDisplay, la
- *    sessione resta per il turno o la live in corso); a riposo la risposta finale resta qualche
- *    secondo, poi la sessione si chiude e gli occhiali tornano a Meta AI. Da sola la lente non si
- *    spegne mai (fase 0, T2/T2b);
+ *    della live e frasi del transcript; dopo un po' senza novità si spegne; a riposo la risposta
+ *    finale resta qualche secondo. Spenta = sessione chiusa e occhiali di nuovo a Meta AI (la
+ *    riapertura costa circa 190 ms); solo se fotocamera o HFP usano la sessione si toglie il solo
+ *    Display ([LensPolicy]). Da sola la lente non si spegne mai (fase 0, T2/T2b);
  *  - ogni card ha il tasto "Chiudi", che chiude la live o il turno e la sessione.
  *
  * Audio: per ora quello del telefono (mic del telefono, voce sul Bluetooth che Android sceglie).
@@ -87,6 +88,14 @@ object GlassesLink {
     private val autoOff: LensAutoOff by lazy {
         LensAutoOff(config = { prefs.lensAutoOff }, clock = SystemClock::elapsedRealtime)
     }
+
+    /** Stato del controller in card; un errore a riposo conta per il tempo della risposta finale. */
+    private val lensFrames: LensFrames by lazy {
+        LensFrames(clock = SystemClock::elapsedRealtime, errorWindowMs = { prefs.lensAutoOff.afterTurnMs })
+    }
+
+    /** Pausa minima prima di riprovare ad aprire dopo un'apertura fallita (e solo con una card nuova). */
+    private const val FAILED_RETRY_MS = 3_000L
 
     /** Sveglia il pilota della lente (card nuova, stato della sessione, scadenza): conflated. */
     private val lensKick = Channel<Unit>(Channel.CONFLATED)
@@ -199,6 +208,7 @@ object GlassesLink {
             scope.launch { session.open() }
         }
         autoOff.arm()
+        lensFrames.userInput()
         Log.i(TAG, "ingresso occhiali $mode (idle=$idle)")
         if (mode == Mode.LIVE) c.requestLive() else c.onTap()
         return true
@@ -229,18 +239,29 @@ object GlassesLink {
 
     /**
      * Apre la sessione e manda la card di benvenuto. true = inviata (la conferma è dell'utente).
-     * Dopo [LensAutoOff.TEST_CARD_MS] la lente si spegne anche senza risposta: da sola resterebbe accesa.
+     * [LensAutoOff.TEST_CARD_MS] dopo l'invio la lente si spegne anche senza risposta: da sola
+     * resterebbe accesa. Se l'apertura fallisce, o la prova finisce mentre si apre, la sessione
+     * si chiude subito.
      */
     suspend fun testLens(): Boolean {
         lensTest = true
         autoOff.dismiss()   // la card di stato non deve riaccendere la lente dopo la prova
         lensTestJob?.cancel()
+        lensTestJob = null
+        val sent = session.open() && lensTest && session.show(LensStatus.welcome())
+        if (!sent || !lensTest) {
+            // Prova finita durante l'apertura: la close di endLensTest può essere arrivata prima
+            // dell'apertura, quindi decide il pilota (niente da mostrare = sessione chiusa)
+            if (lensTest) endLensTest() else lensKick.trySend(Unit)
+            return false
+        }
+        // Il tempo parte dall'invio: l'apertura (attesa del collegamento, tentativi) non lo consuma
         lensTestJob = scope.launch {
             delay(LensAutoOff.TEST_CARD_MS)
             Log.i(TAG, "prova della lente: ${LensAutoOff.TEST_CARD_MS} ms, lente spenta")
             endLensTest()
         }
-        return session.open() && session.show(LensStatus.welcome())
+        return true
     }
 
     /** Fine della prova (conferma, uscita dal passo, scadenza): la lente si spegne. */
@@ -251,41 +272,19 @@ object GlassesLink {
         if (!lensTest) return
         lensTest = false
         val c = controller
-        if (!c.liveHub.value && c.state.value == HeadState.IDLE) session.close() else lensKick.trySend(Unit)
+        if (!c.liveHub.value && c.state.value == HeadState.IDLE) session.close()
+        // Il pilota rivede comunque: una close arrivata prima dell'apertura non la smonta
+        lensKick.trySend(Unit)
     }
 
     // ── lente ────────────────────────────────────────────────────────────────
 
-    /** Card da mostrare e "turno o live in corso", dallo stato del controller. */
-    private data class LensFrame(val card: LensCard?, val busy: Boolean)
-
-    /**
-     * Stato del controller tradotto in card ([LensStatus.content]). A riposo la card è la risposta
-     * finale: l'ultima risposta dello storico arrivata durante il turno, oppure l'ultima frase della
-     * live appena chiusa; niente risposta = niente card.
-     */
-    private fun frames(c: JarvisController): Flow<LensFrame> {
-        var wasBusy = false
-        var sawBusy = false
-        var wasLive = false
-        var mark: DialogTurn? = null
-        return combine(c.state, c.liveHub, c.liveLine, c.statusMessage, c.history) { st, live, line, err, hist ->
-            val busy = live || (st != HeadState.IDLE && st != HeadState.ERROR)
-            if (busy && !wasBusy) {
-                mark = hist.lastOrNull()
-                wasLive = false
-                sawBusy = true
-            }
-            if (live) wasLive = true
-            wasBusy = busy
-            val answer = when {
-                busy || !sawBusy -> null
-                wasLive -> line?.let { if (it.fromUser) "Tu: ${it.text}" else it.text }
-                else -> hist.lastOrNull()?.takeIf { it !== mark }?.jarvis
-            }
-            LensFrame(LensStatus.content(st, live, line?.text, line?.fromUser == true, err, answer), busy)
+    /** Stato del controller tradotto in card, risposta finale compresa ([LensFrames]). */
+    private fun frames(c: JarvisController): Flow<LensFrames.Frame> =
+        combine(c.state, c.liveHub, c.liveLine, c.statusMessage, c.history) { st, live, line, err, hist ->
+            val last = hist.lastOrNull()
+            lensFrames.next(st, live, line?.text, line?.fromUser == true, err, last, last?.jarvis)
         }
-    }
 
     private fun startLoops() {
         loops.forEach { it.cancel() }
@@ -295,7 +294,7 @@ object GlassesLink {
             scope.launch {
                 frames(c).distinctUntilChanged().collect { f ->
                     busyNow = f.busy
-                    autoOff.update(f.card, f.busy)
+                    autoOff.update(f.card, f.busy, f.key)
                     lensKick.trySend(Unit)
                 }
             },
@@ -305,53 +304,75 @@ object GlassesLink {
     }
 
     /**
-     * Pilota della lente: a ogni sveglia accende (open, 52 ms per la lente se la sessione c'è già)
-     * e aggiorna la card, al più una ogni [MIN_SEND_INTERVAL_MS], oppure la spegne. Spenta con un
-     * turno o una live in corso = removeDisplay e sessione aperta; a riposo = sessione chiusa.
+     * Pilota della lente: a ogni sveglia accende (apre sessione e lente, circa 190 ms; 52 ms la sola
+     * lente se la sessione c'è già) e aggiorna la card, al più una ogni [MIN_SEND_INTERVAL_MS],
+     * oppure la spegne ([lensOff]). Una sessione FAILED si riapre con una card nuova, dopo
+     * [FAILED_RETRY_MS].
      */
     private suspend fun driveLens(s: GlassesSession) {
         var shown: LensCard? = null
+        var failedFor: LensCard? = null
+        var failedAt = 0L
         while (true) {
             lensKick.receive()
             offTimer?.cancel()
             if (lensTest) continue
-            val card = autoOff.current()
+            var card = autoOff.current()
             if (s.status.value != GlassesSession.Status.READY) shown = null
-            if (card != null) {
-                when (s.status.value) {
-                    GlassesSession.Status.CLOSED, GlassesSession.Status.LENS_OFF -> s.open()
-                    else -> {}   // in apertura, in pausa, riaggancio, errore: si aspetta
-                }
-                if (s.status.value == GlassesSession.Status.READY && card != shown) {
-                    if (s.show(card)) shown = card
-                    delay(MIN_SEND_INTERVAL_MS)
-                }
-                autoOff.offAt()?.let { at ->
-                    offTimer = scope.launch {
-                        delay((at - SystemClock.elapsedRealtime()).coerceAtLeast(0))
-                        lensKick.trySend(Unit)
-                    }
-                }
-            } else {
+            if (card == null) {
                 shown = null
                 lensOff(s)
+                continue
+            }
+            val sinceFail = SystemClock.elapsedRealtime() - failedAt
+            val retryFailed = card != failedFor && sinceFail >= FAILED_RETRY_MS
+            if (LensPolicy.whenOn(s.status.value, retryFailed) == LensPolicy.OnAction.OPEN) {
+                if (s.open()) {
+                    failedFor = null
+                } else {
+                    failedFor = card
+                    failedAt = SystemClock.elapsedRealtime()
+                }
+                // L'apertura può durare decine di secondi: la card può essere scaduta, oppure
+                // "Chiudi" o la prova della lente sono arrivati nel frattempo
+                if (lensTest) continue
+                card = autoOff.current()
+                if (card == null) {
+                    shown = null
+                    lensOff(s)
+                    continue
+                }
+            } else if (s.status.value == GlassesSession.Status.FAILED && card != failedFor) {
+                // Card nuova durante la pausa dopo un errore: si riprova alla fine della pausa
+                val wait = FAILED_RETRY_MS - sinceFail
+                scope.launch { delay(wait.coerceAtLeast(0)); lensKick.trySend(Unit) }
+            }
+            if (s.status.value == GlassesSession.Status.READY && card != shown) {
+                if (s.show(card)) shown = card
+                delay(MIN_SEND_INTERVAL_MS)
+            }
+            autoOff.offAt()?.let { at ->
+                offTimer = scope.launch {
+                    delay((at - SystemClock.elapsedRealtime()).coerceAtLeast(0))
+                    lensKick.trySend(Unit)
+                }
             }
         }
     }
 
+    /** Niente da mostrare: sessione chiusa, o solo il Display tolto se un'altra capability la usa. */
     private suspend fun lensOff(s: GlassesSession) {
-        val st = s.status.value
-        when {
-            st == GlassesSession.Status.CLOSED || st == GlassesSession.Status.FAILED -> {}
-            // Un ingresso ha appena aperto la sessione e il controller non è ancora partito:
-            // si decide quando l'apertura finisce (il cambio di stato sveglia di nuovo il pilota)
-            st == GlassesSession.Status.OPENING || st == GlassesSession.Status.WAITING_DEVICE -> {}
-            busyNow -> if (st == GlassesSession.Status.READY || st == GlassesSession.Status.PAUSED) {
-                Log.i(TAG, "niente di nuovo da mostrare: lente spenta, sessione aperta")
+        val keepSession = GlassesCamera.IMPLEMENTED || prefs.hfpRoute
+        when (LensPolicy.whenOff(s.status.value, busyNow, keepSession)) {
+            // Chiusa, oppure un'apertura in corso: il cambio di stato sveglia di nuovo il pilota
+            LensPolicy.OffAction.NONE -> {}
+            LensPolicy.OffAction.RELEASE_DISPLAY -> {
+                Log.i(TAG, "niente di nuovo da mostrare: lente spenta, sessione aperta per fotocamera o HFP")
                 s.releaseDisplay()
             }
-            else -> {
-                Log.i(TAG, "a riposo, niente da mostrare: sessione DAT chiusa")
+            // Anche dopo un errore: smonta una sessione rimasta a metà (close è idempotente)
+            LensPolicy.OffAction.CLOSE -> {
+                if (s.status.value != GlassesSession.Status.FAILED) Log.i(TAG, "niente da mostrare: sessione DAT chiusa, lente spenta")
                 s.close()
             }
         }

@@ -85,6 +85,32 @@ class LensAutoOffTest {
         assertEquals(now + 15_000, off.offAt())
     }
 
+    @Test fun sameKey_updatesCardWithoutRestartingTime() {
+        // Live: la chiave è la frase, il cambio di stato (VAD che oscilla) non è una novità
+        val listeningLive = LensStatus.card(HeadState.LISTENING, live = true, line = "Ciao")
+        val speakingLive = LensStatus.card(HeadState.SPEAKING, live = true, line = "Ciao")
+        val key = Triple("live", "Ciao", false)
+        assertTrue(off.update(listeningLive, busy = true, key = key))
+        now += 10_000
+        assertFalse(off.update(speakingLive, busy = true, key = key))
+        assertEquals(speakingLive, off.current())   // card aggiornata sulla lente accesa
+        now += 5_000
+        assertFalse(off.update(listeningLive, busy = true, key = key))
+        assertNull(off.current())                   // 15 s dalla frase: spenta
+        assertTrue(off.update(listeningLive, busy = true, key = Triple("live", "Altro", false)))
+        assertEquals(listeningLive, off.current())
+    }
+
+    @Test fun sameKey_busyChangeIsNews() {
+        val card = LensStatus.card(HeadState.LISTENING, live = true, line = "Ciao")
+        off.update(card, busy = true, key = "k")
+        now += 20_000
+        assertNull(off.current())
+        val last = LensStatus.content(HeadState.IDLE, live = false, answer = "Ciao")!!
+        assertTrue(off.update(last, busy = false, key = "k"))
+        assertEquals(last, off.current())
+    }
+
     @Test fun liveEnds_lastLineStaysAfterTurnMs() {
         off.update(live("Ciao"), busy = true)
         now += 20_000
