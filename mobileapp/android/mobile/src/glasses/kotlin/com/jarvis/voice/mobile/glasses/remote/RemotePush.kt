@@ -104,7 +104,8 @@ class RemotePushGate(
             }
             "pair" -> {
                 val pairId = data["pair_id"].orEmpty()
-                if (pairId.isEmpty() || pairId.length > MAX_ID_LEN) return Verdict.Drop("pair_id non valido")
+                // pair_id non è nella firma: deve coincidere con l'id firmato (il servizio li manda uguali)
+                if (pairId.isEmpty() || pairId != id) return Verdict.Drop("pair_id non valido")
                 if (exp <= now) return Verdict.Drop("abbinamento scaduto")
                 Verdict.Accept(RemotePush.Pair(id, pairId, exp))
             }

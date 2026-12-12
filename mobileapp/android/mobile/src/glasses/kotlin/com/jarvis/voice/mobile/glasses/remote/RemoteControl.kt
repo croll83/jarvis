@@ -1,5 +1,8 @@
 package com.jarvis.voice.mobile.glasses.remote
 
+import android.app.Activity
+import android.app.AlarmManager
+import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -7,6 +10,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.os.Handler
+import android.os.Bundle
 import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
@@ -19,9 +23,12 @@ import com.google.firebase.messaging.FirebaseMessaging
 import com.jarvis.voice.glasses.GlassesSdk
 import com.jarvis.voice.glasses.Registration
 import com.jarvis.voice.mobile.R
+import com.jarvis.voice.mobile.core.JarvisRuntime
 import com.jarvis.voice.mobile.glasses.GlassesLink
 import com.jarvis.voice.mobile.glasses.GlassesPrefs
 import com.jarvis.voice.mobile.service.JarvisForegroundService
+import com.jarvis.voice.shared.HeadState
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -36,6 +43,9 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * Telecomando degli occhiali (build "glasses"), a livello di processo (TELECOMANDO.md, sezione 11).
@@ -49,9 +59,13 @@ import kotlinx.coroutines.withContext
  *    per parlare" ([RemoteWake]); poi [RemoteDispatcher] chiama [GlassesLink.start] come la
  *    notifica di Jarvis e manda l'ack in HTTP ([RemoteApi], porta privata in Tailscale);
  *  - il foreground service avviato dal telecomando resta acceso per la "finestra calda" dopo
- *    l'ultimo turno, poi si ferma da solo; avviato dall'app si comporta come sempre;
+ *    l'ultimo turno, poi si ferma da solo; avviato dall'app resta acceso finché Jarvis è in
+ *    primo piano, poi torna anche lui alla finestra calda (niente servizio né notifica permanenti);
+ *  - ogni messaggio FCM ad alta priorità produce qualcosa di visibile (notifica del service,
+ *    "tocca per parlare" o un avviso breve e silenzioso), altrimenti Android e FCM declassano
+ *    i messaggi successivi (TELECOMANDO.md 11.1, V7 e V8);
  *  - mentre il service è acceso lo stato (microfono, occhiali, modalità) va al servizio, al più
- *    uno al secondo;
+ *    uno al secondo, e ogni [STATE_KEEPALIVE_MS] durante un turno o una live;
  *  - abbinamento: la richiesta arriva come notifica (FCM `pair`), i dettagli li scarica
  *    [PairApproveActivity] dal servizio; avvisi del servizio in una notifica di riepilogo.
  */
@@ -62,9 +76,19 @@ object RemoteControl {
     const val FID_REFRESH_MS = 7L * 24 * 3600 * 1000
     /** Service avviato dal telecomando senza nessun turno partito: si ferma presto. */
     private const val NO_TURN_GRACE_MS = 15_000L
-    /** Passo del controllo della finestra calda: i timer non contano il sonno della CPU. */
+    /** Passo del controllo della finestra calda a CPU sveglia (i delay non contano il sonno). */
     private const val WARM_TICK_MS = 30_000L
+    private const val WARM_ALARM_TAG = "jarvis:remote-warm"
     private const val STATE_MIN_INTERVAL_MS = 1_000L
+    /** Stato rimandato durante un turno o una live: il servizio considera vecchio uno stato oltre 30 s. */
+    private const val STATE_KEEPALIVE_MS = 20_000L
+    /**
+     * Ack dal thread di FCM: si aspetta al più questo, poi l'invio continua da solo. Il thread
+     * di FCM è uno solo: uno stop non deve restare in coda dietro un ack lento.
+     */
+    private const val PUSH_ACK_WAIT_MS = 800L
+    /** App in background: attesa prima di rendere il service alla finestra calda. */
+    private const val HIDDEN_DEBOUNCE_MS = 1_000L
     /** Notifica "tocca per parlare": dopo un minuto sparisce. */
     private const val TAP_TIMEOUT_MS = 60_000L
 
@@ -73,10 +97,14 @@ object RemoteControl {
     private const val CHANNEL_ALERT = "jarvis_remote_alerts"
     /** Comandi da toccare (ripiego) e prova: importanza alta. */
     private const val CHANNEL_CMD = "jarvis_remote_cmd"
+    /** Avviso breve e silenzioso per i comandi che non hanno altro di visibile. */
+    private const val CHANNEL_NOTICE = "jarvis_remote_notice"
+    private const val NOTICE_TIMEOUT_MS = 15_000L
     private const val NOTIF_PAIR = 7101
     private const val NOTIF_ALERT = 7102
     private const val NOTIF_TAP = 7104
     private const val NOTIF_TEST = 7105
+    private const val NOTIF_NOTICE = 7106
 
     private lateinit var appCtx: Context
     private val prefs: GlassesPrefs by lazy { GlassesPrefs(appCtx) }
@@ -110,12 +138,17 @@ object RemoteControl {
     private var serviceScope: CoroutineScope? = null
     /** Avvii del service visti da onServiceCreate: il primo decide chi lo possiede. */
     private var starts = 0
-    /** Service nato da un comando del telecomando (e non riaperto dall'app): si ferma da solo. */
-    @Volatile private var remoteOwned = false
+    /**
+     * Il service segue la finestra calda: nato da un comando del telecomando, oppure dell'app
+     * ma con Jarvis non più in primo piano. false = app in primo piano, resta acceso.
+     */
+    private val _owned = MutableStateFlow(false)
     @Volatile private var ranTurn = false
+    /** Activity di Jarvis avviate (visibili): a zero il service torna alla finestra calda. */
+    private var startedActivities = 0
 
     /** Il foreground service acceso è del telecomando: si fermerà dopo la finestra calda. */
-    val serviceOwnedByRemote: Boolean get() = remoteOwned
+    val serviceOwnedByRemote: Boolean get() = _owned.value
 
     /** Totali degli avvisi mostrati nella notifica di riepilogo (si azzerano quando sparisce). */
     private val alertTotals = linkedMapOf<String, Int>()
@@ -151,7 +184,40 @@ object RemoteControl {
             appCtx = context.applicationContext
             _enabled.value = prefs.remoteEnabled
             _fidSentAt.value = prefs.remoteFidSentAt
+            (appCtx as? Application)?.registerActivityLifecycleCallbacks(ActivityCounter)
         }
+    }
+
+    /**
+     * Jarvis non è più in primo piano: un service dell'app torna alla finestra calda e si ferma
+     * dopo [GlassesPrefs.remoteWarmMin] minuti a riposo. Così l'app aperta per un controllo non
+     * lascia un servizio e una notifica permanenti (TELECOMANDO.md 11.13, punto 2).
+     */
+    private object ActivityCounter : Application.ActivityLifecycleCallbacks {
+        override fun onActivityStarted(activity: Activity) {
+            startedActivities++
+        }
+
+        override fun onActivityStopped(activity: Activity) {
+            startedActivities = (startedActivities - 1).coerceAtLeast(0)
+            // Rotazione o apertura del Fold: l'activity torna subito
+            if (startedActivities == 0 && !activity.isChangingConfigurations) {
+                main.postDelayed({ if (startedActivities == 0) onAppHidden() }, HIDDEN_DEBOUNCE_MS)
+            }
+        }
+
+        override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {}
+        override fun onActivityResumed(activity: Activity) {}
+        override fun onActivityPaused(activity: Activity) {}
+        override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) {}
+        override fun onActivityDestroyed(activity: Activity) {}
+    }
+
+    private fun onAppHidden() {
+        if (!GlassesLink.attached.value || _owned.value) return
+        Log.i(TAG, "Jarvis in background: il foreground service torna alla finestra calda")
+        ranTurn = true
+        _owned.value = true
     }
 
     /**
@@ -211,9 +277,10 @@ object RemoteControl {
     }
 
     /**
-     * Messaggio FCM, sul thread di Firebase. Bloccante fino a qualche secondo: [RemoteWake] aspetta
-     * il service e gli ack dei rifiuti partono da qui, perché finito onMessageReceived il processo
-     * può essere congelato.
+     * Messaggio FCM, sul thread di Firebase (uno solo per tutti i messaggi). Bloccante al più
+     * per l'attesa del service di [RemoteWake] (2,5 s) più [PUSH_ACK_WAIT_MS] per un ack: finito
+     * onMessageReceived il processo può essere congelato, ma uno stop in coda non deve aspettare
+     * troppo.
      */
     fun onPush(context: Context, data: Map<String, String>, meta: PushMeta) {
         init(context)
@@ -226,7 +293,14 @@ object RemoteControl {
             is RemotePushGate.Verdict.Drop -> Log.w(TAG, "messaggio FCM scartato: ${v.why}")
             is RemotePushGate.Verdict.Reject -> {
                 Log.w(TAG, "messaggio ${v.id} rifiutato: ${v.reason} (prio ${meta.prio}, ${meta.latMs} ms)")
-                sendAck(RemoteAck.fail(v.id, v.reason, meta))
+                showNotice(
+                    if (v.reason == RemoteReason.EXPIRED) {
+                        "Comando arrivato in ritardo" + (meta.latMs?.let { " ($it ms)" } ?: "") + ": non eseguito."
+                    } else {
+                        "Comando non riconosciuto: aggiorna Jarvis."
+                    }
+                )
+                ackFromPush(RemoteAck.fail(v.id, v.reason, meta))
             }
             is RemotePushGate.Verdict.Accept -> when (val m = v.msg) {
                 is RemotePush.Cmd -> onCmd(m, meta)
@@ -241,16 +315,19 @@ object RemoteControl {
         wake()
         Log.i(TAG, "cmd ${cmd.id} ${cmd.cmd.wire}: prio ${meta.prio}, ${meta.latMs} ms da FCM")
         if (cmd.cmd == RemoteCmd.STOP) {
+            // Messaggio ad alta priorità: sempre qualcosa di visibile (V7)
+            showNotice("Stop dagli occhiali.")
             if (GlassesLink.attached.value) {
                 dispatcher.dispatch(cmd, meta)
             } else {
                 // Niente service, niente turno: già fermo
-                sendAck(RemoteAck.ok(cmd.id, RemoteAck.RESULT_STOPPED, meta))
+                ackFromPush(RemoteAck.ok(cmd.id, RemoteAck.RESULT_STOPPED, meta))
             }
             return
         }
         if (!prefs.remoteEnabled) {
-            sendAck(RemoteAck.fail(cmd.id, RemoteReason.DISABLED, meta))
+            showNotice("Telecomando spento sul telefono: comando ignorato.")
+            ackFromPush(RemoteAck.fail(cmd.id, RemoteReason.DISABLED, meta))
             return
         }
         pendingMeta[cmd.id] = meta
@@ -265,7 +342,11 @@ object RemoteControl {
     private object WakeEnv : RemoteWake.Env {
         override fun serviceReady() = GlassesLink.attached.value && GlassesLink.micArmed.value
         override fun canDrawOverlays() = Settings.canDrawOverlays(appCtx)
-        override fun dispatchWarm(cmd: RemotePush.Cmd) = dispatcher.dispatch(cmd, pendingMeta[cmd.id])
+        override fun dispatchWarm(cmd: RemotePush.Cmd) {
+            // La notifica del service c'è già, ma non è nuova: un avviso breve per FCM (V7)
+            showNotice(if (cmd.cmd == RemoteCmd.LIVE) "Live dagli occhiali." else "Turno dagli occhiali.")
+            dispatcher.dispatch(cmd, pendingMeta[cmd.id])
+        }
         override fun startWakeActivity(cmd: RemotePush.Cmd): Boolean = try {
             appCtx.startActivity(WakeActivity.intent(appCtx, cmd, pendingMeta[cmd.id]))
             true
@@ -275,8 +356,10 @@ object RemoteControl {
         }
 
         override fun fallback(cmd: RemotePush.Cmd) {
-            showTapNotification(cmd)
-            sendAck(RemoteAck.fail(cmd.id, RemoteReason.TAP_NEEDED, pendingMeta[cmd.id]))
+            // Notifiche spente: la lente non deve dire "tocca la notifica" se la notifica non c'è
+            val shown = showTapNotification(cmd)
+            val reason = if (shown) RemoteReason.TAP_NEEDED else RemoteReason.NOTIFICATIONS_OFF
+            ackFromPush(RemoteAck.fail(cmd.id, reason, pendingMeta[cmd.id]))
         }
     }
 
@@ -287,12 +370,31 @@ object RemoteControl {
         return r.valueOrNull()
     }
 
+    /**
+     * Ack di un comando non eseguito, dal thread di FCM: si aspetta al più [PUSH_ACK_WAIT_MS],
+     * poi il thread passa al messaggio dopo e l'invio finisce da solo (il wakelock di [wake]
+     * tiene sveglia la CPU).
+     */
+    private fun ackFromPush(a: RemoteAck) {
+        val done = CountDownLatch(1)
+        io.launch {
+            try {
+                sendAck(a)
+            } finally {
+                done.countDown()
+            }
+        }
+        if (!done.await(PUSH_ACK_WAIT_MS, TimeUnit.MILLISECONDS)) {
+            Log.i(TAG, "ack ${a.id} ancora in corso: il thread di FCM passa oltre")
+        }
+    }
+
     // ── foreground service ──────────────────────────────────────────────────
 
     fun onServiceCreate(s: LifecycleService) {
         init(s)
         starts = 0
-        remoteOwned = false
+        _owned.value = false
         ranTurn = false
         serviceScope?.let { it.coroutineContext[Job]?.cancel() }
         val scope = CoroutineScope(
@@ -306,7 +408,7 @@ object RemoteControl {
     fun onServiceDestroy() {
         serviceScope?.let { it.coroutineContext[Job]?.cancel() }
         serviceScope = null
-        remoteOwned = false
+        _owned.value = false
         if (!::appCtx.isInitialized) return
         if (prefs.remoteToken.isNotBlank()) {
             val on = prefs.remoteEnabled
@@ -318,18 +420,19 @@ object RemoteControl {
      * onStartCommand del foreground service (thread principale). Comandi del telecomando: da
      * [WakeActivity] (attesi dal thread di FCM) o dalla notifica di ripiego (`tapped`). Il primo
      * avvio decide chi possiede il service: il telecomando (si ferma dopo la finestra calda) o
-     * l'app (resta come sempre). Mai START_STICKY: un riavvio automatico da background non
-     * avrebbe il microfono, e il telecomando non ha più bisogno di un service sempre acceso.
+     * l'app (resta acceso finché Jarvis è in primo piano, poi finestra calda, vedi [onAppHidden]).
+     * Mai START_STICKY: un riavvio automatico da background non avrebbe il microfono, e il
+     * telecomando non ha più bisogno di un service sempre acceso.
      */
     fun onServiceStart(s: LifecycleService, intent: Intent?): Int {
         init(s)
         val first = starts++ == 0
         if (intent?.action != RemoteIntents.ACTION_REMOTE_CMD) {
-            if (intent != null && remoteOwned) Log.i(TAG, "service riaperto dall'app: niente più finestra calda")
-            if (intent != null) remoteOwned = false
+            if (intent != null && _owned.value) Log.i(TAG, "service riaperto dall'app: acceso finché Jarvis è in primo piano")
+            if (intent != null) _owned.value = startedActivities == 0
             return Service.START_NOT_STICKY
         }
-        if (first) remoteOwned = true
+        if (first) _owned.value = true
         val p = RemoteIntents.parse(intent) ?: return Service.START_NOT_STICKY
         if (p.tapped) {
             NotificationManagerCompat.from(appCtx).cancel(NOTIF_TAP)
@@ -345,42 +448,79 @@ object RemoteControl {
         return Service.START_NOT_STICKY
     }
 
-    /** Stato al servizio mentre il foreground service è acceso, al più uno al secondo. */
+    /**
+     * Stato al servizio mentre il foreground service è acceso, al più uno al secondo. Durante un
+     * turno o una live lo stato si rimanda ogni [STATE_KEEPALIVE_MS] anche se non cambia: oltre
+     * 30 s il servizio lo considera vecchio, e la pagina nasconderebbe Stop a metà di una live.
+     */
     private suspend fun postStates() {
         var lastSent = 0L
         stateFlow().distinctUntilChanged().collectLatest { st ->
             if (prefs.remoteToken.isBlank()) return@collectLatest
             val wait = lastSent + STATE_MIN_INTERVAL_MS - SystemClock.elapsedRealtime()
             if (wait > 0) delay(wait)
-            lastSent = SystemClock.elapsedRealtime()
-            withContext(Dispatchers.IO) { note(api.state(st), "stato") }
+            while (true) {
+                lastSent = SystemClock.elapsedRealtime()
+                withContext(Dispatchers.IO) { note(api.state(st), "stato") }
+                if (st.mode == "idle") break
+                delay(STATE_KEEPALIVE_MS)
+            }
         }
     }
 
     /**
-     * Finestra calda: service nato dal telecomando, fermo dopo [GlassesPrefs.remoteWarmMin]
-     * minuti a riposo ([NO_TURN_GRACE_MS] se nessun turno è partito). La scadenza è sul tempo
-     * reale ([SystemClock.elapsedRealtime]): i delay non contano il sonno della CPU, quindi si
-     * controlla a passi di [WARM_TICK_MS].
+     * Finestra calda: service del telecomando (o dell'app non più in primo piano), fermo dopo
+     * [GlassesPrefs.remoteWarmMin] minuti a riposo ([NO_TURN_GRACE_MS] se nessun turno è
+     * partito). A riposo vuol dire niente turno o live né degli occhiali né del telefono.
      */
     private suspend fun warmWindow() {
         val c = GlassesLink.controller
-        combine(c.state, c.liveHub) { _, _ -> GlassesLink.isBusy() }.distinctUntilChanged().collectLatest { busy ->
+        val phone = JarvisRuntime.controller
+        combine(c.state, c.liveHub, phone.state, phone.liveHub, _owned) { _, _, _, _, owned ->
+            anyBusy() to owned
+        }.distinctUntilChanged().collectLatest { (busy, owned) ->
             if (busy) {
                 ranTurn = true
                 return@collectLatest
             }
-            val wait = if (ranTurn) prefs.remoteWarmMin * 60_000L else NO_TURN_GRACE_MS
-            val deadline = SystemClock.elapsedRealtime() + wait
-            while (true) {
+            if (!owned) return@collectLatest
+            awaitElapsed(if (ranTurn) prefs.remoteWarmMin * 60_000L else NO_TURN_GRACE_MS)
+            if (_owned.value && !anyBusy()) {
+                Log.i(TAG, "finestra calda finita: foreground service fermato")
+                main.post { if (_owned.value && !anyBusy()) JarvisForegroundService.stop(appCtx) }
+            }
+        }
+    }
+
+    /** Turno o live in corso, degli occhiali o del telefono. */
+    private fun anyBusy(): Boolean {
+        val phone = JarvisRuntime.controller
+        return GlassesLink.isBusy() || phone.liveHub.value ||
+            (phone.state.value != HeadState.IDLE && phone.state.value != HeadState.ERROR)
+    }
+
+    /**
+     * Attesa sul tempo reale ([SystemClock.elapsedRealtime]). I delay non contano il sonno della
+     * CPU: a CPU sveglia si controlla a passi di [WARM_TICK_MS], e un allarme non-wakeup
+     * (nessun risveglio in più) scatta appena il telefono si sveglia, per esempio quando Marco
+     * guarda lo schermo, così la notifica non resta oltre la finestra.
+     */
+    private suspend fun awaitElapsed(ms: Long) {
+        if (ms <= 0) return
+        val deadline = SystemClock.elapsedRealtime() + ms
+        val fired = CompletableDeferred<Unit>()
+        val am = appCtx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        val listener = AlarmManager.OnAlarmListener { fired.complete(Unit) }
+        runCatching { am.set(AlarmManager.ELAPSED_REALTIME, deadline, WARM_ALARM_TAG, listener, main) }
+            .onFailure { Log.w(TAG, "allarme della finestra calda non impostato: ${it.message}") }
+        try {
+            while (!fired.isCompleted) {
                 val left = deadline - SystemClock.elapsedRealtime()
                 if (left <= 0) break
-                delay(left.coerceAtMost(WARM_TICK_MS))
+                withTimeoutOrNull(left.coerceAtMost(WARM_TICK_MS)) { fired.await() }
             }
-            if (remoteOwned && !GlassesLink.isBusy()) {
-                Log.i(TAG, "finestra calda finita: foreground service fermato")
-                main.post { if (remoteOwned) JarvisForegroundService.stop(appCtx) }
-            }
+        } finally {
+            runCatching { am.cancel(listener) }
         }
     }
 
@@ -515,8 +655,12 @@ object RemoteControl {
      * foreground service con il comando, e un service avviato dal tocco di una notifica ha il
      * microfono. Vale anche oltre la scadenza: è un gesto di Marco. Sparisce dopo un minuto.
      */
-    private fun showTapNotification(cmd: RemotePush.Cmd) {
+    private fun showTapNotification(cmd: RemotePush.Cmd): Boolean {
         ensureChannels()
+        if (!canNotify(CHANNEL_CMD)) {
+            Log.w(TAG, "cmd ${cmd.id}: notifiche spente, niente \"tocca per parlare\"")
+            return false
+        }
         val pi = PendingIntent.getForegroundService(
             appCtx, NOTIF_TAP,
             RemoteIntents.service(appCtx, cmd, pendingMeta[cmd.id], tapped = true),
@@ -526,7 +670,7 @@ object RemoteControl {
         val action = NotificationCompat.Action.Builder(R.drawable.ic_glasses, if (live) "Live" else "Parla", pi)
             .setAuthenticationRequired(false)
             .build()
-        notify(
+        return notify(
             NOTIF_TAP,
             NotificationCompat.Builder(appCtx, CHANNEL_CMD)
                 .setSmallIcon(R.drawable.ic_glasses)
@@ -560,7 +704,42 @@ object RemoteControl {
                 .setTimeoutAfter(TAP_TIMEOUT_MS)
                 .build(),
         )
-        sendAck(RemoteAck.ok(t.id, RemoteAck.RESULT_STOPPED, meta))
+        ackFromPush(RemoteAck.ok(t.id, RemoteAck.RESULT_STOPPED, meta))
+    }
+
+    /**
+     * Avviso breve e silenzioso (sparisce dopo [NOTICE_TIMEOUT_MS]) per i comandi che altrimenti
+     * non mostrerebbero nulla: FCM declassa i messaggi ad alta priorità senza nulla di visibile.
+     */
+    private fun showNotice(text: String) {
+        ensureChannels()
+        notify(
+            NOTIF_NOTICE,
+            NotificationCompat.Builder(appCtx, CHANNEL_NOTICE)
+                .setSmallIcon(R.drawable.ic_glasses)
+                .setContentTitle("Jarvis: comando dagli occhiali")
+                .setContentText(text)
+                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .setSilent(true)
+                .setAutoCancel(true)
+                .setTimeoutAfter(NOTICE_TIMEOUT_MS)
+                .build(),
+        )
+    }
+
+    /** Notifiche di Jarvis permesse e canale dei comandi non spento (per la sezione Telecomando). */
+    fun commandNotificationsOk(context: Context): Boolean {
+        init(context)
+        ensureChannels()
+        return canNotify(CHANNEL_CMD)
+    }
+
+    private fun canNotify(channel: String): Boolean {
+        val nm = NotificationManagerCompat.from(appCtx)
+        // Da Android 13 è false anche senza POST_NOTIFICATIONS
+        if (!nm.areNotificationsEnabled()) return false
+        val ch = nm.getNotificationChannel(channel) ?: return true
+        return ch.importance != NotificationManager.IMPORTANCE_NONE
     }
 
     private fun onPairPush(p: RemotePush.Pair) {
@@ -687,12 +866,15 @@ object RemoteControl {
         nm.createNotificationChannel(
             NotificationChannel(CHANNEL_ALERT, "Avvisi del telecomando", NotificationManager.IMPORTANCE_LOW)
         )
+        nm.createNotificationChannel(
+            NotificationChannel(CHANNEL_NOTICE, "Comandi ricevuti dagli occhiali", NotificationManager.IMPORTANCE_LOW)
+        )
         // Canale della notifica "tocca per riattivare il microfono" della 0.6.0: non serve più
         runCatching { nm.deleteNotificationChannel("jarvis_remote") }
     }
 
-    private fun notify(id: Int, n: android.app.Notification) {
+    private fun notify(id: Int, n: android.app.Notification): Boolean =
         runCatching { NotificationManagerCompat.from(appCtx).notify(id, n) }
             .onFailure { Log.w(TAG, "notifica $id non mostrata: ${it.message}") }
-    }
+            .isSuccess
 }

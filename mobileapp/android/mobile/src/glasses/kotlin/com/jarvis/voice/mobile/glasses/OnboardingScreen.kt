@@ -383,7 +383,9 @@ private fun PermissionsStep(resumeTick: Int) {
         title = "Mostra sopra altre app (telecomando), facoltativo",
         detail = "Serve al telecomando degli occhiali: con il telefono bloccato in tasca Jarvis si apre per un attimo " +
             "(schermo nero) e il microfono parte da solo. Senza, ogni comando chiede di toccare una notifica sul telefono." +
-            if (overlay) "" else " Si concede in una schermata di sistema: Jarvis, Consentito, poi torna qui.",
+            if (overlay) "" else " Si concede in una schermata di sistema: Jarvis, Consentito, poi torna qui. Se " +
+                "l'interruttore è grigio (\"Impostazione con limitazioni\", APK installato fuori dal Play Store): " +
+                "Impostazioni, App, Jarvis, menu ⋮ in alto a destra, \"Consenti impostazioni con limitazioni\", poi di nuovo qui.",
     ) {
         if (!overlay) {
             OutlinedButton(onClick = {
