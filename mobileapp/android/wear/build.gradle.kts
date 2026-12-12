@@ -22,8 +22,8 @@ android {
         applicationId = "com.jarvis.voice"   // stesso package family del telefono
         minSdk = 30                            // Wear OS 4+
         targetSdk = 34
-        versionCode = 5
-        versionName = "0.4.0"
+        versionCode = 6
+        versionName = "0.5.0"
     }
 
     signingConfigs {
