@@ -8,7 +8,7 @@ gira con la rete dell'host).
 Risposte:
 - 200 {"delivered":true,"result":"shown","device_id","lat_ms"}
 - 200 {"delivered":false,"reason","device_id"}  (il ripiego su Telegram lo decide Hermes)
-- 400 contenuto non valido, 401/403 token, 404 device fuori elenco, 429 troppi invii,
+- 400 contenuto non valido, 401/403 token (403 anche per un profilo Hermes diverso da hermes-marco), 404 device fuori elenco, 429 troppi invii,
   503 funzione non configurata (GLASSES_DEVICE_IDS o GLASSES_SHOW_TOKEN vuoti).
 """
 import asyncio
@@ -27,8 +27,8 @@ logger = logging.getLogger("JARVIS_GLASSES_SHOW")
 
 router = APIRouter(prefix="/api/tools", tags=["AI Agent Tools"])
 
-# glasses-remote aspetta l'ack del telefono 8 s (invio FCM compreso); Hermes aspetta 15 s
-HTTP_TIMEOUT_S = 10.0
+# glasses-remote aspetta l'ack del telefono 12 s (invio FCM compreso); Hermes aspetta 20 s
+HTTP_TIMEOUT_S = 15.0
 
 _rate = gs.RateLimiter()
 
@@ -91,6 +91,9 @@ async def tool_show_on_device(req: ShowOnDeviceRequest,
         raise HTTPException(status_code=e.status, detail=str(e))
     source = gs.clean_source(req.source)
     desc = gs.describe(content)
+    if not gs.source_allowed(source):
+        logger.warning(f"show_on_device {desc} da {source}: rifiutato, gli occhiali sono di {gs.OWNER_PROFILE}")
+        raise HTTPException(status_code=403, detail=f"solo {gs.OWNER_PROFILE} mostra sugli occhiali")
     if not _rate.hit(device_id):
         logger.warning(f"show_on_device {desc} da {source} per {device_id}: troppi invii")
         raise HTTPException(status_code=429, detail=f"al più {gs.RATE_PER_MIN} contenuti al minuto")

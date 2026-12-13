@@ -23,7 +23,7 @@ import base64
 import binascii
 import time
 from collections import deque
-from typing import Any, Callable, Deque, Dict, List, Optional
+from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
 ICONS = ("info", "meteo", "casa", "calendario", "posto", "auto", "attenzione", "ok",
          "musica", "cibo", "spesa", "persona")
@@ -34,6 +34,7 @@ BODY_MAX = 1200
 ITEMS_MAX = 10
 ITEM_MAX = 80
 IMAGE_MAX = 256_000
+IMAGE_SIDE_MAX = 4096      # lato massimo in pixel (PNG compresse da 10000x10000)
 TTL_MIN, TTL_MAX, TTL_DEFAULT = 5, 120, 20
 TEXT_TITLE = "Jarvis"
 MAGIC = {"image/jpeg": b"\xff\xd8\xff", "image/png": b"\x89PNG\r\n\x1a\n"}
@@ -73,6 +74,35 @@ def _text(v: Any, name: str, max_len: int) -> str:
     return v
 
 
+def image_size(raw: bytes, mime: str) -> "Optional[Tuple[int, int]]":
+    """Larghezza e altezza dall'intestazione (IHDR del PNG, SOFn del JPEG), None se non si leggono.
+    Serve contro le immagini piccole in byte ma enormi in pixel: il telefono le decodifica."""
+    if mime == "image/png":
+        if len(raw) < 24 or raw[12:16] != b"IHDR":
+            return None
+        return int.from_bytes(raw[16:20], "big"), int.from_bytes(raw[20:24], "big")
+    i = 2
+    while i + 4 <= len(raw):
+        if raw[i] != 0xFF:
+            return None
+        marker = raw[i + 1]
+        if marker == 0xFF:  # riempimento
+            i += 1
+            continue
+        if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:  # senza lunghezza
+            i += 2
+            continue
+        seg = int.from_bytes(raw[i + 2:i + 4], "big")
+        if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+            if i + 9 > len(raw):
+                return None
+            return int.from_bytes(raw[i + 7:i + 9], "big"), int.from_bytes(raw[i + 5:i + 7], "big")
+        if marker in (0xD9, 0xDA) or seg < 2:
+            return None
+        i += 2 + seg
+    return None
+
+
 def _image(v: Any) -> Dict[str, str]:
     if not isinstance(v, dict) or set(v) != {"mime", "b64"}:
         raise ShowError(400, "image: servono solo mime e b64")
@@ -91,6 +121,9 @@ def _image(v: Any) -> Dict[str, str]:
         raise ShowError(400, f"image: più di {IMAGE_MAX} byte")
     if not raw.startswith(MAGIC[mime]):
         raise ShowError(400, "image: il file non è del tipo dichiarato")
+    size = image_size(raw, mime)
+    if size is None or not (1 <= size[0] <= IMAGE_SIDE_MAX and 1 <= size[1] <= IMAGE_SIDE_MAX):
+        raise ShowError(400, f"image: dimensioni illeggibili o lato oltre {IMAGE_SIDE_MAX} px")
     return {"mime": mime, "b64": b64}
 
 
@@ -161,6 +194,17 @@ def clean_source(v: Optional[str]) -> str:
         return "hermes"
     s = "".join(ch for ch in v if ch.isprintable()).strip()[:SOURCE_MAX]
     return s or "hermes"
+
+
+# Gli occhiali sono di Marco: un profilo Hermes diverso da hermes-marco (Ada, Giorgio, dark,
+# shared) non ci mette niente. `source` lo dichiara il chiamante, quindi è solo una rete contro
+# gli sbagli (la skill sta solo nel profilo di Marco), non un controllo di sicurezza.
+OWNER_PROFILE = "hermes-marco"
+
+
+def source_allowed(source: str) -> bool:
+    prof = source.split(":", 1)[0].strip().lower()
+    return not prof.startswith("hermes-") or prof == OWNER_PROFILE
 
 
 # ---- device ------------------------------------------------------------------------------
