@@ -200,6 +200,12 @@ SCENARIO_SWEEP_SLUGS = [s.strip() for s in os.getenv(
 HOME_DIGEST_ENABLED = os.getenv("HOME_DIGEST_ENABLED", "true").lower() in ("1", "true", "yes")
 HOME_DIGEST_TIME = os.getenv("HOME_DIGEST_TIME", "05:45")  # HH:MM Europe/Rome
 AI_AGENT_TOKEN = os.getenv("AI_AGENT_TOKEN", "")
+# Mostra sugli occhiali (POST /api/tools/show_on_device, glasses_show_api.py): glasses-remote
+# su 127.0.0.1:5013 con il suo SHOW_TOKEN. Elenco dei device ammessi separato da virgole;
+# vuoto = funzione spenta (503). Il primo è quello di default.
+GLASSES_SHOW_URL = os.getenv("GLASSES_SHOW_URL", "http://127.0.0.1:5013/svc/show")
+GLASSES_SHOW_TOKEN = os.getenv("GLASSES_SHOW_TOKEN", "")
+GLASSES_DEVICE_IDS = os.getenv("GLASSES_DEVICE_IDS", "")
 # Routing verso Hermes (D1, vedi ai_agent_routing.py). "legacy": AI_AGENT_URL(_VOICE) + AI_AGENT_TOKEN,
 # il profilo lo sceglie Hermes (wa-router :3020 / speaker-routing). "multiplex": lo sceglie
 # l'Orchestrator per speaker e chiama AI_AGENT_MUX_URL/p/<profilo> con AI_AGENT_TOKEN_<PROFILO>.
