@@ -1,9 +1,12 @@
-"""Servizio glasses-remote: due porte in un processo aiohttp.
+"""Servizio glasses-remote: due porte (tre con SHOW_TOKEN) in un processo aiohttp.
 
 - PUBLIC_PORT (5011), dietro il tunnel Cloudflare: statici, /api/pair/start,
   /api/pair/poll, /api/v1/cmd.
 - PHONE_PORT (5012), solo tailnet via `tailscale serve --tcp`: /phone/* in HTTP con
-  `Authorization: Bearer <PHONE_TOKEN>` (registrazione FCM, ack, stato, abbinamento).
+  `Authorization: Bearer <PHONE_TOKEN>` (registrazione FCM, ack, stato, abbinamento,
+  contenuti della lente).
+- SVC_PORT (5013), solo 127.0.0.1 e solo se c'è SHOW_TOKEN: `POST /svc/show` per
+  l'orchestrator ("mostra sugli occhiali", show.py).
 
 Il servizio sveglia il telefono con Firebase Cloud Messaging (fcm.py), niente WebSocket.
 
@@ -30,6 +33,7 @@ from .auth import Alerts, IpGuard, MinInterval, NonceCache, OnceCache
 from .fcm import FcmSender
 from .pairing import Pairing
 from .phone import PhoneHub
+from .show import ShowHub, build_svc_app
 from .store import PhoneStore, Store
 
 log = logging.getLogger("glasses_remote")
@@ -72,6 +76,7 @@ SECURITY_HEADERS = {
 
 ACCESS_LOG_PUBLIC = '%{CF-Connecting-IP}i "%r" %s %b %Tf'
 ACCESS_LOG_PHONE = '%a "%r" %s %Tf'
+ACCESS_LOG_SVC = '%a "%r" %s %b %Tf'
 
 
 def _wall_ms() -> int:
@@ -101,6 +106,8 @@ class Config:
     fcm_target_field: str = "fid"  # fid | token (campo del messaggio HTTP v1)
     fcm_package: str = "com.jarvis.voice"
     fcm_endpoint: str = "https://fcm.googleapis.com"
+    show_token: str = ""  # vuoto: /svc spento e porta SVC_PORT non aperta
+    svc_port: int = 5013
 
     def __post_init__(self) -> None:
         if not self.public_origin:
@@ -126,6 +133,12 @@ class Config:
         cfg.public_port = int(e.get("PUBLIC_PORT") or cfg.public_port)
         cfg.phone_port = int(e.get("PHONE_PORT") or cfg.phone_port)
         cfg.ip_rate_per_min = int(e.get("IP_RATE_PER_MIN") or cfg.ip_rate_per_min)
+        cfg.show_token = (e.get("SHOW_TOKEN") or "").strip()
+        if cfg.show_token and len(cfg.show_token) < 32:
+            raise SystemExit("SHOW_TOKEN troppo corto (servono almeno 32 caratteri)")
+        if cfg.show_token and cfg.show_token == token:
+            raise SystemExit("SHOW_TOKEN deve essere diverso da PHONE_TOKEN")
+        cfg.svc_port = int(e.get("SVC_PORT") or cfg.svc_port)
         # solo per le prove in locale (http://localhost:5011); in produzione resta vuoto
         if e.get("PUBLIC_ORIGIN"):
             cfg.public_origin = e["PUBLIC_ORIGIN"].rstrip("/")
@@ -156,6 +169,7 @@ class Remote:
     phone_store: PhoneStore = field(init=False)
     fcm: FcmSender = field(init=False)
     phone: PhoneHub = field(init=False)
+    show: ShowHub = field(init=False)
     static: dict[str, tuple[bytes, str]] = field(init=False)
     # ts più vecchi dell'avvio rifiutati: la cache dei nonce riparte vuota a ogni avvio
     started_ms: int = field(init=False)
@@ -178,6 +192,8 @@ class Remote:
                              endpoint=self.cfg.fcm_endpoint)
         self.phone = PhoneHub(self.cfg.phone_token, self.store, self.phone_store, self.pairing,
                               self.alerts, self.fcm)
+        self.show = ShowHub(self.phone)
+        self.phone.shows = self.show
         self.static = {}
         base = Path(self.cfg.web_dir)
         for path, (name, ctype) in STATIC_FILES.items():
@@ -193,6 +209,7 @@ class Remote:
         self.dev_status.prune()
         self.dev_stop.prune()
         self.once.prune()
+        self.show.prune()
 
 
 REMOTE_KEY = web.AppKey("remote", Remote)
@@ -452,8 +469,11 @@ def build_phone_app(r: Remote) -> web.Application:
 async def serve(cfg: Config) -> None:
     r = Remote(cfg)
     runners = []
-    for app, port, fmt in ((build_public_app(r), cfg.public_port, ACCESS_LOG_PUBLIC),
-                           (build_phone_app(r), cfg.phone_port, ACCESS_LOG_PHONE)):
+    apps = [(build_public_app(r), cfg.public_port, ACCESS_LOG_PUBLIC),
+            (build_phone_app(r), cfg.phone_port, ACCESS_LOG_PHONE)]
+    if cfg.show_token:
+        apps.append((build_svc_app(r.show, cfg.show_token), cfg.svc_port, ACCESS_LOG_SVC))
+    for app, port, fmt in apps:
         runner = web.AppRunner(app, access_log_format=fmt, shutdown_timeout=5)
         await runner.setup()
         await web.TCPSite(runner, cfg.bind, port).start()
@@ -461,6 +481,10 @@ async def serve(cfg: Config) -> None:
     log.info("glasses-remote in ascolto su %s:%d (pubblica) e %s:%d (telefono), "
              "telecomando %s", cfg.bind, cfg.public_port, cfg.bind, cfg.phone_port,
              "attivo" if cfg.remote_enabled else "SPENTO (REMOTE_ENABLED=0)")
+    if cfg.show_token:
+        log.info("mostra sugli occhiali: /svc/show su %s:%d", cfg.bind, cfg.svc_port)
+    else:
+        log.info("mostra sugli occhiali spento (SHOW_TOKEN vuoto)")
     if r.fcm.configured:
         log.info("fcm: progetto %s, campo %s", r.fcm.project_id, cfg.fcm_target_field)
     else:
