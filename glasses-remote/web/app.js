@@ -1,7 +1,8 @@
 'use strict';
 // Telecomando Jarvis per Meta Ray-Ban Display. Firma: vedi glasses_remote/auth.py.
 // Due usi: la pagina con i pulsanti (/) e le Web App a un'icona per azione (/chiedi/,
-// /live/, /stop/, <body data-cmd>), che mandano il comando appena si aprono.
+// /live/, /stop/, <body data-cmd>), che mandano il comando appena si aprono e, appena
+// arriva l'esito positivo, si tolgono di mezzo (window.close(), poi pagina nera).
 var DEV_KEY = 'jr.dev';
 var SKEW_KEY = 'jr.skew';
 // marcatore dell'ultimo invio di ogni comando: niente secondo invio automatico entro
@@ -11,6 +12,11 @@ var SKEW_KEY = 'jr.skew';
 var MARK_KEY = 'jr.auto.';
 var LAST = 'last';
 var AUTO_MS = 20000;
+// Web App a un'icona: esito positivo visibile CLOSE_MS, poi window.close() e pagina nera
+// (il nero non accende la lente). Le doc Meta v1.1 non hanno un'API per uscire. Altri
+// esiti: nera dopo IDLE_MS senza input. Un input la riaccende. ?resta: sempre accesa.
+var CLOSE_MS = 1500;
+var IDLE_MS = 20000;
 var enc = new TextEncoder();
 
 function b64u(buf) {
@@ -40,6 +46,8 @@ async function signCmd(key, ts, nonce, body) {
 var dev = null, skew = 0, busy = false, polling = false, needPair = false;
 var AUTO = autoCmd();
 var state = null, fastUntil = 0, holdUntil = 0, timer = 0;
+var dark = false, darkTimer = 0, swallowUntil = 0;
+var STAY = typeof location !== 'undefined' && /[?&]resta(=|&|$)/.test(location.search || '');
 
 var REASONS = {
   no_phone: 'Apri Jarvis sul telefono', push_failed: 'Servizio push non disponibile',
@@ -60,6 +68,53 @@ function autoCmd() {
 }
 function say(t) { $('status').textContent = t; }
 function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
+
+// ---- uscita delle Web App a un'icona -------------------------------------------------
+// close: true dopo un esito positivo (prova anche window.close()), false per l'inattività
+function armAway(ms, close) {
+  clearTimeout(darkTimer);
+  darkTimer = 0;
+  if (!AUTO || STAY) return;
+  darkTimer = setTimeout(() => goAway(close), ms);
+}
+function goAway(close) {
+  darkTimer = 0;
+  // mai durante un invio o un abbinamento (il codice deve restare leggibile)
+  if (busy || !dev || needPair) return;
+  if (close) {
+    // Chromium la concede con una sola voce di storia; se l'host la ignora resta il nero
+    try { if (typeof window !== 'undefined' && window.close) window.close(); } catch (e) { /* niente */ }
+  }
+  setDark(true);
+}
+function setDark(on) {
+  dark = on;
+  var a = $('app');
+  if (a) a.hidden = on;
+  if (on) {
+    clearTimeout(timer);
+    // niente fuoco su un pulsante nascosto: il primo input riaccende soltanto
+    var f = document.activeElement;
+    if (f && f.blur && f !== document.body) f.blur();
+  }
+}
+// input dell'utente: a pagina nera riaccende (e l'input non agisce), altrimenti rinvia il nero
+function onInput(e) {
+  if (!AUTO) return;
+  // il resto del gesto che ha riacceso (keyup, click dopo pointerdown) non tocca i pulsanti
+  var eat = dark || Date.now() < swallowUntil;
+  if (eat && e && e.preventDefault) e.preventDefault();
+  if (eat && e && e.stopPropagation) e.stopPropagation();
+  if (dark) {
+    swallowUntil = Date.now() + 600;
+    setDark(false);
+    render();
+    refresh().then(schedule);
+    armAway(IDLE_MS, false);
+    return;
+  }
+  if (darkTimer && !busy) armAway(IDLE_MS, false);
+}
 
 // scarto d'orologio col servizio, ricordato tra un'apertura e l'altra
 function setSkew(v) {
@@ -185,7 +240,7 @@ async function act(cmd) {
   markSet(LAST, { t: t0, cmd: cmd });
   if (mine) markSet(cmd, { t: t0, txt: '' });
   say(cmd === 'stop' ? 'Inviato' : 'Inviato, sveglio il telefono');
-  var txt;
+  var txt, ok = false;
   try {
     var r;
     try { r = await sendCmd(cmd, false, once); } catch (e) {
@@ -196,7 +251,8 @@ async function act(cmd) {
     }
     if (r.status === 200 && r.data) {
       if (r.data.state) state = r.data.state;
-      txt = r.data.ok ? DONE[cmd] : (REASONS[r.data.reason] || 'Errore');
+      ok = !!r.data.ok;
+      txt = ok ? DONE[cmd] : (REASONS[r.data.reason] || 'Errore');
     } else txt = failText(r);
   } catch (e) { txt = 'Rete non disponibile'; }
   say(txt);
@@ -206,6 +262,7 @@ async function act(cmd) {
   fastUntil = Date.now() + 30000;
   render();
   schedule();
+  armAway(ok ? CLOSE_MS : IDLE_MS, ok);
 }
 
 // Invio di AUTO negli ultimi AUTO_MS e nessun altro comando dopo (lo stop non si blocca mai)
@@ -228,6 +285,7 @@ async function autoRun() {
     say((m.txt ? m.txt + ', ' + s : 'Già inviato ' + s) + '. Riprova per mandarlo di nuovo');
     holdUntil = Date.now() + 6000;
     fastUntil = Date.now() + 30000;
+    armAway(IDLE_MS, false);
     return false;
   }
   await act(AUTO);
@@ -251,7 +309,7 @@ async function refresh() {
 
 function schedule() {
   clearTimeout(timer);
-  if (!dev || needPair || document.hidden) return;
+  if (!dev || needPair || document.hidden || dark) return;
   timer = setTimeout(() => refresh().then(schedule), Date.now() < fastUntil ? 3000 : 15000);
 }
 
@@ -301,7 +359,11 @@ async function pair() {
     code.hidden = true;
     busy = false;
     render();
-    if (dev && !needPair) { holdUntil = Date.now() + 3000; refresh().then(schedule); }
+    if (dev && !needPair) {
+      holdUntil = Date.now() + 3000;
+      refresh().then(schedule);
+      armAway(IDLE_MS, false);
+    }
   }
 }
 
@@ -311,15 +373,23 @@ async function init() {
   if ($('retry')) $('retry').addEventListener('click', () => act(AUTO));
   $('pair').addEventListener('click', pair);
   // Resume dal menu universale (la pagina non si ricarica) o ritorno dopo la sessione
-  // della lente: solo lo stato, mai un comando (una live non voluta è peggio di un tocco)
+  // della lente: solo lo stato, mai un comando (una live non voluta è peggio di un tocco).
+  // Una Web App a un'icona già uscita (nera) resta nera: si riaccende con un input.
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) clearTimeout(timer);
+    if (document.hidden || dark) clearTimeout(timer);
     else refresh().then(schedule);
   });
+  if (AUTO) {
+    // fase di cattura: a pagina nera l'input riaccende e basta
+    ['keydown', 'keyup', 'pointerdown', 'pointerup', 'click'].forEach((ev) => document.addEventListener(ev, onInput, true));
+  }
   // ritorno dalla cache avanti/indietro: è una nuova apertura, con il marcatore
   if (AUTO && typeof window !== 'undefined' && window.addEventListener) {
     window.addEventListener('pageshow', (e) => {
-      if (e && e.persisted) autoRun().then((sent) => { if (!sent) render(); schedule(); });
+      if (!e || !e.persisted) return;
+      setDark(false);
+      render();
+      autoRun().then((sent) => { if (!sent) render(); schedule(); });
     });
   }
   try { loadSkew(); } catch (e) { skew = 0; }

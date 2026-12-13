@@ -44,7 +44,7 @@ Un solo processo aiohttp, due porte:
 | `glasses_remote/fcm.py` | invio FCM HTTP v1: JWT RS256 del service account, token OAuth in memoria rinnovato in background, errori, firma dei messaggi |
 | `glasses_remote/store.py` | `data/devices.json` e `data/phone.json` (0600, scrittura atomica, lock condiviso con la CLI) |
 | `glasses_remote/cli.py` | `list`, `revoke`, `disable`, `enable` |
-| `web/` | la Web App con i pulsanti e, in `chiedi/`, `live/`, `stop/`, le Web App a un'icona (stesso `app.js` e `style.css`; meno di 18 KB per apertura) |
+| `web/` | la Web App con i pulsanti e, in `chiedi/`, `live/`, `stop/`, le Web App a un'icona (stesso `app.js` e `style.css`; meno di 18 KB per apertura). Le pagine caricano `/app.js?v=<versione>`: Cloudflare tiene `/app.js` in cache per ore (`max-age=14400` visto il 13/12) con la query nella chiave, quindi a ogni modifica di `app.js` si cambia `?v=` in tutte e quattro le pagine (un test controlla che sia uguale ovunque) |
 
 ## Sicurezza in breve
 
@@ -76,8 +76,10 @@ Un solo processo aiohttp, due porte:
   conoscono: chi ruba il JSON del service account può solo mandare messaggi che il
   telefono scarta.
 - **Limiti** (per IP, IPv6 per /64): 20 richieste al minuto su `pair/start` e `cmd`,
-  40 al minuto su `pair/poll` (la pagina interroga ogni 2 s), 3 `pair/start` all'ora
-  e 10 in tutto, contati solo a finestra aperta. Dopo 5 errori di autenticazione in
+  40 al minuto su `pair/poll` (la pagina interroga ogni 2 s), 8 `pair/start` all'ora
+  e 10 in tutto, contati solo a finestra aperta. 8 per IP perché ogni Web App a
+  un'icona può avere lo storage suo e chiedere il suo abbinamento: 4 icone (`/`,
+  `/chiedi/`, `/live/`, `/stop/`) con un tentativo sbagliato ciascuna. Dopo 5 errori di autenticazione in
   10 minuti l'IP è bloccato per un'ora, poi 2, 4, fino a 24 ore. Una firma valida con
   l'orario fuori finestra (orologio degli occhiali sfasato) non conta come errore.
   Per dispositivo: un `ask`/`live` ogni 2 s, uno `status` al secondo; `stop` passa
@@ -114,7 +116,7 @@ tentativo, timeout, credenziali assenti, endpoint `/phone/*` con e senza Bearer.
 risolti come fa il Display, file di `web/` tutti in lista, espressione WAF di questo
 README uguale alla lista dei GET) e `once`; `tests/js_auto.mjs` il comportamento della
 pagina (un comando all'apertura, ricarica e Resume senza secondo invio, stesso `once`
-dopo un errore di rete, Riprova, ripiego su `sessionStorage`).
+dopo un errore di rete, Riprova, ripiego su `sessionStorage`, uscita dopo l'esito).
 Vettori condivisi: `tests/hmac_vector.json` (firma della pagina; `tests/js_vector.mjs`
 controlla che `web/app.js` firmi come `auth.py`, serve `node`, altrimenti il test
 viene saltato) e `tests/push_vector.json` (firma dei messaggi FCM, da usare anche nei
@@ -227,12 +229,40 @@ Contro i doppi invii, due livelli:
    e nonce nuovi; se la prima era arrivata, il servizio risponde con il suo esito senza
    un secondo messaggio al telefono. Riprova è un'intenzione nuova (`once` nuovo).
 
-**Chiave condivisa.** `localStorage` è per origine, quindi `/`, `/chiedi/`, `/live/` e
-`/stop/` vedono la stessa chiave (`jr.dev`) e basta un abbinamento. Non è verificato
-che il runtime del Display non isoli lo storage per singola Web App: in quel caso ogni
-icona mostra "Abbina" e si abbina per conto suo (un dispositivo in più nella lista del
-telefono, revocabile come gli altri). Lo stesso vale per il marcatore: isolato per Web
-App resta comunque per comando.
+**Uscita dopo l'esito (0.6.3).** Una Web App a un'icona non serve più dopo l'invio, e
+restava sulla lente finché Marco non la chiudeva a mano (Back due volte: menu del
+sistema, poi uscita). Ora:
+- **esito positivo** (`ok: true`: "Parla pure", "Live avviata", "Fermato"): il testo
+  resta 1,5 s, poi la pagina chiama `window.close()` e diventa nera (`#app` nascosto,
+  polling fermo). Il display è additivo: il nero non emette luce, quindi la lente resta
+  spenta anche se l'host ignora la chiusura;
+- **ogni altro esito** (errore, "già inviato N s fa", stato dopo un abbinamento): il
+  testo resta leggibile, e la pagina diventa nera dopo 20 s senza input. Nessuna
+  `window.close()`: Riprova o Stop restano a un tocco;
+- **pagina nera**: Resume e `visibilitychange` la lasciano nera e non interrogano il
+  servizio (non si distingue il ritorno dopo la sessione della lente). Il primo input
+  (swipe o tocco: `keydown`, `pointerdown`, `click`, in fase di cattura) la riaccende
+  con lo stato aggiornato e i pulsanti, senza comandi; dopo 20 s senza input torna nera;
+- mai durante un invio o un abbinamento, mai senza chiave (serve **Abbina**);
+- `?resta` nell'URL (prove dal PC) lascia la pagina sempre accesa: Chrome chiude
+  davvero una scheda con una sola voce di storia.
+
+Le doc Meta Web Apps v1.1 (indice `llms.txt` di wearables.developer.meta.com, guide
+Input and navigation, Test, Display and layout, e la ricerca del Wearables Developer MCP
+Server) non hanno un'API per uscire né citano `window.close()`. Back è del sistema:
+con storia fa `history.back()`, senza storia apre il menu di navigazione del sistema e
+un secondo Back esce (è il doppio pizzico di Marco). Il menu universale (tocco centrale)
+ha solo Restart, Resume e Permissions. `window.close()` in Chromium è concessa a una
+finestra con una sola voce di storia, il caso delle Web App; se l'host la inoltra
+(WebView `onCloseWindow`) l'app si chiude davvero, altrimenti resta la pagina nera. Da
+verificare sugli occhiali quale dei due succede (FASE1-PRONTI.md 5.7).
+
+**Chiave per Web App.** `localStorage` sarebbe per origine, ma il runtime del Display
+lo isola per singola Web App (visto da Marco il 13/12): `/`, `/chiedi/`, `/live/` e
+`/stop/` hanno ognuna la sua chiave (`jr.dev`) e il suo abbinamento, e sono quattro
+dispositivi nella lista del telefono, revocabili uno per uno. Per questo il limite è
+di 8 `pair/start` all'ora per IP. Isolato anche il marcatore: il blocco dei 20 s di
+un'icona non vede i comandi delle altre, ma resta per comando e lo Stop manda sempre.
 
 ## Operazioni
 
