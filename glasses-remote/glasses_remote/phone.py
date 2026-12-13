@@ -417,9 +417,11 @@ class PhoneHub:
             log.info("telefono: ack della lente senza id valido")
             return web.json_response({"ok": True})
         ok, result, reason, lat = clean_show_ack(m)
+        fcm_lat = m.get("fcm_lat_ms")
+        fcm_lat = fcm_lat if isinstance(fcm_lat, int) and not isinstance(fcm_lat, bool) and fcm_lat >= 0 else None
         waited = self.shows.ack(sid, ok, result, reason, lat)
-        log.info("telefono: ack della lente %s %s prio=%s lat_ms=%s%s",
-                 "ok" if ok else "ko", result or reason, prio, lat,
+        log.info("telefono: ack della lente %s %s prio=%s fcm_lat_ms=%s lat_ms=%s%s",
+                 "ok" if ok else "ko", result or reason, prio, fcm_lat, lat,
                  "" if waited else " (nessuno in attesa)")
         if prio == "normal":
             log.warning("telefono: contenuto della lente consegnato con priorità normale "

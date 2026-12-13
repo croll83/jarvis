@@ -29,8 +29,21 @@ try:
 except ImportError:  # pragma: no cover - fuori dall'immagine dell'orchestrator
     HAVE_FASTAPI = False
 
-JPEG = b"\xff\xd8\xff\xe0" + b"\x00" * 64
-PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
+def _jpeg(w=32, h=16, pad=0):
+    """JPEG minimo: SOI, APP0, SOF0 con le dimensioni, EOI."""
+    return (b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"
+            + b"\xff\xc0\x00\x11\x08" + h.to_bytes(2, "big") + w.to_bytes(2, "big") + b"\x03" + b"\x00" * 9
+            + b"\x00" * pad + b"\xff\xd9")
+
+
+def _png(w=32, h=16, pad=0):
+    """PNG minimo fino all'IHDR con le dimensioni."""
+    return (b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR" + w.to_bytes(4, "big") + h.to_bytes(4, "big")
+            + b"\x08\x02\x00\x00\x00\x00\x00\x00\x00" + b"\x00" * pad)
+
+
+JPEG = _jpeg()
+PNG = _png()
 
 
 def b64(raw):
@@ -58,7 +71,7 @@ class Validate(unittest.TestCase):
     def test_limits_ok(self):
         gs.validate_content(card(title="x" * 60, body="y" * 1200, ttl_s=5))
         gs.validate_content({"v": 1, "kind": "list", "title": "t", "items": ["z" * 80] * 10})
-        big = b"\x89PNG\r\n\x1a\n" + b"\x00" * (256_000 - 8)
+        big = _png(pad=256_000 - len(_png()))
         gs.validate_content(card(image={"mime": "image/png", "b64": b64(big)}))
 
     def test_rejects(self):
@@ -80,6 +93,9 @@ class Validate(unittest.TestCase):
             card(image={"mime": "image/jpeg", "b64": "%%%"}),
             card(image={"mime": "image/jpeg", "b64": b64(JPEG), "url": "http://x"}),
             card(image={"mime": "image/jpeg", "b64": b64(b"\xff\xd8\xff" + b"\x00" * 256_000)}),
+            card(image={"mime": "image/png", "b64": b64(_png(10000, 10000))}),   # bomba di decompressione
+            card(image={"mime": "image/jpeg", "b64": b64(_jpeg(4097, 10))}),
+            card(image={"mime": "image/jpeg", "b64": b64(b"\xff\xd8\xff\xe0" + b"\x00" * 64)}),  # senza SOF
             {"v": 1, "kind": "text", "body": "x", "image": {"mime": "image/png", "b64": b64(PNG)}},
         ]
         for c in bad:
@@ -276,6 +292,15 @@ class Endpoint(unittest.IsolatedAsyncioTestCase):
             with self.subTest(c=c):
                 self.assertEqual((await self.post({"content": c})).status_code, 400)
         self.assertEqual(self.remote.requests, [])
+
+    async def test_other_hermes_profiles_403(self):
+        for src in ("hermes-ada:glasses-display", "hermes-shared:glasses-display", "HERMES-DARK"):
+            with self.subTest(src=src):
+                self.assertEqual((await self.post({"content": card(), "source": src})).status_code, 403)
+        self.assertEqual(self.remote.requests, [])
+        for src in ("hermes-marco:glasses-display", "hermes:glasses-display", "deploy-test", None):
+            with self.subTest(src=src):
+                self.assertTrue(gs.source_allowed(gs.clean_source(src)))
 
     async def test_device_not_allowed_404(self):
         self.assertEqual((await self.post({"content": card(), "device_id": "112233445566"})).status_code, 404)

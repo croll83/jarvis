@@ -460,5 +460,8 @@ Risposta 200:
 `reason` dal telefono: `disabled`, `expired`, `fetch_failed`, `bad_content`,
 `glasses_disconnected`, `not_worn`, `folded`, `lens_failed`, `fgs_denied` (sconosciuto:
 `phone_error`); dal servizio: `no_phone`, `push_failed`, `phone_timeout` (nessun ack in
-8 s, invio FCM compreso). Dopo `phone_timeout` il contenuto resta scaricabile fino ai 60
-s: se il telefono arriva tardi lo mostra lo stesso e il suo ack riceve `{"ok":true}`.
+12 s, invio FCM compreso). Il telefono rinuncia alla lente 10 s dopo aver ricevuto il
+messaggio FCM, così di norma risponde prima; dopo `phone_timeout` il contenuto resta
+scaricabile fino ai 60 s, e un telefono che riceve il messaggio molto in ritardo può ancora
+mostrarlo (il suo ack riceve `{"ok":true}`). L'ack del telefono porta anche `prio` (come FCM
+ha consegnato il messaggio) e `fcm_lat_ms`, che finiscono nel log.

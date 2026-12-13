@@ -20,7 +20,7 @@ import logging
 import secrets
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any, Callable, Optional, Tuple
 
 from aiohttp import web
 
@@ -38,12 +38,13 @@ BODY_MAX = 1200
 ITEMS_MAX = 10
 ITEM_MAX = 80
 IMAGE_MAX = 256_000
+IMAGE_SIDE_MAX = 4096           # lato massimo in pixel (PNG compresse da 10000x10000)
 TTL_MIN, TTL_MAX, TTL_DEFAULT = 5, 120, 20
 TEXT_TITLE = "Jarvis"
 MAGIC = {"image/jpeg": (b"\xff\xd8\xff",), "image/png": (b"\x89PNG\r\n\x1a\n",)}
 
 # ---- tempi e limiti (7.4) ----------------------------------------------------------
-SHOW_ACK_TIMEOUT_S = 8.0     # attesa dell'ack del telefono, invio FCM compreso
+SHOW_ACK_TIMEOUT_S = 12.0    # attesa dell'ack del telefono, invio FCM compreso (il telefono rinuncia a 10 s dalla ricezione)
 SHOW_STORE_S = 60.0          # vita del contenuto sul server
 SHOW_EXP_MS = 20_000         # `exp` del messaggio FCM
 SHOW_PUSH_TTL_S = 20         # ttl del messaggio FCM
@@ -74,6 +75,35 @@ def _text(v: Any, name: str, max_len: int) -> str:
     return v
 
 
+def image_size(raw: bytes, mime: str) -> "Optional[Tuple[int, int]]":
+    """Larghezza e altezza dall'intestazione (IHDR del PNG, SOFn del JPEG), None se non si leggono.
+    Serve contro le immagini piccole in byte ma enormi in pixel: il telefono le decodifica."""
+    if mime == "image/png":
+        if len(raw) < 24 or raw[12:16] != b"IHDR":
+            return None
+        return int.from_bytes(raw[16:20], "big"), int.from_bytes(raw[20:24], "big")
+    i = 2
+    while i + 4 <= len(raw):
+        if raw[i] != 0xFF:
+            return None
+        marker = raw[i + 1]
+        if marker == 0xFF:  # riempimento
+            i += 1
+            continue
+        if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:  # senza lunghezza
+            i += 2
+            continue
+        seg = int.from_bytes(raw[i + 2:i + 4], "big")
+        if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+            if i + 9 > len(raw):
+                return None
+            return int.from_bytes(raw[i + 7:i + 9], "big"), int.from_bytes(raw[i + 5:i + 7], "big")
+        if marker in (0xD9, 0xDA) or seg < 2:
+            return None
+        i += 2 + seg
+    return None
+
+
 def _image(v: Any) -> dict[str, str]:
     if not isinstance(v, dict) or set(v) != {"mime", "b64"}:
         raise ContentError("image: servono solo mime e b64")
@@ -93,6 +123,9 @@ def _image(v: Any) -> dict[str, str]:
         raise ContentError("image: troppo grande")
     if not raw.startswith(MAGIC[mime]):
         raise ContentError("image: il contenuto non corrisponde al mime")
+    size = image_size(raw, mime)
+    if size is None or not (1 <= size[0] <= IMAGE_SIDE_MAX and 1 <= size[1] <= IMAGE_SIDE_MAX):
+        raise ContentError(f"image: dimensioni illeggibili o lato oltre {IMAGE_SIDE_MAX} px")
     return {"mime": mime, "b64": b64}
 
 

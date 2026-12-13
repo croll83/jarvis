@@ -15,8 +15,21 @@ from glasses_remote.show import ContentError, ShowHub, build_svc_app, validate_c
 SHOW_TOKEN = "s" * 64
 SVC_AUTH = {"Authorization": f"Bearer {SHOW_TOKEN}"}
 HERE = Path(__file__).resolve().parent
-JPEG = b"\xff\xd8\xff\xe0" + b"\x00" * 100
-PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 100
+def _jpeg(w=32, h=16, pad=0):
+    """JPEG minimo: SOI, APP0, SOF0 con le dimensioni, EOI."""
+    return (b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"
+            + b"\xff\xc0\x00\x11\x08" + h.to_bytes(2, "big") + w.to_bytes(2, "big") + b"\x03" + b"\x00" * 9
+            + b"\x00" * pad + b"\xff\xd9")
+
+
+def _png(w=32, h=16, pad=0):
+    """PNG minimo fino all'IHDR con le dimensioni."""
+    return (b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR" + w.to_bytes(4, "big") + h.to_bytes(4, "big")
+            + b"\x08\x02\x00\x00\x00\x00\x00\x00\x00" + b"\x00" * pad)
+
+
+JPEG = _jpeg()
+PNG = _png()
 
 
 def b64(raw):
@@ -113,6 +126,9 @@ def test_validate_defaults_and_normalization():
     card(image={"mime": "image/png", "b64": b64(JPEG)}),
     card(image={"mime": "image/jpeg", "b64": "!!non base64!!"}),
     card(image={"mime": "image/jpeg", "b64": b64(JPEG), "w": 3}),
+    card(image={"mime": "image/png", "b64": b64(_png(10000, 10000))}),   # bomba di decompressione
+    card(image={"mime": "image/jpeg", "b64": b64(_jpeg(10, 4097))}),
+    card(image={"mime": "image/jpeg", "b64": b64(b"\xff\xd8\xff\xe0" + b"\x00" * 100)}),  # senza SOF
     card(image={"mime": "image/jpeg", "b64": ""}),
     card(image={"mime": "image/jpeg", "b64": b64(b"\xff\xd8\xff" + b"\x00" * 256_000)}),
     {"v": 1, "kind": "text", "body": "x", "image": {"mime": "image/png", "b64": b64(PNG)}},
@@ -125,7 +141,7 @@ def test_validate_rejects(content):
 def test_validate_limits_accepted():
     validate_content(card(title="x" * 60, body="y" * 1200, ttl_s=5))
     validate_content({"v": 1, "kind": "list", "title": "t", "items": ["z" * 80] * 10})
-    big = b"\xff\xd8\xff" + b"\x00" * (256_000 - 3)
+    big = _jpeg(pad=256_000 - len(_jpeg()))
     validate_content(card(image={"mime": "image/jpeg", "b64": b64(big)}))
 
 
@@ -341,3 +357,11 @@ def test_clean_show_ack():
     assert show.clean_show_ack({"ok": True, "lat_ms": -1}) == (True, "shown", None, None)
     assert show.clean_show_ack({"ok": "true"}) == (False, None, "phone_error", None)
     assert show.clean_show_ack({"ok": False, "reason": "folded"}) == (False, None, "folded", None)
+
+
+def test_image_size_reads_png_and_jpeg():
+    from glasses_remote.show import image_size
+    assert image_size(_png(320, 200), "image/png") == (320, 200)
+    assert image_size(_jpeg(640, 480), "image/jpeg") == (640, 480)
+    assert image_size(_jpeg(4096, 4096), "image/jpeg") == (4096, 4096)
+    assert image_size(b"\xff\xd8\xff\xd9", "image/jpeg") is None
