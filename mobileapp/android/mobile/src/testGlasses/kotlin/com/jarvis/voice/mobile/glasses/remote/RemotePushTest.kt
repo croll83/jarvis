@@ -152,4 +152,33 @@ class RemotePushTest {
         now = 1765540810000L
         assertEquals(RemotePushGate.Verdict.Reject("dGVzdGlkdGVzdGlkdGVzdA", RemoteReason.EXPIRED), gate.check(vTest, key))
     }
+
+    // ── fase 4: "mostra sugli occhiali" (DESIGN-fase3-4.md 7.4) ─────────────
+
+    private val vShow = mapOf(
+        "t" to "show", "v" to "1", "id" to "c2hvd2lkc2hvd2lkc2hvdw", "exp" to "1765540830000",
+        "sig" to "AhTrTKkiUjPLKW5isX3WG6DQ7V49XI6QIJb5FJf_XFI",
+    )
+
+    @Test fun `vettore show condiviso con il servizio`() {
+        assertEquals("jrp1\nshow\n\nc2hvd2lkc2hvd2lkc2hvdw\n1765540830000", RemotePush.canonical("show", "", "c2hvd2lkc2hvd2lkc2hvdw", "1765540830000"))
+        assertEquals("", RemotePush.subject(vShow))
+        assertEquals(vShow["sig"], RemotePush.sign(key, vShow))
+        assertTrue(RemotePush.verify(key, vShow))
+    }
+
+    @Test fun `show valido accettato, exp a 20 s non e troppo nel futuro`() {
+        now = 1765540810000L   // exp = ora + 20 s, come lo manda glasses-remote
+        assertEquals(RemotePushGate.Verdict.Accept(RemotePush.Show("c2hvd2lkc2hvd2lkc2hvdw", 1765540830000L)), gate.check(vShow, key))
+    }
+
+    @Test fun `show scaduto rifiutato con un ack, id non base64url scartato`() {
+        now = 1765540830000L
+        assertEquals(RemotePushGate.Verdict.Reject("c2hvd2lkc2hvd2lkc2hvdw", RemoteReason.EXPIRED), gate.check(vShow, key))
+        now = 1765540800000L
+        val weird = signed("t" to "show", "id" to "../phone/devices", "exp" to (now + 20_000).toString())
+        assertTrue(gate.check(weird, key) is RemotePushGate.Verdict.Drop)
+        val far = signed("t" to "show", "id" to "abc", "exp" to (now + 40_000).toString())
+        assertEquals(RemotePushGate.Verdict.Reject("abc", RemoteReason.EXPIRED), gate.check(far, key))
+    }
 }

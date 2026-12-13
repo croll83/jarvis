@@ -24,10 +24,13 @@ object RemoteIntents {
     private const val EXTRA_TAPPED = "remote_tapped"
     private const val EXTRA_PRIO = "remote_prio"
     private const val EXTRA_LAT = "remote_lat"
+    private const val EXTRA_WATCH = "remote_from_watch"
 
-    data class Parsed(val cmd: RemotePush.Cmd, val meta: PushMeta?, val tapped: Boolean)
+    /** [fromWatch] = comando del pulsante "Jarvis occhiali" dell'orologio (esito all'orologio). */
+    data class Parsed(val cmd: RemotePush.Cmd, val meta: PushMeta?, val tapped: Boolean, val fromWatch: Boolean = false)
 
-    fun fill(i: Intent, cmd: RemotePush.Cmd, meta: PushMeta?, tapped: Boolean): Intent = i
+    fun fill(i: Intent, cmd: RemotePush.Cmd, meta: PushMeta?, tapped: Boolean, fromWatch: Boolean = false): Intent = i
+        .putExtra(EXTRA_WATCH, fromWatch)
         .putExtra(EXTRA_ID, cmd.id)
         .putExtra(EXTRA_CMD, cmd.cmd.wire)
         .putExtra(EXTRA_EXP, cmd.exp)
@@ -39,8 +42,8 @@ object RemoteIntents {
             }
         }
 
-    fun service(context: Context, cmd: RemotePush.Cmd, meta: PushMeta?, tapped: Boolean): Intent =
-        fill(Intent(context, JarvisForegroundService::class.java).setAction(ACTION_REMOTE_CMD), cmd, meta, tapped)
+    fun service(context: Context, cmd: RemotePush.Cmd, meta: PushMeta?, tapped: Boolean, fromWatch: Boolean = false): Intent =
+        fill(Intent(context, JarvisForegroundService::class.java).setAction(ACTION_REMOTE_CMD), cmd, meta, tapped, fromWatch)
 
     fun parse(i: Intent?): Parsed? {
         if (i == null) return null
@@ -48,7 +51,7 @@ object RemoteIntents {
         val cmd = RemoteCmd.of(i.getStringExtra(EXTRA_CMD)) ?: return null
         val exp = i.getLongExtra(EXTRA_EXP, 0L)
         val meta = i.getStringExtra(EXTRA_PRIO)?.let { PushMeta(it, if (i.hasExtra(EXTRA_LAT)) i.getLongExtra(EXTRA_LAT, 0L) else null) }
-        return Parsed(RemotePush.Cmd(id, cmd, exp), meta, i.getBooleanExtra(EXTRA_TAPPED, false))
+        return Parsed(RemotePush.Cmd(id, cmd, exp), meta, i.getBooleanExtra(EXTRA_TAPPED, false), i.getBooleanExtra(EXTRA_WATCH, false))
     }
 }
 
@@ -91,7 +94,7 @@ class WakeActivity : ComponentActivity() {
         if (started) return
         started = true
         try {
-            ContextCompat.startForegroundService(this, RemoteIntents.service(this, p.cmd, p.meta, tapped = false))
+            ContextCompat.startForegroundService(this, RemoteIntents.service(this, p.cmd, p.meta, tapped = false, fromWatch = p.fromWatch))
             Log.i(TAG, "comando ${p.cmd.id} ${p.cmd.cmd.wire}: foreground service avviato dall'activity")
         } catch (e: RuntimeException) {
             // ForegroundServiceStartNotAllowedException o SecurityException: ci pensa il ripiego
@@ -125,12 +128,12 @@ class WakeActivity : ComponentActivity() {
         /** Luminosità della finestra (0 = retroilluminazione spenta, che non si vuole). */
         private const val MIN_BRIGHTNESS = 0.01f
 
-        fun intent(context: Context, cmd: RemotePush.Cmd, meta: PushMeta?): Intent =
+        fun intent(context: Context, cmd: RemotePush.Cmd, meta: PushMeta?, fromWatch: Boolean = false): Intent =
             RemoteIntents.fill(
                 Intent(context, WakeActivity::class.java).addFlags(
                     Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
                 ),
-                cmd, meta, tapped = false,
+                cmd, meta, tapped = false, fromWatch = fromWatch,
             )
     }
 }

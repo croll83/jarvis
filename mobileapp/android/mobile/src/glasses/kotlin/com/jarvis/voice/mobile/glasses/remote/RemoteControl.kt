@@ -18,9 +18,13 @@ import android.provider.Settings
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleService
+import com.google.android.gms.wearable.Wearable
 import com.google.firebase.messaging.FirebaseMessaging
+import com.jarvis.voice.glasses.GlassesLinkState
 import com.jarvis.voice.glasses.GlassesSdk
+import com.jarvis.voice.glasses.LensContent
 import com.jarvis.voice.glasses.Registration
 import com.jarvis.voice.mobile.R
 import com.jarvis.voice.mobile.core.JarvisRuntime
@@ -28,6 +32,8 @@ import com.jarvis.voice.mobile.glasses.GlassesLink
 import com.jarvis.voice.mobile.glasses.GlassesPrefs
 import com.jarvis.voice.mobile.service.JarvisForegroundService
 import com.jarvis.voice.shared.HeadState
+import com.jarvis.voice.shared.wear.DataLayer
+import com.jarvis.voice.shared.wear.WatchGlasses
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
@@ -41,6 +47,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -67,7 +74,11 @@ import java.util.concurrent.TimeUnit
  *  - mentre il service è acceso lo stato (microfono, occhiali, modalità) va al servizio, al più
  *    uno al secondo, e ogni [STATE_KEEPALIVE_MS] durante un turno o una live;
  *  - abbinamento: la richiesta arriva come notifica (FCM `pair`), i dettagli li scarica
- *    [PairApproveActivity] dal servizio; avvisi del servizio in una notifica di riepilogo.
+ *    [PairApproveActivity] dal servizio; avvisi del servizio in una notifica di riepilogo;
+ *  - "mostra sugli occhiali" (fase 4, FCM `show`): il contenuto si scarica in tailnet e va sulla
+ *    lente con [LensShowDispatcher], anche avviando il foreground service (tipo connectedDevice);
+ *  - pulsante "Jarvis occhiali" dell'orologio ([onWatchCommand]): stessi percorsi WARM, WAKE e TAP
+ *    del telecomando, esito all'orologio invece che al servizio.
  */
 object RemoteControl {
     private const val TAG = "RemoteControl"
@@ -105,6 +116,11 @@ object RemoteControl {
     private const val NOTIF_TAP = 7104
     private const val NOTIF_TEST = 7105
     private const val NOTIF_NOTICE = 7106
+    private const val MAX_WATCH_SINKS = 16
+    /** Service nato solo per un contenuto della lente: si ferma subito dopo. */
+    private const val LENS_ONLY_GRACE_MS = 1_000L
+    private const val EXTRA_SHOW_ID = "lens_show_id"
+    private const val EXTRA_SHOW_AT = "lens_show_at"
 
     private lateinit var appCtx: Context
     private val prefs: GlassesPrefs by lazy { GlassesPrefs(appCtx) }
@@ -133,6 +149,21 @@ object RemoteControl {
     }
 
     private val wake: RemoteWake by lazy { RemoteWake(WakeEnv) }
+
+    /** Esiti dei comandi dell'orologio, per id (ultimi [MAX_WATCH_SINKS]): [sendAck] li manda lì. */
+    private val watchSinks = java.util.Collections.synchronizedMap(
+        object : LinkedHashMap<String, AckSink>() {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, AckSink>?) = size > MAX_WATCH_SINKS
+        }
+    )
+
+    private val showDispatcher: LensShowDispatcher by lazy { LensShowDispatcher(ShowEnv) }
+    /** Contenuti per la lente in lavorazione (scaricamento, apertura): il service non va fermato. */
+    private val _lensShowBusy = MutableStateFlow(0)
+    /** Contenuti passati al foreground service che sta nascendo: se muore prima, ack `fgs_denied`. */
+    private val pendingShows = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    /** Il service è nato da un contenuto per la lente: finito quello, si ferma subito. */
+    @Volatile private var lensOnlyStart = false
 
     // ── foreground service ──────────────────────────────────────────────────
     private var serviceScope: CoroutineScope? = null
@@ -282,7 +313,7 @@ object RemoteControl {
      * onMessageReceived il processo può essere congelato, ma uno stop in coda non deve aspettare
      * troppo.
      */
-    fun onPush(context: Context, data: Map<String, String>, meta: PushMeta) {
+    fun onPush(context: Context, data: Map<String, String>, meta: PushMeta, receivedAt: Long = System.currentTimeMillis()) {
         init(context)
         val token = prefs.remoteToken
         if (token.isBlank()) {
@@ -293,6 +324,11 @@ object RemoteControl {
             is RemotePushGate.Verdict.Drop -> Log.w(TAG, "messaggio FCM scartato: ${v.why}")
             is RemotePushGate.Verdict.Reject -> {
                 Log.w(TAG, "messaggio ${v.id} rifiutato: ${v.reason} (prio ${meta.prio}, ${meta.latMs} ms)")
+                if (data["t"] == "show") {
+                    showNotice("Contenuto per gli occhiali arrivato in ritardo: non mostrato.")
+                    ackShowFromPush(ShowAck.fail(v.id, ShowAck.EXPIRED))
+                    return
+                }
                 showNotice(
                     if (v.reason == RemoteReason.EXPIRED) {
                         "Comando arrivato in ritardo" + (meta.latMs?.let { " ($it ms)" } ?: "") + ": non eseguito."
@@ -307,6 +343,7 @@ object RemoteControl {
                 is RemotePush.Pair -> onPairPush(m)
                 is RemotePush.Alert -> onAlert(m.kind, m.n)
                 is RemotePush.Test -> onTest(m, meta)
+                is RemotePush.Show -> onShow(m, meta, receivedAt)
             }
         }
     }
@@ -343,12 +380,13 @@ object RemoteControl {
         override fun serviceReady() = GlassesLink.attached.value && GlassesLink.micArmed.value
         override fun canDrawOverlays() = Settings.canDrawOverlays(appCtx)
         override fun dispatchWarm(cmd: RemotePush.Cmd) {
+            val fromWatch = watchSinks.containsKey(cmd.id)
             // La notifica del service c'è già, ma non è nuova: un avviso breve per FCM (V7)
-            showNotice(if (cmd.cmd == RemoteCmd.LIVE) "Live dagli occhiali." else "Turno dagli occhiali.")
-            dispatcher.dispatch(cmd, pendingMeta[cmd.id])
+            if (!fromWatch) showNotice(if (cmd.cmd == RemoteCmd.LIVE) "Live dagli occhiali." else "Turno dagli occhiali.")
+            dispatcher.dispatch(cmd, pendingMeta[cmd.id], requireRemoteOn = !fromWatch)
         }
         override fun startWakeActivity(cmd: RemotePush.Cmd): Boolean = try {
-            appCtx.startActivity(WakeActivity.intent(appCtx, cmd, pendingMeta[cmd.id]))
+            appCtx.startActivity(WakeActivity.intent(appCtx, cmd, pendingMeta[cmd.id], fromWatch = watchSinks.containsKey(cmd.id)))
             true
         } catch (e: RuntimeException) {
             Log.w(TAG, "WakeActivity non avviata: ${e.message}")
@@ -363,8 +401,12 @@ object RemoteControl {
         }
     }
 
-    /** POST /phone/ack: true = il comando vale ancora, false = chiuderlo, null = non consegnato. */
+    /**
+     * POST /phone/ack: true = il comando vale ancora, false = chiuderlo, null = non consegnato. I
+     * comandi dell'orologio rispondono all'orologio ([watchSinks]).
+     */
     private fun sendAck(a: RemoteAck): Boolean? {
+        watchSinks.remove(a.id)?.let { return it.send(a) }
         val r = api.ack(a)
         note(r, "ack")
         return r.valueOrNull()
@@ -410,6 +452,11 @@ object RemoteControl {
         serviceScope = null
         _owned.value = false
         if (!::appCtx.isInitialized) return
+        // Service morto prima di prendere i contenuti (startForeground rifiutato): l'esito si sa subito
+        for (id in pendingShows.keys.toList()) {
+            if (pendingShows.remove(id) != null) io.launch { note(api.ackShow(ShowAck.fail(id, ShowAck.FGS_DENIED)), "ack del contenuto") }
+        }
+        _lensShowBusy.value = 0
         if (prefs.remoteToken.isNotBlank()) {
             val on = prefs.remoteEnabled
             io.launch { note(api.state(RemoteState.closed(on)), "stato") }
@@ -427,6 +474,7 @@ object RemoteControl {
     fun onServiceStart(s: LifecycleService, intent: Intent?): Int {
         init(s)
         val first = starts++ == 0
+        if (first) lensOnlyStart = intent?.action == JarvisForegroundService.ACTION_LENS_SHOW
         if (intent?.action != RemoteIntents.ACTION_REMOTE_CMD) {
             if (intent != null && _owned.value) Log.i(TAG, "service riaperto dall'app: acceso finché Jarvis è in primo piano")
             if (intent != null) _owned.value = startedActivities == 0
@@ -436,14 +484,14 @@ object RemoteControl {
         val p = RemoteIntents.parse(intent) ?: return Service.START_NOT_STICKY
         if (p.tapped) {
             NotificationManagerCompat.from(appCtx).cancel(NOTIF_TAP)
-            dispatcher.dispatch(p.cmd, p.meta, tapped = true, checkGlasses = false)
+            dispatcher.dispatch(p.cmd, p.meta, tapped = true, checkGlasses = false, requireRemoteOn = !p.fromWatch)
             return Service.START_NOT_STICKY
         }
         when (wake.claim(p.cmd.id)) {
             RemoteWake.Claims.Claim.ABANDONED ->
                 Log.w(TAG, "cmd ${p.cmd.id}: arrivato dopo il ripiego sulla notifica, non eseguito")
             // UNKNOWN: processo ricreato nel frattempo; il dispatcher ricontrolla la scadenza
-            else -> dispatcher.dispatch(p.cmd, p.meta, checkGlasses = false)
+            else -> dispatcher.dispatch(p.cmd, p.meta, checkGlasses = false, requireRemoteOn = !p.fromWatch)
         }
         return Service.START_NOT_STICKY
     }
@@ -476,20 +524,159 @@ object RemoteControl {
     private suspend fun warmWindow() {
         val c = GlassesLink.controller
         val phone = JarvisRuntime.controller
+        val lens = combine(GlassesLink.lensContentActive, _lensShowBusy) { shown, pending -> shown || pending > 0 }
         combine(c.state, c.liveHub, phone.state, phone.liveHub, _owned) { _, _, _, _, owned ->
             anyBusy() to owned
-        }.distinctUntilChanged().collectLatest { (busy, owned) ->
-            if (busy) {
-                ranTurn = true
-                return@collectLatest
+        }.combine(lens) { (busy, owned), onLens -> Triple(busy, owned, onLens) }
+            .distinctUntilChanged().collectLatest { (busy, owned, onLens) ->
+                if (busy) {
+                    ranTurn = true
+                    return@collectLatest
+                }
+                // Contenuto sulla lente (o in arrivo): il service serve alla sessione con gli occhiali
+                if (onLens) return@collectLatest
+                if (!owned) return@collectLatest
+                // Service nato solo per un contenuto della lente: finito quello, si ferma subito
+                val grace = when {
+                    ranTurn -> prefs.remoteWarmMin * 60_000L
+                    lensOnlyStart -> LENS_ONLY_GRACE_MS
+                    else -> NO_TURN_GRACE_MS
+                }
+                awaitElapsed(grace)
+                if (_owned.value && !anyBusy() && !lensBusy()) {
+                    Log.i(TAG, "finestra calda finita: foreground service fermato")
+                    main.post { if (_owned.value && !anyBusy() && !lensBusy()) JarvisForegroundService.stop(appCtx) }
+                }
             }
-            if (!owned) return@collectLatest
-            awaitElapsed(if (ranTurn) prefs.remoteWarmMin * 60_000L else NO_TURN_GRACE_MS)
-            if (_owned.value && !anyBusy()) {
-                Log.i(TAG, "finestra calda finita: foreground service fermato")
-                main.post { if (_owned.value && !anyBusy()) JarvisForegroundService.stop(appCtx) }
+    }
+
+    private fun lensBusy(): Boolean = GlassesLink.lensContentActive.value || _lensShowBusy.value > 0
+
+    // ── D: "mostra sugli occhiali" ──────────────────────────────────────────
+
+    /**
+     * FCM `show` (thread di Firebase): preferenza spenta = ack `disabled`; service già acceso =
+     * direttamente al [LensShowDispatcher]; altrimenti foreground service con [JarvisForegroundService.ACTION_LENS_SHOW]
+     * (tipo connectedDevice: senza microfono si avvia anche da background con un FCM ad alta
+     * priorità, da verificare su Android 17, F9). Rifiutato da Android = ack `fgs_denied`.
+     */
+    private fun onShow(m: RemotePush.Show, meta: PushMeta, receivedAt: Long) {
+        wake()
+        Log.i(TAG, "contenuto per la lente ${m.id}: prio ${meta.prio}, ${meta.latMs} ms da FCM")
+        if (!GlassesLink.prefs.lensFromJarvis) {
+            ackShowFromPush(ShowAck.fail(m.id, ShowAck.DISABLED))
+            return
+        }
+        _lensShowBusy.update { it + 1 }
+        if (GlassesLink.attached.value) {
+            io.launch { runShow(m.id, receivedAt) }
+            return
+        }
+        val i = Intent(appCtx, JarvisForegroundService::class.java)
+            .setAction(JarvisForegroundService.ACTION_LENS_SHOW)
+            .putExtra(EXTRA_SHOW_ID, m.id)
+            .putExtra(EXTRA_SHOW_AT, receivedAt)
+        try {
+            pendingShows[m.id] = receivedAt
+            ContextCompat.startForegroundService(appCtx, i)
+        } catch (e: RuntimeException) {
+            pendingShows.remove(m.id)
+            // ForegroundServiceStartNotAllowedException (IllegalStateException) o SecurityException
+            Log.w(TAG, "contenuto ${m.id}: foreground service non avviato: ${e.javaClass.simpleName} ${e.message}")
+            _lensShowBusy.update { (it - 1).coerceAtLeast(0) }
+            ackShowFromPush(ShowAck.fail(m.id, ShowAck.FGS_DENIED))
+        }
+    }
+
+    /** onStartCommand del foreground service con [JarvisForegroundService.ACTION_LENS_SHOW]. */
+    fun onLensShowIntent(service: LifecycleService, intent: Intent) {
+        init(service)
+        val id = intent.getStringExtra(EXTRA_SHOW_ID)?.takeIf { RemotePushGate.SHOW_ID.matches(it) } ?: run {
+            _lensShowBusy.update { (it - 1).coerceAtLeast(0) }
+            return
+        }
+        pendingShows.remove(id)
+        val at = intent.getLongExtra(EXTRA_SHOW_AT, System.currentTimeMillis())
+        io.launch { runShow(id, at) }
+    }
+
+    private fun runShow(id: String, receivedAt: Long) {
+        try {
+            showDispatcher.run(id, receivedAt)
+        } finally {
+            _lensShowBusy.update { (it - 1).coerceAtLeast(0) }
+        }
+    }
+
+    private fun ackShowFromPush(a: ShowAck) {
+        val done = CountDownLatch(1)
+        io.launch {
+            try {
+                note(api.ackShow(a), "ack del contenuto")
+            } finally {
+                done.countDown()
             }
         }
+        done.await(PUSH_ACK_WAIT_MS, TimeUnit.MILLISECONDS)
+    }
+
+    private object ShowEnv : LensShowDispatcher.Env {
+        override fun enabled() = GlassesLink.prefs.lensFromJarvis
+        override fun fetch(id: String) = api.fetchShow(id)
+        override fun glasses(): LensShowDispatcher.GlassesView {
+            val all = GlassesSdk.devices.value.values
+            val g = GlassesSdk.firstGlasses()
+            return LensShowDispatcher.GlassesView(
+                known = all.isNotEmpty(),
+                connected = all.any { it.link != GlassesLinkState.DISCONNECTED },
+                hingeOpen = g?.hingeOpen,
+                worn = g?.worn,
+            )
+        }
+        override fun show(content: LensContent, id: String) = GlassesLink.pushContent(content, id)
+        override fun ack(ack: ShowAck) = note(api.ackShow(ack), "ack del contenuto")
+    }
+
+    // ── E: pulsante "Jarvis occhiali" dell'orologio ──────────────────────────
+
+    /**
+     * Comando dall'orologio ([DataLayer.PATH_GLASSES], thread del WearableListenerService): come un
+     * comando del telecomando con `exp` = ora + 4 s (percorsi WARM, WAKE e TAP di [RemoteWake]),
+     * esito all'orologio. L'interruttore "Telecomando attivo" non conta: vale per le Web App.
+     * Bloccante al più per l'attesa di [RemoteWake].
+     */
+    fun onWatchCommand(context: Context, nodeId: String, payload: ByteArray) {
+        init(context)
+        val c = WatchGlasses.parseCommand(payload)
+        if (c == null) {
+            Log.w(TAG, "comando dell'orologio non valido")
+            return
+        }
+        val cmd = RemoteCmd.of(c.cmd) ?: return
+        wake()
+        Log.i(TAG, "comando dell'orologio ${c.id} ${c.cmd}")
+        val sink = AckSink { a -> sendToWatch(nodeId, a); true }
+        val rc = RemotePush.Cmd(c.id, cmd, System.currentTimeMillis() + WatchGlasses.CMD_TTL_MS)
+        if (cmd == RemoteCmd.STOP) {
+            if (GlassesLink.attached.value) {
+                watchSinks[c.id] = sink
+                dispatcher.dispatch(rc, null, requireRemoteOn = false)
+            } else {
+                sink.send(RemoteAck.ok(c.id, RemoteAck.RESULT_STOPPED, null))
+            }
+            return
+        }
+        watchSinks[c.id] = sink
+        val outcome = wake.handle(rc)
+        Log.i(TAG, "comando dell'orologio ${c.id}: $outcome")
+    }
+
+    private fun sendToWatch(nodeId: String, a: RemoteAck) {
+        val ack = if (a.ok) WatchGlasses.Ack.ok(a.id, a.result ?: RemoteAck.RESULT_STARTED)
+        else WatchGlasses.Ack.fail(a.id, a.reason ?: "")
+        runCatching {
+            Wearable.getMessageClient(appCtx).sendMessage(nodeId, DataLayer.PATH_GLASSES_ACK, WatchGlasses.ackBytes(ack))
+        }.onFailure { Log.w(TAG, "esito all'orologio non mandato: ${it.message}") }
     }
 
     /** Turno o live in corso, degli occhiali o del telefono. */
@@ -663,7 +850,7 @@ object RemoteControl {
         }
         val pi = PendingIntent.getForegroundService(
             appCtx, NOTIF_TAP,
-            RemoteIntents.service(appCtx, cmd, pendingMeta[cmd.id], tapped = true),
+            RemoteIntents.service(appCtx, cmd, pendingMeta[cmd.id], tapped = true, fromWatch = watchSinks.containsKey(cmd.id)),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         val live = cmd.cmd == RemoteCmd.LIVE

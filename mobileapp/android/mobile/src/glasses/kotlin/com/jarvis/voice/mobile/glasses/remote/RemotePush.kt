@@ -11,7 +11,7 @@ import javax.crypto.spec.SecretKeySpec
  *   K_push = HMAC-SHA256(PHONE_TOKEN in UTF-8, "jr-push-v1")
  *   sig    = base64url senza padding(HMAC-SHA256(K_push, "jrp1\n" + t + "\n" + a + "\n" + id + "\n" + exp))
  *
- * `a` è `cmd` per i comandi, `kind` per gli avvisi, vuoto per `pair` e `test`. Ogni messaggio ha
+ * `a` è `cmd` per i comandi, `kind` per gli avvisi, vuoto per `pair`, `test` e `show`. Ogni messaggio ha
  * `t`, `v` ("1"), `id`, `exp` (millisecondi epoch dell'orologio del servizio) e `sig`. Né Google
  * né chi ruba le credenziali FCM del servizio può accendere il microfono: senza il token del
  * telefono la firma non torna e il messaggio si scarta in silenzio.
@@ -33,6 +33,8 @@ object RemotePush {
     data class Pair(override val id: String, val pairId: String, override val exp: Long) : Msg
     data class Alert(override val id: String, val kind: String, val n: Int, override val exp: Long) : Msg
     data class Test(override val id: String, override val exp: Long) : Msg
+    /** Contenuto per la lente (D): solo l'id, il contenuto si scarica da glasses-remote in tailnet. */
+    data class Show(override val id: String, override val exp: Long) : Msg
 
     fun pushKey(phoneToken: String): ByteArray = hmac(phoneToken.toByteArray(Charsets.UTF_8), KEY_LABEL)
 
@@ -95,7 +97,8 @@ class RemotePushGate(
         while (seen.size > capacity) seen.remove(seen.first())
         val now = clock()
         // Scaduto, oppure troppo nel futuro (orologio di uno dei due sbagliato): mai eseguire
-        val expired = exp <= now || exp > now + MAX_FUTURE_MS
+        val future = if (data["t"] == "show") SHOW_MAX_FUTURE_MS else MAX_FUTURE_MS
+        val expired = exp <= now || exp > now + future
         return when (data["t"]) {
             "cmd" -> {
                 if (expired) return Verdict.Reject(id, RemoteReason.EXPIRED)
@@ -114,6 +117,12 @@ class RemotePushGate(
                 RemotePush.Alert(id, data["kind"].orEmpty().take(40), data["n"]?.toIntOrNull()?.coerceIn(0, 1_000_000) ?: 1, exp)
             )
             "test" -> if (expired) Verdict.Reject(id, RemoteReason.EXPIRED) else Verdict.Accept(RemotePush.Test(id, exp))
+            // L'id finisce nell'URL di GET /phone/show/<id>: solo base64url
+            "show" -> when {
+                !SHOW_ID.matches(id) -> Verdict.Drop("id del contenuto non valido")
+                expired -> Verdict.Reject(id, RemoteReason.EXPIRED)
+                else -> Verdict.Accept(RemotePush.Show(id, exp))
+            }
             else -> Verdict.Drop("tipo ${data["t"]} sconosciuto")
         }
     }
@@ -122,5 +131,8 @@ class RemotePushGate(
         const val MAX_ID_LEN = 64
         /** Il servizio manda exp = ora + 4 s (10 s la prova): oltre 15 s l'orologio di uno dei due è sbagliato. */
         const val MAX_FUTURE_MS = 15_000L
+        /** `show` ha exp = invio + 20 s (DESIGN-fase3-4.md, 7.4): margine come per i comandi. */
+        const val SHOW_MAX_FUTURE_MS = 25_000L
+        val SHOW_ID = Regex("^[A-Za-z0-9_-]{1,64}$")
     }
 }

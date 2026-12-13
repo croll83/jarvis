@@ -30,7 +30,10 @@ class JarvisMessagingService : FirebaseMessagingService() {
             Log.w(TAG, "messaggio declassato da FCM: ${prioName(message.originalPriority)} -> $prio")
         }
         val lat = message.sentTime.takeIf { it > 0 }?.let { receivedAt - it }
-        RemoteControl.onPush(applicationContext, message.data, PushMeta(prio, lat))
+        // Comandi, abbinamento, avvisi, prova e (fase 4) `show`, il contenuto per la lente: con la
+        // preferenza spenta ack `disabled`, service acceso = diretto, altrimenti foreground service
+        // connectedDevice, rifiutato = ack `fgs_denied` (RemoteControl.onShow)
+        RemoteControl.onPush(applicationContext, message.data, PushMeta(prio, lat), receivedAt)
     }
 
     override fun onDeletedMessages() {

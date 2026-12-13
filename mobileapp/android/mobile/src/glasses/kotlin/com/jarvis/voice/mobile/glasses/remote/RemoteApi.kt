@@ -1,5 +1,6 @@
 package com.jarvis.voice.mobile.glasses.remote
 
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -70,6 +71,50 @@ class RemoteApi(
     fun test(): Result<String?> = post("/phone/test", JSONObject()) { body ->
         if (body?.optBoolean("ok", false) == true) null else body?.optString("err", "")?.ifEmpty { null } ?: "errore"
     }
+
+    /** Esito di [fetchShow]. */
+    sealed interface ShowFetch {
+        data class Ok(val content: JSONObject) : ShowFetch
+        /** 404: contenuto già consegnato o scaduto sul servizio (60 s). */
+        data object Gone : ShowFetch
+        data object Unauthorized : ShowFetch
+        data class Failed(val why: String) : ShowFetch
+    }
+
+    /**
+     * GET /phone/show/<id> (D, "mostra sugli occhiali"): 200 `{"id","content"}` oppure 404
+     * `{"err":"gone"}`. [id] solo base64url (finisce nel percorso).
+     */
+    fun fetchShow(id: String): ShowFetch {
+        if (!RemotePushGate.SHOW_ID.matches(id)) return ShowFetch.Failed("id non valido")
+        val ep = endpoint() ?: return ShowFetch.Failed("token o indirizzo mancanti")
+        val url = ep.baseUrl.trimEnd('/').toHttpUrlOrNull()?.newBuilder()
+            ?.addPathSegments("phone/show")?.addPathSegment(id)?.build()
+            ?: return ShowFetch.Failed("indirizzo non valido")
+        val req = Request.Builder().url(url).header("Authorization", "Bearer ${ep.token}").get().build()
+        return try {
+            client.newCall(req).execute().use { resp ->
+                when {
+                    resp.code == 401 || resp.code == 403 -> ShowFetch.Unauthorized
+                    resp.code == 404 -> ShowFetch.Gone
+                    !resp.isSuccessful -> ShowFetch.Failed("HTTP ${resp.code}")
+                    else -> {
+                        val body = JSONObject(resp.body?.string().orEmpty())
+                        if (body.optString("id") != id) return ShowFetch.Failed("id diverso")
+                        val content = body.optJSONObject("content") ?: return ShowFetch.Failed("contenuto assente")
+                        ShowFetch.Ok(content)
+                    }
+                }
+            }
+        } catch (e: IOException) {
+            ShowFetch.Failed(e.javaClass.simpleName + (e.message?.let { ": $it" } ?: ""))
+        } catch (e: org.json.JSONException) {
+            ShowFetch.Failed("risposta non valida")
+        }
+    }
+
+    /** POST /phone/show/ack: esito del contenuto sulla lente (il servizio risponde sempre `{"ok":true}`). */
+    fun ackShow(ack: ShowAck): Result<Unit> = post("/phone/show/ack", ack.toJson()) { }
 
     // ── interno ─────────────────────────────────────────────────────────────
 

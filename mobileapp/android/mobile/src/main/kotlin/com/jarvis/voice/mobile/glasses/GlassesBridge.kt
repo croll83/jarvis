@@ -2,12 +2,16 @@ package com.jarvis.voice.mobile.glasses
 
 import android.content.Context
 import android.content.Intent
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.core.app.NotificationCompat
 import androidx.lifecycle.LifecycleService
+import com.google.android.gms.wearable.Wearable
 import com.jarvis.voice.mobile.ws.DialogTurn
+import com.jarvis.voice.shared.wear.DataLayer
+import com.jarvis.voice.shared.wear.WatchGlasses
 import kotlinx.coroutines.flow.StateFlow
 
 /**
@@ -69,6 +73,27 @@ interface GlassesBridge {
      * live degli occhiali in corso si chiude, un solo microfono e una sola modalità audio.
      */
     fun beforePhoneTurn()
+
+    /**
+     * Fase 4: contenuto per la lente arrivato con FCM, onStartCommand del foreground service con
+     * l'azione LENS_SHOW. Standard: niente (FCM non c'è).
+     */
+    fun onLensShow(service: LifecycleService, intent: Intent) {}
+
+    /**
+     * Fase 4: comando "Jarvis occhiali" dall'orologio ([DataLayer.PATH_GLASSES]), dal thread del
+     * WearableListenerService. Standard: risponde subito `no_glasses_app`.
+     */
+    fun onWatchCommand(context: Context, nodeId: String, payload: ByteArray) {
+        val cmd = WatchGlasses.parseCommand(payload) ?: return
+        Log.i("GlassesBridge", "comando dell'orologio ${cmd.cmd}: build senza occhiali")
+        runCatching {
+            Wearable.getMessageClient(context).sendMessage(
+                nodeId, DataLayer.PATH_GLASSES_ACK,
+                WatchGlasses.ackBytes(WatchGlasses.Ack.fail(cmd.id, WatchGlasses.REASON_NO_GLASSES_APP)),
+            )
+        }
+    }
 
     /** Azioni in più nella notifica del foreground service. */
     fun notificationActions(context: Context): List<NotificationCompat.Action>

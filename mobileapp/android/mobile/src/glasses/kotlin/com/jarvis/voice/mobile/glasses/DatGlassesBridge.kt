@@ -131,6 +131,11 @@ object DatGlassesBridge : GlassesBridge {
         ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
     )
 
+    override fun onLensShow(service: LifecycleService, intent: Intent) = RemoteControl.onLensShowIntent(service, intent)
+
+    override fun onWatchCommand(context: Context, nodeId: String, payload: ByteArray) =
+        RemoteControl.onWatchCommand(context, nodeId, payload)
+
     override fun onMicArmed(context: Context, armed: Boolean) {
         GlassesLink.init(context)
         GlassesLink.setMicArmed(armed)
@@ -190,6 +195,7 @@ object DatGlassesBridge : GlassesBridge {
         val micMuted by GlassesLink.micMuted.collectAsState()
         val armed by GlassesLink.micArmed.collectAsState()
         val audioWarning by GlassesLink.audioWarning.collectAsState()
+        val healthWarning by GlassesLink.healthWarning.collectAsState()
 
         Column(modifier.padding(horizontal = 28.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             if (registration != Registration.REGISTERED) {
@@ -219,8 +225,8 @@ object DatGlassesBridge : GlassesBridge {
             }
             Spacer(Modifier.height(6.dp))
             Text(
-                text = audioWarning ?: lensLine(lens, lensError, attached, armed, micMuted),
-                color = if (audioWarning != null || lens == GlassesSession.Status.FAILED) JarvisColors.red else JarvisColors.textMuted,
+                text = audioWarning ?: healthWarning ?: lensLine(lens, lensError, attached, armed, micMuted),
+                color = if (audioWarning != null || healthWarning != null || lens == GlassesSession.Status.FAILED) JarvisColors.red else JarvisColors.textMuted,
                 fontSize = 12.sp,
                 textAlign = TextAlign.Center,
             )

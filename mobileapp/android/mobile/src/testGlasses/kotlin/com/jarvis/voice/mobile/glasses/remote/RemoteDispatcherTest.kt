@@ -182,4 +182,36 @@ class RemoteDispatcherTest {
         assertTrue(acks.isEmpty())
         assertTrue(micDenied.isEmpty())
     }
+
+    // ── fase 4: comandi dell'orologio ───────────────────────────────────────
+
+    @Test fun `orologio con telecomando spento parte lo stesso, esito al suo AckSink`() {
+        target.on = false
+        val watch = mutableListOf<RemoteAck>()
+        val sinkDispatcher = RemoteDispatcher(
+            target = target,
+            runOnMain = { it() },
+            runIo = { it() },
+            ack = AckSink { a -> watch += a; true },
+            clock = { now },
+        )
+        sinkDispatcher.dispatch(cmd(RemoteCmd.LIVE), null, requireRemoteOn = false)
+        assertEquals(listOf("start:live"), target.calls)
+        assertEquals(1, watch.size)
+        assertTrue(watch[0].ok)
+        assertEquals(RemoteAck.RESULT_STARTED, watch[0].result)
+        // le Web App invece restano spente
+        sinkDispatcher.dispatch(cmd(RemoteCmd.ASK), null)
+        assertEquals(RemoteReason.DISABLED, watch.last().reason)
+        assertEquals(listOf("start:live"), target.calls)
+    }
+
+    @Test fun `orologio con occhiali occupati riceve busy`() {
+        target.isBusy = true
+        val watch = mutableListOf<RemoteAck>()
+        RemoteDispatcher(target, { it() }, { it() }, AckSink { a -> watch += a; true }, clock = { now })
+            .dispatch(cmd(RemoteCmd.LIVE), null, requireRemoteOn = false)
+        assertEquals(RemoteReason.BUSY, watch.single().reason)
+        assertEquals(com.jarvis.voice.shared.wear.WatchGlasses.REASON_BUSY, watch.single().reason)
+    }
 }
