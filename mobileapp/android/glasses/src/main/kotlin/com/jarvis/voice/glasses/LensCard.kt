@@ -29,7 +29,27 @@ data class LensCard(
      * Con i comandi degli occhiali (Nav su e giù) si legge a pagine, vedi [LensStatus.page].
      */
     val full: String = "",
-)
+    /**
+     * Tipo di card (DESIGN-fase3-4.md, 6.4): [Kind.STATUS] = stato di Jarvis (default),
+     * [Kind.CARD] = contenuto da leggere, [Kind.LIST] = elenco (righe "• voce", oppure pulsanti con
+     * [selectable]), [Kind.CONFIRM] = conferma di un comando (Annulla e Conferma).
+     */
+    val kind: Kind = Kind.STATUS,
+    /** Voci della lista ([Kind.LIST]); con [selectable] diventano pulsanti. */
+    val items: List<String> = emptyList(),
+    /** Lista con scelta: le voci sono pulsanti e il tocco ne sceglie una. */
+    val selectable: Boolean = false,
+    /** Pulsante col fuoco (ActionRole.PRIMARY): voce della lista, oppure [ConfirmFocus]. */
+    val focus: Int = 0,
+    /** Immagine (JPEG o PNG) del contenuto, decodificata e scalata a 320 px al momento del disegno. */
+    val imageJpeg: ByteArray? = null,
+    /** Chi ha prodotto la card: req_id dello strumento, id del contenuto, id della conferma, turno della live. */
+    val tag: String = "",
+    /** Icona del contenuto, valore di [LensContent.ICONS]; vuoto = [icon]. */
+    val iconKey: String = "",
+) {
+    enum class Kind { STATUS, CARD, LIST, CONFIRM }
+}
 
 /** Stato di Jarvis (stesso controller del telefono) tradotto in una card per la lente. */
 object LensStatus {
@@ -54,6 +74,7 @@ object LensStatus {
         line: String? = null,
         lineFromUser: Boolean = false,
         error: String? = null,
+        tag: String = "",
     ): LensCard {
         if (live) {
             val meta = when (state) {
@@ -68,7 +89,7 @@ object LensStatus {
                 lineFromUser -> "Tu: $text"
                 else -> text
             }
-            return LensCard("Jarvis live", clip(body), meta, LensIcon.LIVE, full = fullOf(body), actionLabel = ACTION_MUTE)
+            return LensCard("Jarvis live", clip(body), meta, LensIcon.LIVE, full = fullOf(body), actionLabel = ACTION_MUTE, tag = tag)
         }
         return when (state) {
             HeadState.IDLE -> LensCard("Jarvis", "Pronto", "Avvia dal telefono, dalla notifica o dal tile", LensIcon.READY)
@@ -95,12 +116,13 @@ object LensStatus {
         lineFromUser: Boolean = false,
         error: String? = null,
         answer: String? = null,
+        tag: String = "",
     ): LensCard? {
         if (!live && state == HeadState.IDLE) {
             val a = answer?.trim()?.takeIf { it.isNotEmpty() } ?: return null
             return LensCard("Jarvis", clip(a), icon = LensIcon.CHECK, full = fullOf(a))
         }
-        return card(state, live, line, lineFromUser, error)
+        return card(state, live, line, lineFromUser, error, tag)
     }
 
     /**
@@ -120,7 +142,22 @@ object LensStatus {
      * Fotogramma "vuoto" per far notare un aggiornamento (vedi [LensEmphasis]): niente testo né
      * icona, restano i pulsanti (la lente resta interattiva anche per quei 250 ms).
      */
-    fun blank(card: LensCard): LensCard = card.copy(title = "", body = "", meta = "", icon = LensIcon.NONE, full = "")
+    fun blank(card: LensCard): LensCard =
+        card.copy(title = "", body = "", meta = "", icon = LensIcon.NONE, full = "", iconKey = "", imageJpeg = null)
+
+    /** Card di conferma (4.3): Annulla col fuoco iniziale, Conferma dopo uno swipe. */
+    fun confirm(id: String, text: String, focus: Int = ConfirmFocus.INITIAL, controls: Boolean = true): LensCard = LensCard(
+        title = "Confermi?",
+        body = clip(text.trim().ifEmpty { "Comando da confermare" }),
+        meta = if (controls) "Scorri su Conferma e tocca, oppure di' sì" else "Tocca Conferma, oppure di' sì",
+        icon = LensIcon.ERROR,
+        kind = LensCard.Kind.CONFIRM,
+        focus = focus,
+        tag = id,
+    )
+
+    /** Tag della card della live per una frase del modello del turno [turn] (vedi [LensEmphasis]). */
+    fun turnTag(turn: Int): String = "turn:$turn"
 
     /** Tasto di chiusura mai vuoto: senza pulsanti la lente non dà più comandi (T8). */
     fun closeLabelOf(card: LensCard): String = card.closeLabel.ifEmpty { CLOSE }

@@ -1,6 +1,12 @@
 package com.jarvis.voice.mobile.glasses
 
+import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.PowerManager
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -64,6 +70,9 @@ fun GlassesSettingsScreen(resumeTick: Int, onWizard: () -> Unit, onClose: () -> 
     val inputsError by GlassesLink.session.inputsError.collectAsState()
     var controls by remember { mutableStateOf(prefs.glassesControls) }
     var cameraOn by remember { mutableStateOf(prefs.cameraEnabled) }
+    var cameraReady by remember { mutableStateOf(prefs.cameraReadyInLive) }
+    var lensFromJarvis by remember { mutableStateOf(prefs.lensFromJarvis) }
+    var lensContentS by remember { mutableStateOf(prefs.lensContentS) }
     val cameraWarm by GlassesLink.camera.warm.collectAsState()
     var glassesId by remember(resumeTick) { mutableStateOf(config.glassesDeviceId) }
     var idSaved by remember { mutableStateOf(false) }
@@ -197,7 +206,54 @@ fun GlassesSettingsScreen(resumeTick: Int, onWizard: () -> Unit, onClose: () -> 
             )
         }
 
+        Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Fotocamera pronta durante la live", color = JarvisColors.textPrimary, fontSize = 14.sp)
+                Text(
+                    "LED acceso, circa 1% di batteria al minuto. Per tutta la live la fotocamera resta aperta a 2 " +
+                        "fotogrammi al secondo e \"cosa vedi?\" risponde subito; si spegne col muto, col caldo, con la " +
+                        "batteria bassa o a occhiali chiusi. Spenta: si apre solo quando Jarvis guarda (qualche secondo).",
+                    color = JarvisColors.textMuted, fontSize = 12.sp,
+                )
+            }
+            Switch(
+                checked = cameraReady,
+                enabled = cameraOn,
+                onCheckedChange = { cameraReady = it; GlassesLink.setCameraReadyInLive(it) },
+                modifier = Modifier.padding(start = 12.dp),
+            )
+        }
+
         CameraPermissionCard(resumeTick, registration == Registration.REGISTERED, cameraOn)
+
+        SectionTitle("Contenuti sulla lente")
+        Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Contenuti di Jarvis sulla lente", color = JarvisColors.textPrimary, fontSize = 14.sp)
+                Text(
+                    "Nella live Jarvis può mostrare schede e liste da leggere (ricette, indirizzi, numeri) e farti " +
+                        "scegliere una voce con un tocco; fuori dalla live Hermes può mandare un contenuto alla lente. " +
+                        "Spento: Jarvis lo dice a voce.",
+                    color = JarvisColors.textMuted, fontSize = 12.sp,
+                )
+            }
+            Switch(
+                checked = lensFromJarvis,
+                onCheckedChange = { lensFromJarvis = it; prefs.lensFromJarvis = it },
+                modifier = Modifier.padding(start = 12.dp),
+            )
+        }
+        Text("Scheda della live senza novità: togli dopo", color = JarvisColors.textPrimary, fontSize = 14.sp, modifier = Modifier.padding(top = 4.dp))
+        for (sec in GlassesPrefs.LENS_CONTENT_CHOICES_S) {
+            Choice(
+                selected = lensContentS == sec,
+                title = "$sec secondi" + if (sec == GlassesPrefs.DEFAULT_LENS_CONTENT_S) " (consigliato)" else "",
+                subtitle = "",
+                onSelect = { lensContentS = sec; prefs.lensContentS = sec },
+            )
+        }
+
+        BatteryOptimizationCard(resumeTick)
 
         RemoteSettingsSection(resumeTick)
 
@@ -318,6 +374,41 @@ private fun CameraPermissionCard(resumeTick: Int, registered: Boolean, cameraOn:
     ) {
         if (permission != CameraPermission.GRANTED) {
             OutlinedButton(onClick = { launcher.launch(Unit) }, enabled = registered) { Text("Concedi in Meta AI") }
+        }
+    }
+}
+
+/**
+ * Ottimizzazione della batteria di Android (DESIGN-fase3-4.md, 6.3): con l'app esclusa i comandi
+ * del telecomando, l'orologio e i contenuti di Hermes arrivano anche dopo ore a riposo. Accanto,
+ * il richiamo ad "App mai in sospensione" di Samsung.
+ */
+@SuppressLint("BatteryLife")
+@Composable
+private fun BatteryOptimizationCard(resumeTick: Int) {
+    val ctx = LocalContext.current
+    val ignoring = remember(resumeTick) {
+        (ctx.getSystemService(Context.POWER_SERVICE) as PowerManager).isIgnoringBatteryOptimizations(ctx.packageName)
+    }
+    SectionTitle("Batteria")
+    CheckCard(
+        state = if (ignoring) CheckState.OK else CheckState.UNKNOWN,
+        title = "Ottimizzazione batteria: " + if (ignoring) "Jarvis esclusa" else "Jarvis ottimizzata",
+        detail = "Esclusa, Android non rimanda i comandi degli occhiali, dell'orologio e i contenuti di Hermes quando " +
+            "il telefono resta a lungo a riposo. Su Samsung aggiungi Jarvis anche ad \"App mai in sospensione\" " +
+            "(Impostazioni, Assistenza dispositivo, Batteria, Limiti di utilizzo in background). Costi: la fotocamera " +
+            "pronta consuma circa 1% al minuto della batteria degli occhiali; FCM a riposo non consuma.",
+    ) {
+        if (!ignoring) {
+            OutlinedButton(onClick = {
+                runCatching {
+                    ctx.startActivity(
+                        Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:${ctx.packageName}"))
+                    )
+                }.onFailure {
+                    runCatching { ctx.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
+                }
+            }) { Text("Escludi Jarvis") }
         }
     }
 }

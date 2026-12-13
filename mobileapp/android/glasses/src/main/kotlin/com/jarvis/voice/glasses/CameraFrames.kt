@@ -85,9 +85,39 @@ object CameraFrames {
     enum class Source {
         /** La foto nitida scattata col tasto di cattura poco fa. */
         DETAIL,
+        /** L'ultimo fotogramma della fotocamera pronta nella live (più giovane di [LATEST_MAX_AGE_MS]). */
+        LATEST,
         /** Un fotogramma dello stream MEDIUM (aperto al bisogno, poi tenuto caldo). */
-        STREAM,
+        STREAM;
+
+        /** Valore di `src` nel `frame` per l'hub. */
+        val wire: String get() = name.lowercase()
     }
+
+    /** Ultimo fotogramma della fotocamera pronta: vale per lo `snapshot` se più giovane di tanto. */
+    const val LATEST_MAX_AGE_MS = 1_500L
+
+    /** Tetto dello `snapshot` dell'app (l'hub aspetta 10 s, poi tiene un fotogramma tardivo 10 s). */
+    const val SNAPSHOT_BUDGET_MS = 9_000L
+
+    /** Tempo dello `snapshot`: `budget_ms` dell'hub, ma mai oltre [SNAPSHOT_BUDGET_MS]; null o <= 0 = il tetto. */
+    fun effectiveBudget(budgetMs: Long?): Long =
+        if (budgetMs == null || budgetMs <= 0) SNAPSHOT_BUDGET_MS else minOf(SNAPSHOT_BUDGET_MS, budgetMs)
+
+    /**
+     * Ordine della 2.1 (DESIGN-fase3-4.md): foto nitida del tasto di cattura se più giovane di
+     * [DETAIL_TTL_MS], poi l'ultimo fotogramma della fotocamera pronta se più giovane di
+     * [LATEST_MAX_AGE_MS] ([latestAgeMs] null = fotocamera non pronta o nessun fotogramma), poi lo
+     * stream.
+     */
+    fun source(detailAgeMs: Long?, latestAgeMs: Long?): Source = when {
+        detailAgeMs != null && detailAgeMs in 0 until DETAIL_TTL_MS -> Source.DETAIL
+        latestAgeMs != null && latestAgeMs in 0..LATEST_MAX_AGE_MS -> Source.LATEST
+        else -> Source.STREAM
+    }
+
+    /** Fotogrammi al secondo da provare per la fotocamera pronta: 2, poi 7, poi 15 se il DAT li rifiuta. */
+    val HOLD_FPS = listOf(2, 7, 15)
 
     /** Foto nitida ancora valida per la domanda che segue il tasto di cattura. */
     const val DETAIL_TTL_MS = 30_000L

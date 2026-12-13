@@ -1,5 +1,7 @@
 package com.jarvis.voice.glasses
 
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.os.SystemClock
 import android.util.Log
 import com.meta.wearable.dat.core.Wearables
@@ -18,6 +20,7 @@ import com.meta.wearable.dat.display.views.ContentScope
 import com.meta.wearable.dat.display.views.Direction
 import com.meta.wearable.dat.display.views.FlexBoxBackground
 import com.meta.wearable.dat.display.views.IconName
+import com.meta.wearable.dat.display.views.ImageSize
 import com.meta.wearable.dat.display.views.TextColor
 import com.meta.wearable.dat.display.views.TextStyle
 import com.meta.wearable.dat.inputs.Inputs
@@ -113,8 +116,17 @@ class GlassesSession(private val scope: CoroutineScope) {
     /** Ultimo errore, già in italiano; azzerato a ogni apertura riuscita. */
     val error: StateFlow<String?> = _error.asStateFlow()
 
-    /** Tasto "Chiudi" della card toccato sulla lente (onClick: arriva solo senza Inputs attiva). */
-    @Volatile var onCloseTapped: (() -> Unit)? = null
+    /** Tasto "Chiudi" della card toccato sulla lente (onClick: arriva solo senza Inputs attiva), con la card. */
+    @Volatile var onCloseTapped: ((LensCard) -> Unit)? = null
+
+    /** Voce di una lista con scelta toccata sulla lente (onClick): card e indice della voce. */
+    @Volatile var onItemTapped: ((LensCard, Int) -> Unit)? = null
+
+    /** Pulsante di una card di conferma toccato sulla lente (onClick): true = Conferma. */
+    @Volatile var onConfirmTapped: ((LensCard, Boolean) -> Unit)? = null
+
+    /** Errore di sessione del DAT (nome di DeviceSessionError), per il supervisore della live. */
+    @Volatile var onSessionError: ((String) -> Unit)? = null
 
     /** Tasto dell'azione della card ([LensCard.actionLabel]) toccato sulla lente (onClick, senza Inputs). */
     @Volatile var onActionTapped: (() -> Unit)? = null
@@ -292,6 +304,7 @@ class GlassesSession(private val scope: CoroutineScope) {
                     if (session === s) lastSessionError = e.name
                     _error.value = GlassesErrors.session(e.name)
                     if (GlassesErrors.isTerminal(e.name)) wanted = false
+                    runCatching { onSessionError?.invoke(e.name) }
                 }
             },
         )
@@ -780,45 +793,104 @@ class GlassesSession(private val scope: CoroutineScope) {
      * Card a tutto schermo. Sempre almeno un pulsante (fase 0, T8: senza contenuto interattivo non
      * arrivano né Select né Capture): l'azione del tocco singolo, se c'è, con il fuoco iniziale
      * (ActionRole.PRIMARY, senza fuoco serviva uno swipe in giù), poi "Chiudi". Una card senza
-     * testo né icona ([LensStatus.blank]) lascia solo i pulsanti.
+     * testo né icona ([LensStatus.blank]) lascia solo i pulsanti. Tipi delle fasi 3 e 4
+     * (DESIGN-fase3-4.md, 6.4): immagine del contenuto (FILL, Bitmap scalata a [IMAGE_MAX_SIDE]),
+     * lista con scelta e conferma come pulsanti, col fuoco su [LensCard.focus].
      */
     private fun ContentScope.render(card: LensCard) {
         flexBox(direction = Direction.COLUMN, gap = 12) {
-            val hasText = card.title.isNotEmpty() || card.body.isNotEmpty() || card.meta.isNotEmpty() || card.icon != LensIcon.NONE
+            val hasText = card.title.isNotEmpty() || card.body.isNotEmpty() || card.meta.isNotEmpty() ||
+                card.icon != LensIcon.NONE || card.iconKey.isNotEmpty()
+            val choices = card.kind == LensCard.Kind.LIST && card.selectable
             if (hasText) {
                 flexBox(padding = 24, background = FlexBoxBackground.CARD) {
-                    if (card.title.isNotEmpty() || card.icon != LensIcon.NONE) {
+                    val icon = card.headerIcon()
+                    if (card.title.isNotEmpty() || icon != null) {
                         flexBox(direction = Direction.ROW, gap = 12, crossAlignment = Alignment.CENTER) {
-                            card.icon.iconName()?.let { icon(it) }
+                            icon?.let { icon(it) }
                             if (card.title.isNotEmpty()) text(card.title, style = TextStyle.HEADING)
                         }
                     }
-                    if (card.body.isNotEmpty()) text(card.body, style = TextStyle.BODY)
+                    // image(uri, bitmap, sizePreset, ...): esattamente uno tra uri e bitmap (DAT 1.1.1, javap)
+                    card.imageJpeg?.let { bitmapOf(it) }?.let { image(null, it, ImageSize.FILL) }
+                    if (card.body.isNotEmpty() && !choices) text(card.body, style = TextStyle.BODY)
                     if (card.meta.isNotEmpty()) text(card.meta, style = TextStyle.META, color = TextColor.SECONDARY)
+                }
+            }
+            if (choices) {
+                flexBox(direction = Direction.COLUMN, gap = 8) {
+                    card.items.forEachIndexed { i, voce ->
+                        val tap = { onItemTapped?.invoke(card, i); Unit }
+                        if (i == card.focus) {
+                            button(voce, style = ButtonStyle.PRIMARY, onClick = tap, actionRole = ActionRole.PRIMARY)
+                        } else {
+                            button(voce, style = ButtonStyle.SECONDARY, onClick = tap)
+                        }
+                    }
                 }
             }
             val close = LensStatus.closeLabelOf(card)
             buttonGroup {
-                if (card.actionLabel.isNotEmpty()) {
-                    button(
-                        card.actionLabel,
-                        style = ButtonStyle.PRIMARY,
-                        iconName = card.actionIconName(),
-                        onClick = { onActionTapped?.invoke() },
-                        actionRole = ActionRole.PRIMARY,
-                    )
-                    button(close, style = ButtonStyle.SECONDARY, iconName = IconName.X, onClick = { onCloseTapped?.invoke() })
-                } else {
-                    button(
+                when {
+                    card.kind == LensCard.Kind.CONFIRM -> {
+                        val no = { onConfirmTapped?.invoke(card, false); Unit }
+                        val yes = { onConfirmTapped?.invoke(card, true); Unit }
+                        if (card.focus == ConfirmFocus.CONFIRM) {
+                            button("Annulla", style = ButtonStyle.SECONDARY, iconName = IconName.X, onClick = no)
+                            button("Conferma", style = ButtonStyle.PRIMARY, iconName = IconName.CHECKMARK, onClick = yes, actionRole = ActionRole.PRIMARY)
+                        } else {
+                            button("Annulla", style = ButtonStyle.PRIMARY, iconName = IconName.X, onClick = no, actionRole = ActionRole.PRIMARY)
+                            button("Conferma", style = ButtonStyle.SECONDARY, iconName = IconName.CHECKMARK, onClick = yes)
+                        }
+                    }
+                    choices -> button(close, style = ButtonStyle.SECONDARY, iconName = IconName.X, onClick = { onCloseTapped?.invoke(card) })
+                    card.actionLabel.isNotEmpty() -> {
+                        button(
+                            card.actionLabel,
+                            style = ButtonStyle.PRIMARY,
+                            iconName = card.actionIconName(),
+                            onClick = { onActionTapped?.invoke() },
+                            actionRole = ActionRole.PRIMARY,
+                        )
+                        button(close, style = ButtonStyle.SECONDARY, iconName = IconName.X, onClick = { onCloseTapped?.invoke(card) })
+                    }
+                    else -> button(
                         close,
                         style = ButtonStyle.SECONDARY,
                         iconName = IconName.X,
-                        onClick = { onCloseTapped?.invoke() },
+                        onClick = { onCloseTapped?.invoke(card) },
                         actionRole = ActionRole.PRIMARY,
                     )
                 }
             }
         }
+    }
+
+    /** Ultima immagine decodificata (stessi byte = stessa Bitmap: la card si ridisegna spesso). */
+    @Volatile private var lastImage: Pair<ByteArray, Bitmap?>? = null
+
+    /** JPEG o PNG del contenuto in Bitmap, lato lungo al più [IMAGE_MAX_SIDE]; null = non decodificabile. */
+    private fun bitmapOf(bytes: ByteArray): Bitmap? {
+        lastImage?.let { (b, bmp) -> if (b === bytes) return bmp }
+        val bmp = try {
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.let { src ->
+                val (w, h) = CameraFrames.scaledSize(src.width, src.height, IMAGE_MAX_SIDE)
+                if (w == src.width && h == src.height) src else Bitmap.createScaledBitmap(src, w, h, true)
+            }
+        } catch (e: Exception) {
+            Log.w(tag, "immagine della card non decodificata: ${e.javaClass.simpleName} ${e.message}")
+            null
+        }
+        lastImage = bytes to bmp
+        return bmp
+    }
+
+    /** Icona dell'intestazione: quella del contenuto ([LensCard.iconKey]) o quella di stato. */
+    private fun LensCard.headerIcon(): IconName? {
+        if (iconKey.isNotEmpty()) {
+            LensContent.ICONS[iconKey]?.let { n -> runCatching { IconName.valueOf(n) }.getOrNull() }?.let { return it }
+        }
+        return icon.iconName()
     }
 
     private fun LensCard.actionIconName(): IconName = when (actionLabel) {
@@ -858,6 +930,8 @@ class GlassesSession(private val scope: CoroutineScope) {
         const val MAX_INPUTS_REVIVALS = 2
         /** Riaperture della sessione per comandi guasti (pausa con la lente accesa) fino alla prossima chiusura. */
         const val MAX_SESSION_REVIVALS = 2
+        /** Lato lungo dell'immagine di un contenuto sulla lente (600x600). */
+        const val IMAGE_MAX_SIDE = 320
 
         /**
          * Touchpad, Neural Band (Nav e Select) e tasto di cattura. Non il trascinamento della band

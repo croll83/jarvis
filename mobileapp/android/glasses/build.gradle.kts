@@ -51,4 +51,6 @@ dependencies {
     // Test JVM della logica pura (card della lente, versioni, spegnimento della lente, attesa del
     // collegamento, comandi degli occhiali)
     testImplementation(libs.junit)
+    // org.json reale per LensContent: quello di android.jar è uno stub
+    testImplementation(libs.org.json)
 }
