@@ -25,7 +25,11 @@ import kotlin.concurrent.thread
  *   hub "hangup"  → [Listener.onEnded] "hub_hangup" (end_call o timeout lato hub)
  *   hub "transcript" → [Listener.onTranscript] (una frase completata, utente o modello)
  *   hub "snapshot" → [Listener.onSnapshot] su un thread a parte, risposta `frame` con il JPEG
- *                   o con `error:"no_video"` (peer senza fotocamera: oggi tutti tranne gli occhiali)
+ *                   o con `error:"no_video"` (peer senza fotocamera: oggi tutti tranne gli occhiali);
+ *                   `budget_ms` (hub delle fasi 3 e 4) = quanto può durare la risposta
+ *   hub "tool_call" → [Listener.onToolCall] su un thread a parte, risposta `tool_result` (strumenti
+ *                   della lente, solo se l'offer li ha dichiarati in `peer_tools`)
+ *   hub "confirm_request" / "confirm_done" → conferma a tocco sulla lente (capacità `confirm_tap`)
  *   end()         → manda {"type":"ended"} e chiude (fine decisa dal device, nessun callback)
  *
  * Esiste solo tra inizio e fine della sessione live: nessun thread/socket fuori sessione.
@@ -76,10 +80,48 @@ class HubClient(
          * riceve `error:"no_video"`. Default: nessuna fotocamera.
          */
         fun onSnapshot(reqId: String, fresh: Boolean): Snapshot? = null
+
+        /**
+         * Come sopra, con [budgetMs] = `budget_ms` dello `snapshot` (quanto aspetta l'hub meno un
+         * secondo), null se l'hub non lo manda. Default: la versione senza budget.
+         */
+        fun onSnapshot(reqId: String, fresh: Boolean, budgetMs: Long?): Snapshot? = onSnapshot(reqId, fresh)
+
+        /**
+         * L'hub chiama uno strumento della lente (`glasses_show_card`, `glasses_show_list`,
+         * `glasses_clear`, argomenti già tagliati dall'hub). Gira su un thread suo e può bloccare: la
+         * risposta `tool_result` parte quando ritorna. Default: `disabled`.
+         */
+        fun onToolCall(reqId: String, name: String, args: JSONObject): ToolOutcome = ToolOutcome.error(ToolOutcome.DISABLED)
+
+        /** Conferma da mostrare sulla lente (comando L3): [id] del Pending dell'hub, [ttlS] in secondi. */
+        fun onConfirmRequest(id: String, text: String, ttlS: Int) {}
+
+        /** Conferma chiusa dall'hub: `yes`, `no` o `cancelled`. */
+        fun onConfirmDone(id: String, outcome: String) {}
     }
 
-    /** Foto per la risposta a `snapshot`: JPEG (ben sotto [HubIpc.MAX_FRAME] dopo il base64). */
-    class Snapshot(val jpeg: ByteArray, val width: Int = 0, val height: Int = 0, val ageMs: Long = 0)
+    /**
+     * Foto per la risposta a `snapshot`: JPEG (ben sotto [HubIpc.MAX_FRAME] dopo il base64). [src]
+     * = da dove viene (`latest`, `stream`, `detail`), vuoto = non mandato.
+     */
+    class Snapshot(val jpeg: ByteArray, val width: Int = 0, val height: Int = 0, val ageMs: Long = 0, val src: String = "")
+
+    /** Esito di un `tool_call`: [output] (testo fisso per Gemini) oppure [error] (`no_lens`, `bad_args`, `disabled`). */
+    class ToolOutcome private constructor(val output: String?, val error: String?) {
+        val ok: Boolean get() = error == null
+
+        override fun toString(): String = if (ok) "ok($output)" else "error($error)"
+
+        companion object {
+            const val NO_LENS = "no_lens"
+            const val BAD_ARGS = "bad_args"
+            const val DISABLED = "disabled"
+
+            fun ok(output: String) = ToolOutcome(output, null)
+            fun error(code: String) = ToolOutcome(null, code)
+        }
+    }
 
     enum class State { IDLE, CONNECTING, OFFERED, ACTIVE, CLOSED }
 
@@ -97,6 +139,20 @@ class HubClient(
      */
     @Volatile var acceptVideo: Boolean? = null
         private set
+
+    /**
+     * `peer_tools` dell'accept: gli strumenti della lente che l'hub ha preso. null = campo assente
+     * (offer senza `peer_tools`, oppure hub che non li conosce): nessuno strumento.
+     */
+    @Volatile var acceptPeerTools: List<String>? = null
+        private set
+
+    /** `caps` dell'accept: le capacità prese dall'hub. null = campo assente, nessuna. */
+    @Volatile var acceptCaps: List<String>? = null
+        private set
+
+    /** L'hub ha preso la capacità [cap] (vedi [CAP_CAPTIONS_PHRASE], [CAP_CONFIRM_TAP], [CAP_LOOK]). */
+    fun hasCap(cap: String): Boolean = acceptCaps?.contains(cap) == true
 
     /** Motivo del `rejected` dell'hub (provider_unavailable, too many calls, timeout...), vuoto se nessuno. */
     @Volatile var rejectDetail: String = ""
@@ -232,6 +288,8 @@ class HubClient(
             "accept" -> if (cid == callId && state == State.OFFERED) {
                 runCatching { s.soTimeout = 0 }
                 acceptVideo = if (msg.has("video")) msg.optBoolean("video", false) else null
+                acceptPeerTools = stringList(msg, "peer_tools")
+                acceptCaps = stringList(msg, "caps")
                 state = State.ACTIVE
                 listener.onAccepted()
             }
@@ -250,16 +308,43 @@ class HubClient(
                 val reqId = msg.optString("req_id")
                 if (reqId.isNotEmpty()) {
                     val fresh = msg.optBoolean("fresh", true)
-                    thread(name = "jarvis-hub-snapshot", isDaemon = true) { answerSnapshot(reqId, fresh) }
+                    val budget = if (msg.has("budget_ms")) msg.optLong("budget_ms", 0L).takeIf { it > 0 } else null
+                    thread(name = "jarvis-hub-snapshot", isDaemon = true) { answerSnapshot(reqId, fresh, budget) }
                 }
+            }
+            "tool_call" -> if (ours && state == State.ACTIVE) {
+                val reqId = msg.optString("req_id")
+                val name = msg.optString("name")
+                if (reqId.isNotEmpty() && name.isNotEmpty()) {
+                    val args = msg.optJSONObject("args") ?: JSONObject()
+                    thread(name = "jarvis-hub-tool", isDaemon = true) { answerTool(reqId, name, args) }
+                }
+            }
+            "confirm_request" -> if (ours && state == State.ACTIVE) {
+                val id = msg.optString("id")
+                if (id.isNotEmpty()) {
+                    runCatching {
+                        listener.onConfirmRequest(id, msg.optString("text"), msg.optInt("ttl_s", CONFIRM_TTL_S).coerceIn(1, 600))
+                    }
+                }
+            }
+            "confirm_done" -> if (ours && state == State.ACTIVE) {
+                val id = msg.optString("id")
+                if (id.isNotEmpty()) runCatching { listener.onConfirmDone(id, msg.optString("outcome")) }
             }
         }
         return true
     }
 
-    /** `frame{call_id, req_id, jpeg_b64, w?, h?, age_ms?}` oppure `frame{call_id, req_id, error}`. */
-    private fun answerSnapshot(reqId: String, fresh: Boolean) {
-        val shot = runCatching { listener.onSnapshot(reqId, fresh) }.getOrNull()
+    /** `tool_result{call_id, req_id, output}` oppure `tool_result{call_id, req_id, error}`. */
+    private fun answerTool(reqId: String, name: String, args: JSONObject) {
+        val outcome = runCatching { listener.onToolCall(reqId, name, args) }.getOrElse { ToolOutcome.error(ToolOutcome.NO_LENS) }
+        sendControl(toolResultJson(callId, reqId, outcome))
+    }
+
+    /** `frame{call_id, req_id, jpeg_b64, w?, h?, age_ms?, src?}` oppure `frame{call_id, req_id, error}`. */
+    private fun answerSnapshot(reqId: String, fresh: Boolean, budgetMs: Long?) {
+        val shot = runCatching { listener.onSnapshot(reqId, fresh, budgetMs) }.getOrNull()
         val o = JSONObject().put("type", "frame").put("call_id", callId).put("req_id", reqId)
         if (shot == null || shot.jpeg.isEmpty()) {
             o.put("error", FRAME_NO_VIDEO)
@@ -271,6 +356,7 @@ class HubClient(
             if (shot.width > 0) o.put("w", shot.width)
             if (shot.height > 0) o.put("h", shot.height)
             if (shot.ageMs > 0) o.put("age_ms", shot.ageMs)
+            if (shot.src.isNotEmpty()) o.put("src", shot.src)
         }
         // false = sessione già chiusa o coda bloccata: l'hub va in timeout da solo
         sendControl(o.toString())
@@ -320,5 +406,70 @@ class HubClient(
         const val FRAME_DECODE = "decode"
         /** JPEG massimo: in base64 cresce di 4/3 e il frame JSON deve restare sotto 1 MiB. */
         const val MAX_SNAPSHOT_BYTES = 700_000
+
+        // ── fasi 3 e 4 (DESIGN-fase3-4.md, sezione 7): capacità e strumenti della lente ──
+        const val CAP_CAPTIONS_PHRASE = "captions_phrase"
+        const val CAP_CONFIRM_TAP = "confirm_tap"
+        const val CAP_LOOK = "look"
+        const val TOOL_SHOW_CARD = "glasses_show_card"
+        const val TOOL_SHOW_LIST = "glasses_show_list"
+        const val TOOL_CLEAR = "glasses_clear"
+        /** Strumenti della lente che l'app degli occhiali dichiara nell'offer (solo i nomi: gli schemi sono dell'hub). */
+        val LENS_PEER_TOOLS = listOf(TOOL_SHOW_CARD, TOOL_SHOW_LIST, TOOL_CLEAR)
+        /** Capacità che l'app degli occhiali dichiara nell'offer. */
+        val LENS_CAPS = listOf(CAP_CAPTIONS_PHRASE, CAP_CONFIRM_TAP, CAP_LOOK)
+        /** TTL della card di conferma se l'hub non lo manda. */
+        const val CONFIRM_TTL_S = 60
+
+        /** `source` di `confirm_reply`. */
+        const val SOURCE_LENS_CLICK = "lens_click"
+        const val SOURCE_NEURAL_BAND = "neural_band"
+        const val SOURCE_TOUCHPAD = "touchpad"
+
+        /** Motivi di `video{reason}`. */
+        const val VIDEO_MUTED = "muted"
+        const val VIDEO_SESSION_PAUSED = "session_paused"
+        const val VIDEO_THERMAL = "thermal"
+        const val VIDEO_BATTERY = "battery"
+        const val VIDEO_HINGE = "hinge"
+        const val VIDEO_ERROR = "error"
+        const val VIDEO_USER_OFF = "user_off"
+
+        private const val MAX_LIST = 8
+        private const val MAX_LIST_ITEM = 40
+
+        /** Lista di stringhe (al più 8, ognuna al più 40 caratteri) da [key]; null = campo assente o non lista. */
+        internal fun stringList(msg: JSONObject, key: String): List<String>? {
+            val arr = msg.optJSONArray(key) ?: return null
+            return (0 until minOf(arr.length(), MAX_LIST))
+                .mapNotNull { i -> arr.opt(i) as? String }
+                .filter { it.isNotEmpty() && it.length <= MAX_LIST_ITEM }
+        }
+
+        fun toolResultJson(callId: String, reqId: String, outcome: ToolOutcome): String {
+            val o = JSONObject().put("type", "tool_result").put("call_id", callId).put("req_id", reqId)
+            if (outcome.ok) o.put("output", outcome.output) else o.put("error", outcome.error)
+            return o.toString()
+        }
+
+        /** Voce scelta sulla lente da una lista con `scegli` ([index] da 0). */
+        fun lensSelectJson(callId: String, reqId: String, index: Int, voce: String): String =
+            JSONObject().put("type", "lens_select").put("call_id", callId).put("req_id", reqId)
+                .put("index", index).put("voce", voce).toString()
+
+        /** Risposta toccata sulla lente a un `confirm_request`: [answer] `yes` o `no`. */
+        fun confirmReplyJson(callId: String, id: String, answer: String, source: String): String =
+            JSONObject().put("type", "confirm_reply").put("call_id", callId).put("id", id)
+                .put("answer", answer).put("source", source).toString()
+
+        /** Tasto di cattura: la foto nitida è pronta, l'hub fa chiamare `guarda` a Gemini. */
+        fun lookJson(callId: String): String = JSONObject().put("type", "look").put("call_id", callId).toString()
+
+        /** Stato della fotocamera del device; [reason] vuoto = non mandato. */
+        fun videoJson(callId: String, on: Boolean, paused: Boolean, reason: String = ""): String {
+            val o = JSONObject().put("type", "video").put("call_id", callId).put("on", on).put("paused", paused)
+            if (reason.isNotEmpty()) o.put("reason", reason)
+            return o.toString()
+        }
     }
 }

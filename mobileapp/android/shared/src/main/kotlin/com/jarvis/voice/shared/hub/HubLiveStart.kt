@@ -50,6 +50,13 @@ sealed class HubLiveStart {
          * se c'è (service.py, `video_allowed`). false = non mandato, come prima.
          */
         val video: Boolean = false,
+        /**
+         * Fasi 3 e 4: strumenti della lente che il peer sa eseguire (`peer_tools`, solo i nomi), al
+         * primo livello dell'offer. Vuoto = non mandato.
+         */
+        val peerTools: List<String> = emptyList(),
+        /** Fasi 3 e 4: capacità del peer (`caps`: captions_phrase, confirm_tap, look). Vuoto = non mandato. */
+        val caps: List<String> = emptyList(),
     ) : HubLiveStart() {
         /** Sessione nata da live_start (tap): accept tardivo dell'hub e ripiego classico in locale. */
         val fromRequest: Boolean get() = LiveWake.isRequestOrigin(origin)
@@ -72,6 +79,8 @@ sealed class HubLiveStart {
             if (vad.isNotEmpty()) o.put("vad", JSONObject(vad))
             if (device.isNotEmpty()) o.put("device", device)
             if (video) o.put("video", true)
+            if (peerTools.isNotEmpty()) o.put("peer_tools", JSONArray(peerTools))
+            if (caps.isNotEmpty()) o.put("caps", JSONArray(caps))
             var extra = offerExtra?.let { runCatching { JSONObject(it) }.getOrNull() }
             if (extra == null && (command != null || fromRequest)) extra = JSONObject()
             if (extra != null) {
@@ -81,6 +90,9 @@ sealed class HubLiveStart {
                 // (service.py _device_keys), quindi una copia arrivata dall'orchestrator va tolta
                 if (device.isNotEmpty()) extra.remove("device")
                 if (video) extra.remove("video")
+                // peer_tools e caps sono sempre e solo del peer: mai da offer_extra (DESIGN-fase3-4.md 7.1)
+                extra.remove("peer_tools")
+                extra.remove("caps")
                 // Le chiavi già nell'offer (call_id, profile, name, vad...) non si toccano
                 val keys = extra.keys()
                 while (keys.hasNext()) {
