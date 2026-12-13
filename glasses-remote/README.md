@@ -209,9 +209,14 @@ in corso un turno o una live (non nella Web App Stop) e **Abbina** senza chiave.
 Quando manda il comando:
 - **all'apertura** (caricamento, anche dopo Restart) e al ritorno dalla cache
   avanti/indietro (`pageshow` con `persisted`), **salvo** un invio dello stesso comando
-  negli ultimi 20 s senza un altro comando dopo: allora dice "Live avviata, 5 s fa.
-  Riprova per mandarlo di nuovo". Live, Stop e di nuovo Live entro 20 s mandano tutti e
-  tre; la Web App Stop manda sempre (lo stop si può ripetere senza danni);
+  negli ultimi 20 s senza un altro comando dopo, con il telefono ancora occupato o in uno
+  stato che non si conosce: allora dice "Live avviata, 5 s fa. Riprova per mandarlo di
+  nuovo". Con l'esito di quell'invio già arrivato la pagina legge prima lo stato
+  (`status`, senza svegliare il telefono): se il servizio dice `mode: idle` (turno o live
+  finiti, anche con lo Stop di un'altra icona) manda il comando nuovo. Un invio rimasto
+  senza esito (pagina chiusa durante l'invio) blocca sempre, senza leggere lo stato.
+  Live, Stop e di nuovo Live entro 20 s mandano tutti e tre; la Web App Stop manda
+  sempre (lo stop si può ripetere senza danni);
 - **mai** su Resume o quando la pagina torna visibile (`visibilitychange`): lì aggiorna
   solo lo stato. Il ritorno in primo piano non si distingue dal ritorno dopo la sessione
   della lente, e una live non voluta è peggio di un tocco su Riprova (che ha già il
@@ -223,7 +228,10 @@ Contro i doppi invii, due livelli:
    è pieno o negato), e in memoria; vale il più recente. `jr.auto.last`
    (`{"t":<ms>,"cmd":"<cmd>"}`) ricorda l'ultimo comando mandato da qualunque pagina: un
    marcatore più vecchio di un comando diverso non blocca.
-   Isolato per Web App (vedi sotto), questo controllo non vede i comandi delle altre icone.
+   Isolato per Web App (vedi sotto), questo controllo non vede i comandi delle altre icone:
+   per questo, con l'esito già noto, decide lo stato del telefono (`mode`), che il
+   telefono manda al servizio a ogni cambio (al più uno al secondo) e che il servizio
+   aggiorna già all'ack (`turn` o `live`).
 2. **`once` sul servizio**: la pagina sceglie un `once` per ogni intenzione. Dopo un
    errore di rete ripete la richiesta una volta, dopo 1 s, con lo stesso `once` e firma
    e nonce nuovi; se la prima era arrivata, il servizio risponde con il suo esito senza
@@ -262,7 +270,9 @@ lo isola per singola Web App (visto da Marco il 13/12): `/`, `/chiedi/`, `/live/
 `/stop/` hanno ognuna la sua chiave (`jr.dev`) e il suo abbinamento, e sono quattro
 dispositivi nella lista del telefono, revocabili uno per uno. Per questo il limite è
 di 8 `pair/start` all'ora per IP. Isolato anche il marcatore: il blocco dei 20 s di
-un'icona non vede i comandi delle altre, ma resta per comando e lo Stop manda sempre.
+un'icona non vede i comandi delle altre, quindi, con l'esito già noto, vale solo se il
+telefono risulta ancora in un turno o in una live (Chiedi riaperta subito dopo un turno
+breve, o Chiedi, Stop, Chiedi, mandano il comando). Lo Stop manda sempre.
 
 ## Operazioni
 
