@@ -863,7 +863,7 @@ object GlassesLink {
         combine(c.state, c.liveHub, c.liveLine, c.statusMessage, c.history) { st, live, line, err, hist ->
             val last = hist.lastOrNull()
             lensFrames.next(st, live, line?.text, line?.fromUser == true, err, last, last?.jarvis,
-                lineTag = line?.let { LensStatus.turnTag(it.turn) } ?: "")
+                lineTag = line?.takeIf { it.turn >= 0 }?.let { LensStatus.turnTag(it.turn) } ?: "")
         }
 
     private fun startLoops() {
@@ -967,7 +967,11 @@ object GlassesLink {
             lastVideo = null
         }
         if (!d.hold) {
-            if (camera.holding) camera.release(d.release)
+            if (camera.holding) {
+                camera.release(d.release)
+                // la ripresa (muto tolto, sessione ripresa) non aspetta la pausa tra i tentativi
+                holdTryAt = 0L
+            }
             return
         }
         if (camera.holding && camera.streaming) return

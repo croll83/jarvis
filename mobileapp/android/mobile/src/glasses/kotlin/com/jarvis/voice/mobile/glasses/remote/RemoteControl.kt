@@ -563,7 +563,8 @@ object RemoteControl {
     private fun onShow(m: RemotePush.Show, meta: PushMeta, receivedAt: Long) {
         wake()
         Log.i(TAG, "contenuto per la lente ${m.id}: prio ${meta.prio}, ${meta.latMs} ms da FCM")
-        if (!GlassesLink.prefs.lensFromJarvis) {
+        // prefs di RemoteControl: da freddo (processo nato per FCM) GlassesLink non è inizializzato
+        if (!prefs.lensFromJarvis) {
             ackShowFromPush(ShowAck.fail(m.id, ShowAck.DISABLED))
             return
         }
@@ -621,7 +622,7 @@ object RemoteControl {
     }
 
     private object ShowEnv : LensShowDispatcher.Env {
-        override fun enabled() = GlassesLink.prefs.lensFromJarvis
+        override fun enabled() = prefs.lensFromJarvis
         override fun fetch(id: String) = api.fetchShow(id)
         override fun glasses(): LensShowDispatcher.GlassesView {
             val all = GlassesSdk.devices.value.values
