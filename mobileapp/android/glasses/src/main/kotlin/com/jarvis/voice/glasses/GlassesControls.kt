@@ -97,6 +97,12 @@ object GlassesControls {
     /** Avviso sulla lente quando si preme il tasto di cattura in live senza fotocamera. */
     const val NO_CAMERA_NOTICE = "Fotocamera non disponibile"
 
+    /** Fotocamera pronta sul telefono, ma l'hub di questa live non la usa (hub vecchio, video spento). */
+    const val HUB_NO_VIDEO_NOTICE = "Questa live non usa la fotocamera"
+
+    /** Avviso di [Action.NO_CAMERA]: [cameraReady] = permesso e preferenza a posto sul telefono. */
+    fun noCameraNotice(cameraReady: Boolean): String = if (cameraReady) HUB_NO_VIDEO_NOTICE else NO_CAMERA_NOTICE
+
     /** Tra due pressioni del tasto di cattura: una pressione ripetuta non apre due live. */
     const val CAPTURE_DEBOUNCE_MS = 3_000L
 

@@ -158,6 +158,13 @@ class JarvisController(
     /** L'offer della sessione hub in corso ha dichiarato `video` (vedi [liveVideo]). */
     @Volatile private var hubVideo = false
 
+    /**
+     * Sessione hub in corso con la fotocamera: offer con `video` e accept che non l'ha rifiutata
+     * (prima dell'accept vale l'offer). false = `guarda` non c'è (hub senza f7ae9f2, video spento
+     * sull'hub, permesso o preferenza spenti, nessuna live).
+     */
+    val liveVideoActive: Boolean get() = hub != null && hubVideo
+
     // ── Fase 3: tap che chiede la sessione hub ───────────────────────────────
     private enum class Phase { ORCH, HUB }
 
@@ -228,8 +235,22 @@ class JarvisController(
         scope.launch { tap(TapIntent.LIVE) }
     }
 
-    /** Cosa chiede un ingresso a riposo: [AUTO] segue il flag live_on_wake (tap di telefono e watch). */
-    private enum class TapIntent { AUTO, CLASSIC, LIVE }
+    /**
+     * Tap che vale solo su un turno o una live in corso (tocco sul touchpad degli occhiali): a
+     * riposo non avvia nulla. Il tocco è deciso su uno stato occupato, ma arriva qui più tardi
+     * (coroutine): se nel frattempo il turno è finito, con [onTap] e il flag acceso aprirebbe una
+     * live non chiesta.
+     */
+    fun tapIfActive() {
+        touch()
+        scope.launch { tap(TapIntent.ACTIVE_ONLY) }
+    }
+
+    /**
+     * Cosa chiede un ingresso a riposo: [AUTO] segue il flag live_on_wake (tap di telefono e watch),
+     * [ACTIVE_ONLY] niente.
+     */
+    private enum class TapIntent { AUTO, CLASSIC, LIVE, ACTIVE_ONLY }
 
     private suspend fun tap(intent: TapIntent) {
         // Tap mentre la sessione live chiesta col tap si sta aprendo: l'utente rinuncia.
@@ -238,7 +259,11 @@ class JarvisController(
         if (hub != null) { endHubSession(null, EndReason.BUTTON); return }
         when (_state.value) {
             // tap su errore = ritenta
-            HeadState.IDLE, HeadState.ERROR -> if (wantsLiveOnTap(intent)) startLiveRequest() else startTurn()
+            HeadState.IDLE, HeadState.ERROR -> when {
+                intent == TapIntent.ACTIVE_ONLY -> Log.i(tag, "tap a riposo (turno già finito): niente")
+                wantsLiveOnTap(intent) -> startLiveRequest()
+                else -> startTurn()
+            }
             HeadState.LISTENING -> flush()          // secondo tap
             HeadState.THINKING, HeadState.SPEAKING -> bargeStop()
             HeadState.CONNECTING -> { /* ignora, in transito */ }
@@ -588,13 +613,21 @@ class JarvisController(
         var offerSpec = if (relayMode) spec.copy(vad = HubLiveStart.SPEAKER_NEAR_MIC_VAD) else spec
         liveVadOverride?.let { offerSpec = offerSpec.copy(vad = it) }
         if (liveDevice.isNotEmpty()) offerSpec = offerSpec.copy(device = liveDevice)
-        if (liveVideo?.invoke() == true) offerSpec = offerSpec.copy(video = true)
+        // `video` deciso sul thread dell'hub subito prima dell'offer, non qui (thread di lettura
+        // della WebSocket dell'orchestrator): [liveVideo] può bloccare per rileggere il permesso.
+        val baseSpec = offerSpec
+        val videoFor: () -> HubLiveStart.Start = {
+            val v = liveVideo?.invoke() == true
+            val s = if (v) baseSpec.copy(video = true) else baseSpec
+            synchronized(hubLock) { if (hub === events.client) hubVideo = v }
+            s
+        }
         // Tap: offer_extra.command dal VAD sul buffer, deciso dopo la connect (il buffer cresce
         // ancora) e al più tardi a [commandWindowMs] dal tap; appena c'è parlato si parte.
         val offer: () -> String = if (p != null) {
-            { offerSpec.offerJson(command = decideCommand(p)) }
+            { videoFor().offerJson(command = decideCommand(p)) }
         } else {
-            { offerSpec.offerJson() }
+            { videoFor().offerJson() }
         }
         val client = hubClientFactory(offerSpec, offer, events)
         events.client = client
@@ -606,7 +639,7 @@ class JarvisController(
             }
             hub = client; hubAudioOn = false
             hubSpec = spec; hubAccepted = false
-            hubVideo = offerSpec.video
+            hubVideo = false   // lo decide l'offer ([videoFor]), sul thread dell'hub
             liveAudio?.prepare()   // watch: modalità live (mic AEC) già prima dell'accept
         }
         liveSession = true

@@ -27,6 +27,12 @@ class GlassesControlsTest {
         assertEquals(Action.NONE, GlassesControls.decide(capture(CapturePress.DOUBLE_PRESS), live = true, state = HeadState.LISTENING, camera = true))
     }
 
+    @Test fun noCameraNotice_saysWhenTheHubIsTheReason() {
+        // fotocamera pronta sul telefono ma hub della live senza video: non "Scatto la foto"
+        assertEquals(GlassesControls.HUB_NO_VIDEO_NOTICE, GlassesControls.noCameraNotice(cameraReady = true))
+        assertEquals(GlassesControls.NO_CAMERA_NOTICE, GlassesControls.noCameraNotice(cameraReady = false))
+    }
+
     @Test fun singleTap_isNeverDestructive() {
         assertEquals(Action.MUTE_TOGGLE, GlassesControls.decideTap(Tap.SINGLE, live = true, state = HeadState.LISTENING))
         assertEquals(Action.MUTE_TOGGLE, GlassesControls.decideTap(Tap.SINGLE, live = true, state = HeadState.SPEAKING))
