@@ -7,6 +7,8 @@ import android.os.SystemClock
 import android.util.Log
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleService
+import com.jarvis.voice.glasses.CameraHold
+import com.jarvis.voice.glasses.ConfirmFocus
 import com.jarvis.voice.glasses.GlassesCamera
 import com.jarvis.voice.glasses.GlassesControls
 import com.jarvis.voice.glasses.GlassesInput
@@ -15,11 +17,15 @@ import com.jarvis.voice.glasses.GlassesSession
 import com.jarvis.voice.glasses.InputsStatus
 import com.jarvis.voice.glasses.LensAutoOff
 import com.jarvis.voice.glasses.LensCard
+import com.jarvis.voice.glasses.LensContent
 import com.jarvis.voice.glasses.LensFrames
 import com.jarvis.voice.glasses.LensIcon
 import com.jarvis.voice.glasses.LensPolicy
 import com.jarvis.voice.glasses.LensStatus
 import com.jarvis.voice.glasses.LensEmphasis
+import com.jarvis.voice.glasses.ListFocus
+import com.jarvis.voice.glasses.LiveGlassesHealth
+import com.jarvis.voice.glasses.Registration
 import com.jarvis.voice.glasses.SelectClassifier
 import com.jarvis.voice.mobile.core.JarvisRuntime
 import com.jarvis.voice.mobile.live.LocalLiveAudio
@@ -28,8 +34,10 @@ import com.jarvis.voice.shared.HeadState
 import com.jarvis.voice.shared.audio.LiveAudioRouting
 import com.jarvis.voice.shared.audio.MicRecorder
 import com.jarvis.voice.shared.audio.RouteGuard
+import com.jarvis.voice.shared.hub.HubClient
 import com.jarvis.voice.shared.hub.HubLiveStart
 import com.jarvis.voice.shared.protocol.EndReason
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -45,6 +53,10 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Occhiali Meta a livello di processo (build "glasses"), sul modello di WatchRelay:
@@ -75,6 +87,13 @@ import kotlinx.coroutines.launch
  * finisce in [audioWarning] e sulla lente. Ogni turno o live chiede il foreground service con il
  * microfono ([micArmed]): senza, Android silenzia la registrazione a telefono bloccato (T3); un
  * ingresso che lo trova disarmato non parte (dalla lente propone la notifica "tocca per avviare").
+ *
+ * Fasi 3 e 4 (DESIGN-fase3-4.md): fotocamera pronta per tutta la live ([CameraHold], log
+ * `JarvisCam`), frasi del modello una alla volta, strumenti della lente dell'hub (card e liste,
+ * [onToolCall]), conferma a tocco dei comandi L3 ([confirmHooks]), tasto di cattura che fa guardare
+ * Gemini (`look`), contenuti di Hermes fuori dalla live ([pushContent]) e supervisore della live
+ * ([LiveGlassesHealth]: piega, caldo, collegamento perso). Ordine sulla lente: avviso dell'audio,
+ * conferma, contenuto, stato.
  */
 object GlassesLink {
     private const val TAG = "GlassesLink"
@@ -106,6 +125,9 @@ object GlassesLink {
         JarvisController(cfg, deviceIdOverride = cfg.glassesDeviceId).also {
             it.liveDevice = HubLiveStart.DEVICE_GLASSES
             it.liveVadOverride = HubLiveStart.SPEAKER_NEAR_MIC_VAD
+            // Fasi 3 e 4: strumenti della lente e capacità, solo nomi (gli schemi sono dell'hub)
+            it.livePeerTools = HubClient.LENS_PEER_TOOLS
+            it.liveCaps = HubClient.LENS_CAPS
         }
     }
 
@@ -113,6 +135,9 @@ object GlassesLink {
         GlassesSession(scope).also {
             it.onCloseTapped = ::onCardButton
             it.onActionTapped = ::onCardAction
+            it.onItemTapped = { card, i -> scope.launch { onItemTapped(card, i) } }
+            it.onConfirmTapped = { card, yes -> scope.launch { onConfirmTapped(card, yes) } }
+            it.onSessionError = { name -> if (controller.liveHub.value) runHealth(LiveGlassesHealth.Event.SessionError(name)) }
             it.inputsWanted = { prefs.glassesControls }
             it.wearerCloseEnabled = { prefs.glassesControls }
             it.onEndedByWearer = ::onEndedByWearer
@@ -123,7 +148,16 @@ object GlassesLink {
 
     /** Fotocamera degli occhiali (snapshot dell'hub, tasto di cattura), sulla stessa sessione. */
     val camera: GlassesCamera by lazy {
-        GlassesCamera(session, scope).also { it.enabled = { prefs.cameraEnabled } }
+        GlassesCamera(session, scope).also { cam ->
+            cam.enabled = { prefs.cameraEnabled }
+            cam.onStreamError = { name ->
+                if (controller.liveHub.value) {
+                    cameraHold.onStreamError(name)
+                    runHealth(LiveGlassesHealth.Event.StreamError(name))
+                    cameraKick.trySend(Unit)
+                }
+            }
+        }
     }
 
     /** Comando in coda: evento degli occhiali, o tocco singolo del touchpad confermato dal tempo. */
@@ -131,6 +165,53 @@ object GlassesLink {
         class Input(val input: GlassesInput) : Cmd()
         class SingleTap(val token: Long) : Cmd()
     }
+
+    // ── fasi 3 e 4: contenuti, conferme, fotocamera pronta, supervisore ──
+
+    /**
+     * Contenuto sulla lente davanti alla card di stato: dalla live (strumenti dell'hub, [fromTool])
+     * o da Hermes (D). Resta fino a [until] (rinnovato da swipe e pagine), a un contenuto nuovo, a
+     * "Chiudi" o a un tocco, a `glasses_clear` e (dalla live) alla fine della live.
+     */
+    private class Content(val card: LensCard, val fromTool: Boolean, val ttlMs: Long, @Volatile var until: Long) {
+        @Volatile var focus = 0
+        val choose: Boolean get() = card.selectable
+    }
+    @Volatile private var content: Content? = null
+
+    private val _lensContentActive = MutableStateFlow(false)
+    /** Un contenuto (strumento dell'hub o Hermes) è sulla lente: il foreground service non va fermato. */
+    val lensContentActive: StateFlow<Boolean> = _lensContentActive.asStateFlow()
+
+    /** Conferma a tocco in corso (C3): id del Pending dell'hub, testo, scadenza, fuoco. */
+    private class Confirm(val id: String, val text: String, val until: Long) {
+        @Volatile var focus = ConfirmFocus.INITIAL
+    }
+    @Volatile private var confirm: Confirm? = null
+
+    /** Attese di "card mostrata davvero" per tag (risposta allo strumento, ack di D). */
+    private val shownWaiters = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
+
+    /** Fotocamera pronta nella live (2.1) e supervisore (6.2). */
+    private val cameraHold = CameraHold(SystemClock::elapsedRealtime)
+    private val health = LiveGlassesHealth()
+    /** Ultimo `video` mandato all'hub nella live (all'accept l'hub la considera accesa). */
+    @Volatile private var lastVideo: CameraHold.Video? = null
+    @Volatile private var holdTryAt = 0L
+    /**
+     * Fotocamera pronta sospesa per la pausa della sessione (tocco a lente spenta): la sessione va
+     * tenuta aperta in pausa come quando lo stream era aperto, altrimenti si chiuderebbe, la pausa
+     * finirebbe e l'hold riaprirebbe tutto togliendo il muto appena chiesto.
+     */
+    @Volatile private var holdSuspended = false
+    /** Ricalcolo della fotocamera pronta (stato, preferenze, errori, tempo): conflated. */
+    private val cameraKick = Channel<Unit>(Channel.CONFLATED)
+    /** Il supervisore chiede di riprovare la lente fallita (caldo passato). */
+    @Volatile private var lensRetryNow = false
+
+    private val _healthWarning = MutableStateFlow<String?>(null)
+    /** Avviso del supervisore della live per la home del telefono (occhiali scollegati da 2 minuti). */
+    val healthWarning: StateFlow<String?> = _healthWarning.asStateFlow()
 
     /** Comandi degli occhiali in arrivo, eseguiti in ordine da un loop solo. */
     private val inputQueue = Channel<Cmd>(64, BufferOverflow.DROP_OLDEST)
@@ -183,6 +264,19 @@ object GlassesLink {
     private const val TAP_PHONE_NOTICE = "Premi Parla o Live nella notifica sul telefono"
     /** Token di [Cmd.SingleTap] per il tasto dell'azione della card (non passa dal classificatore). */
     private const val TAP_FROM_CARD = -1L
+    /** Risposta a uno strumento della lente: la card deve essere sulla lente entro tanto (l'hub aspetta 5 s). */
+    private const val TOOL_SHOW_WAIT_MS = 4_000L
+    /** D: apertura della sessione (0,8-3,5 s) e card; glasses-remote aspetta l'ack 8 s. */
+    const val LENS_SHOW_WAIT_MS = 6_000L
+    /** Tra due tentativi di aprire la fotocamera pronta. */
+    private const val HOLD_RETRY_MS = 5_000L
+    private const val HEALTH_TICK_MS = 1_000L
+    /** Ricalcolo della fotocamera pronta ogni tanti tick del supervisore (5 s). */
+    private const val CAMERA_TICKS = 5
+    /** `output` degli strumenti della lente (DESIGN-fase3-4.md, 7.1). */
+    const val OUT_SHOWN = "mostrata sulla lente"
+    const val OUT_SHOWN_CHOOSE = "mostrata sulla lente: la scelta arriverà come nota"
+    const val OUT_CLEAR = "lente libera"
 
     /** Sveglia il pilota della lente (card nuova, stato della sessione, scadenza): conflated. */
     private val lensKick = Channel<Unit>(Channel.CONFLATED)
@@ -248,7 +342,9 @@ object GlassesLink {
         // Fotocamera degli occhiali: `video` nell'offer solo se è disponibile (permesso in Meta AI,
         // preferenza), e lo `snapshot` dell'hub la apre a richiesta
         val cam = camera
-        c.snapshotProvider = { fresh -> cam.snapshot(fresh) }
+        c.snapshotProvider = { fresh, budgetMs -> cam.snapshot(fresh, budgetMs) }
+        c.toolHandler = ::onToolCall
+        c.confirmHandler = confirmHooks
         c.liveVideo = {
             // Sul thread dell'hub subito prima dell'offer (non su quello della WebSocket
             // dell'orchestrator): il permesso mai letto si rilegge qui, al più 500 ms
@@ -309,6 +405,11 @@ object GlassesLink {
         c.onLocalMicStop = null
         c.snapshotProvider = null
         c.liveVideo = null
+        c.toolHandler = null
+        c.confirmHandler = null
+        confirm = null
+        clearContent("service fermato")
+        _healthWarning.value = null
         camera.stop()
         session.close()
     }
@@ -412,7 +513,12 @@ object GlassesLink {
      * non arrivano mai entrambi per lo stesso gesto (con Inputs attiva e touchpad chiesto l'onClick
      * non scatta), quindi niente deduplica.
      */
-    private fun onCardButton() {
+    private fun onCardButton(card: LensCard) {
+        if (card.kind == LensCard.Kind.CARD || card.kind == LensCard.Kind.LIST) {
+            Log.i(TAG, "tasto Chiudi del contenuto ${card.tag}")
+            clearContent("Chiudi", card.tag)
+            return
+        }
         Log.i(TAG, "tasto Chiudi della card")
         closeFromLens()
     }
@@ -445,7 +551,8 @@ object GlassesLink {
         when (cmd) {
             is Cmd.Input -> handleInput(cmd.input)
             is Cmd.SingleTap -> if (cmd.token == TAP_FROM_CARD || taps.expire(cmd.token)) {
-                runTap(GlassesControls.Tap.SINGLE, if (cmd.token == TAP_FROM_CARD) "tasto della card" else "tocco singolo")
+                if (cmd.token == TAP_FROM_CARD) runTap(GlassesControls.Tap.SINGLE, "tasto della card", null)
+                else runTap(GlassesControls.Tap.SINGLE, "tocco singolo", SelectClassifier.TOUCHPAD)
             }
         }
     }
@@ -456,10 +563,11 @@ object GlassesLink {
             Log.i(TAG, "comando occhiali $input ignorato: comandi spenti nelle impostazioni")
             return
         }
+        if (input is GlassesInput.Nav && navOnOverlay(input.direction)) return
         if (input is GlassesInput.Select) {
             when (val r = taps.onSelect(input.source, input.timestampMs)) {
-                SelectClassifier.Result.Single -> runTap(GlassesControls.Tap.SINGLE, "Select ${input.source}")
-                SelectClassifier.Result.Double -> runTap(GlassesControls.Tap.DOUBLE, "doppio tocco")
+                SelectClassifier.Result.Single -> runTap(GlassesControls.Tap.SINGLE, "Select ${input.source}", input.source)
+                SelectClassifier.Result.Double -> runTap(GlassesControls.Tap.DOUBLE, "doppio tocco", input.source)
                 SelectClassifier.Result.Ignored -> Log.i(TAG, "Select dopo un doppio tocco: ignorato")
                 is SelectClassifier.Result.Pending -> scope.launch {
                     delay(taps.pendingDelayMs)
@@ -476,7 +584,9 @@ object GlassesLink {
         runAction(action)
     }
 
-    private fun runTap(tap: GlassesControls.Tap, what: String) {
+    /** [source] = InputSource del gesto (CAPTOUCH, NEURAL_BAND), null = tasto della card. */
+    private fun runTap(tap: GlassesControls.Tap, what: String, source: String?) {
+        if (tapOnOverlay(tap, what, source)) return
         val c = controller
         val action = GlassesControls.decideTap(tap, c.liveHub.value, c.state.value)
         Log.i(TAG, "$what: $action")
@@ -518,15 +628,19 @@ object GlassesLink {
 
     /**
      * Tasto di cattura in live o nel turno: foto nitida (capturePhoto, HEIC scalato a 1024 px) che
-     * il prossimo `guarda` dell'hub usa al posto del fotogramma dello stream. L'hub non ha ancora un
-     * messaggio `look`: si avvisa sulla lente di chiedere. TODO(hub): messaggio `look` che chiami
-     * `_take_frame` con una nota di sistema sua, così il tasto guarda da solo.
+     * il prossimo `guarda` dell'hub usa al posto del fotogramma dello stream. C4: con `look` preso
+     * dall'hub la foto va subito a Gemini (l'hub gli fa chiamare `guarda` e commentare); con un hub
+     * che non lo conosce resta l'avviso di chiedere.
      */
     private fun look() {
         showNotice("Scatto la foto...", NOTICE_MS * 3)
         scope.launch {
             val ok = camera.detailPhoto()
-            showNotice(if (ok) "Foto pronta: chiedimi cosa vedi" else GlassesControls.NO_CAMERA_NOTICE)
+            when {
+                !ok -> showNotice(GlassesControls.NO_CAMERA_NOTICE)
+                controller.sendLook() -> showNotice("Foto a Jarvis: guardo")
+                else -> showNotice("Foto pronta: chiedimi cosa vedi")
+            }
         }
     }
 
@@ -568,6 +682,10 @@ object GlassesLink {
 
     /** Back (o tocco a riposo): in turno o live la card sparisce fino alla novità dopo; a riposo si chiude. */
     private fun dismissLens() {
+        if (content != null) {
+            clearContent("Back")
+            return
+        }
         val c = controller
         val busy = c.liveHub.value || (c.state.value != HeadState.IDLE && c.state.value != HeadState.ERROR)
         if (busy) {
@@ -581,7 +699,13 @@ object GlassesLink {
 
     /** Swipe: pagina precedente o successiva di una card lunga; il tempo di lettura riparte. */
     private fun page(delta: Int) {
-        val card = autoOff.current() ?: return
+        val cnt = content
+        val card = if (cnt != null && !cnt.choose) {
+            cnt.until = SystemClock.elapsedRealtime() + cnt.ttlMs
+            cnt.card
+        } else {
+            autoOff.current() ?: return
+        }
         autoOff.extend()
         val n = LensStatus.pageCount(card)
         if (n > 1) {
@@ -605,7 +729,8 @@ object GlassesLink {
             c.liveMicMuted = mute
         }
         _micMuted.value = mute
-        if (live) c.sendLiveVideoState(on = true, paused = paused)
+        // `video{on, paused, reason}` all'hub lo decide CameraHold (evaluateCamera)
+        cameraKick.trySend(Unit)
     }
 
     /**
@@ -615,6 +740,13 @@ object GlassesLink {
     private fun currentCard(): LensCard? {
         val now = SystemClock.elapsedRealtime()
         alert?.let { (card, until) -> if (now < until) return card }
+        confirm?.let { c -> if (now < c.until) return LensStatus.confirm(c.id, c.text, c.focus, controlsActive()) }
+        content?.let { c ->
+            if (now < c.until) {
+                if (c.choose) return c.card.copy(focus = c.focus)
+                return if (controlsActive()) LensStatus.page(c.card, pageIndex) else c.card
+            }
+        }
         val status = autoOff.current()
         // Live col microfono spento dagli occhiali: la card resta accesa (il silenzio è limitato
         // dall'hub: dopo 45 s Gemini chiede, dopo 120 s chiude) e dice come riaccenderlo
@@ -660,6 +792,19 @@ object GlassesLink {
         lensKick.trySend(Unit)
         scope.launch {
             delay(ALERT_MS)
+            if (alert?.second == until) alert = null
+            lensKick.trySend(Unit)
+        }
+    }
+
+    /** Card d'avviso sulla lente per [ms] (supervisore della live), davanti alla card di stato. */
+    private fun showAlert(text: String, body: String, ms: Long) {
+        val until = SystemClock.elapsedRealtime() + ms
+        val action = autoOff.current()?.actionLabel ?: ""
+        alert = LensCard(text, body, icon = LensIcon.ERROR, actionLabel = action) to until
+        lensKick.trySend(Unit)
+        scope.launch {
+            delay(ms)
             if (alert?.second == until) alert = null
             lensKick.trySend(Unit)
         }
@@ -717,7 +862,8 @@ object GlassesLink {
     private fun frames(c: JarvisController): Flow<LensFrames.Frame> =
         combine(c.state, c.liveHub, c.liveLine, c.statusMessage, c.history) { st, live, line, err, hist ->
             val last = hist.lastOrNull()
-            lensFrames.next(st, live, line?.text, line?.fromUser == true, err, last, last?.jarvis)
+            lensFrames.next(st, live, line?.text, line?.fromUser == true, err, last, last?.jarvis,
+                lineTag = line?.let { LensStatus.turnTag(it.turn) } ?: "")
         }
 
     private fun startLoops() {
@@ -745,16 +891,328 @@ object GlassesLink {
                     .distinctUntilChanged()
                     .collect { (m, p, live) -> applyMute(m, p, live) }
             },
-            // Live finita: muto tolto, fotocamera chiusa (LED spento)
+            // Live finita: muto tolto, fotocamera chiusa (LED spento), contenuti della live e
+            // conferma tolti, supervisore azzerato
             scope.launch {
                 c.liveHub.collect { live ->
                     if (!live) {
                         appMuted.value = false
                         camera.stop()
+                        confirm = null
+                        if (content?.fromTool == true) clearContent("fine della live")
+                        health.reset().forEach { applyHealth("fine della live", it) }
+                        lastVideo = null
                     }
+                    cameraKick.trySend(Unit)
+                }
+            },
+            // Fotocamera pronta (2.1): ricalcolo a ogni cambio che conta e ogni tanto nella live
+            scope.launch { for (k in cameraKick) evaluateCamera() },
+            scope.launch {
+                combine(c.liveAccepted, s.status, s.pausedWithoutLens) { a, st, p -> Triple(a, st, p) }
+                    .distinctUntilChanged()
+                    .collect { cameraKick.trySend(Unit) }
+            },
+            scope.launch {
+                GlassesSdk.devices.collect {
+                    if (!c.liveHub.value) return@collect
+                    val g = GlassesSdk.firstGlasses() ?: return@collect
+                    runHealth(LiveGlassesHealth.Event.Glasses(g.link, g.hingeOpen, g.thermal))
+                    cameraKick.trySend(Unit)
+                }
+            },
+            // Tempo della live: timer del supervisore (piega, collegamento, lente) e della fotocamera
+            scope.launch {
+                var n = 0
+                while (true) {
+                    delay(HEALTH_TICK_MS)
+                    if (!c.liveHub.value) continue
+                    runHealth(LiveGlassesHealth.Event.Tick)
+                    if (++n % CAMERA_TICKS == 0) cameraKick.trySend(Unit)
                 }
             },
         )
+    }
+
+    // ── A: fotocamera pronta nella live ───────────────────────────────────────
+
+    /**
+     * Decisione di [CameraHold] applicata: stream tenuto aperto o chiuso, `video{on, paused,
+     * reason}` all'hub quando cambia. Solo dal loop di [cameraKick].
+     */
+    private suspend fun evaluateCamera() {
+        val c = controller
+        val live = c.liveHub.value && c.liveAccepted.value && c.liveVideoActive
+        val g = GlassesSdk.firstGlasses()
+        val paused = session.pausedWithoutLens.value && prefs.glassesControls
+        val d = cameraHold.evaluate(
+            CameraHold.Inputs(
+                live = live,
+                prefOn = prefs.cameraReadyInLive,
+                available = camera.available(),
+                muted = appMuted.value && live,
+                sessionPaused = paused,
+                hingeOpen = g?.hingeOpen,
+                thermal = g?.thermal ?: "",
+            )
+        )
+        holdSuspended = live && d.release == CameraHold.REASON_SESSION_PAUSED
+        if (live) {
+            val v = d.video
+            if (v != null && v != (lastVideo ?: CameraHold.Video(on = true, paused = false))) {
+                c.sendLiveVideoState(v.on, v.paused, v.reason)
+            }
+            if (v != null) lastVideo = v
+        } else {
+            lastVideo = null
+        }
+        if (!d.hold) {
+            if (camera.holding) camera.release(d.release)
+            return
+        }
+        if (camera.holding && camera.streaming) return
+        val st = session.status.value
+        if (st != GlassesSession.Status.CLOSED && st != GlassesSession.Status.READY && st != GlassesSession.Status.LENS_OFF) return
+        val now = SystemClock.elapsedRealtime()
+        if (now - holdTryAt < HOLD_RETRY_MS) return
+        holdTryAt = now
+        val ok = camera.hold("live", c.liveCallId ?: "")
+        if (!ok && c.liveHub.value) {
+            Log.w(TAG, "fotocamera pronta non aperta: nuovo tentativo tra ${CameraHold.ERROR_RETRY_MS / 1000} s")
+            cameraHold.onStreamError(CameraHold.OPEN_FAILED)
+            cameraKick.trySend(Unit)
+        }
+    }
+
+    /** Preferenza "Fotocamera pronta durante la live" cambiata: vale subito. */
+    fun setCameraReadyInLive(on: Boolean) {
+        prefs.cameraReadyInLive = on
+        cameraKick.trySend(Unit)
+    }
+
+    // ── E: supervisore della live ─────────────────────────────────────────────
+
+    private fun runHealth(e: LiveGlassesHealth.Event) {
+        health.onEvent(e, SystemClock.elapsedRealtime()).forEach { applyHealth(e.toString(), it) }
+    }
+
+    private fun applyHealth(event: String, a: LiveGlassesHealth.Action) {
+        Log.i(TAG, "health evento=$event azione=$a")
+        when (a) {
+            is LiveGlassesHealth.Action.FoldStarted, LiveGlassesHealth.Action.FoldCancelled -> {}
+            is LiveGlassesHealth.Action.EndLive -> scope.launch {
+                Log.i(TAG, "live chiusa: ${a.why}")
+                closeFromLens()
+            }
+            is LiveGlassesHealth.Action.LensAlert -> showAlert(a.text, "Riprova tra qualche minuto.", a.ms)
+            is LiveGlassesHealth.Action.PhoneWarning -> _healthWarning.value = a.text
+            LiveGlassesHealth.Action.RetryLens -> {
+                lensRetryNow = true
+                lensKick.trySend(Unit)
+            }
+        }
+    }
+
+    // ── C2 e D: contenuti sulla lente ─────────────────────────────────────────
+
+    /**
+     * Strumento della lente chiamato dall'hub (thread del HubClient): card, lista o clear. La
+     * risposta parte quando la card è sulla lente, al più dopo [TOOL_SHOW_WAIT_MS].
+     */
+    private fun onToolCall(reqId: String, name: String, args: JSONObject): HubClient.ToolOutcome {
+        if (!prefs.lensFromJarvis) return HubClient.ToolOutcome.error(HubClient.ToolOutcome.DISABLED)
+        val tool = LensContent.fromTool(name, args) ?: return HubClient.ToolOutcome.error(HubClient.ToolOutcome.BAD_ARGS)
+        val card: LensCard
+        val output: String
+        when (tool) {
+            LensContent.Tool.Clear -> {
+                if (content?.fromTool == true) clearContent("glasses_clear")
+                return HubClient.ToolOutcome.ok(OUT_CLEAR)
+            }
+            is LensContent.Tool.Card -> {
+                card = LensContent(LensContent.Kind.CARD, tool.title, tool.text, icon = tool.icon).toCard(reqId)
+                output = OUT_SHOWN
+            }
+            is LensContent.Tool.ListOf -> if (tool.choose) {
+                card = LensCard(
+                    title = tool.title,
+                    meta = "Scorri e tocca per scegliere",
+                    kind = LensCard.Kind.LIST,
+                    items = tool.items,
+                    selectable = true,
+                    tag = reqId,
+                    iconKey = LensContent.DEFAULT_ICON,
+                )
+                output = OUT_SHOWN_CHOOSE
+            } else {
+                card = LensContent(LensContent.Kind.LIST, tool.title, items = tool.items).toCard(reqId)
+                output = OUT_SHOWN
+            }
+        }
+        if (!lensUsable()) return HubClient.ToolOutcome.error(HubClient.ToolOutcome.NO_LENS)
+        val shown = showAndWait(card, fromTool = true, ttlMs = prefs.lensContentS * 1_000L, waitMs = TOOL_SHOW_WAIT_MS)
+        if (!shown) {
+            clearContent("lente non pronta", card.tag)
+            return HubClient.ToolOutcome.error(HubClient.ToolOutcome.NO_LENS)
+        }
+        return HubClient.ToolOutcome.ok(output)
+    }
+
+    /**
+     * D: contenuto di Hermes fuori dalla live (o durante: passa davanti alla card di stato). Apre la
+     * sessione se serve e aspetta la card sulla lente al più [waitMs]. Bloccante: mai dal thread
+     * principale. true = mostrato; resta [LensContent.ttlS], o finché Marco lo chiude.
+     */
+    fun pushContent(c: LensContent, tag: String, waitMs: Long = LENS_SHOW_WAIT_MS): Boolean {
+        if (!_attached.value) return false
+        val shown = showAndWait(c.toCard(tag), fromTool = false, ttlMs = c.ttlS * 1_000L, waitMs = waitMs)
+        if (!shown) clearContent("lente non pronta", tag)
+        Log.i(TAG, "contenuto $tag (${c.kind.wire}, ${c.title.take(30)}): " + if (shown) "sulla lente" else "lente non pronta")
+        return shown
+    }
+
+    /** Occhiali registrati e non scollegati (link sconosciuto = si prova). */
+    private fun lensUsable(): Boolean {
+        if (GlassesSdk.registration.value != Registration.REGISTERED) return false
+        val links = GlassesSdk.devices.value.values.map { it.link }
+        return links.isEmpty() || links.any { it != com.jarvis.voice.glasses.GlassesLinkState.DISCONNECTED }
+    }
+
+    private fun showAndWait(card: LensCard, fromTool: Boolean, ttlMs: Long, waitMs: Long): Boolean {
+        val waiter = CompletableDeferred<Boolean>()
+        shownWaiters.put(card.tag, waiter)?.complete(false)
+        setContent(card, fromTool, ttlMs)
+        val ok = runBlocking { withTimeoutOrNull(waitMs) { waiter.await() } } == true
+        shownWaiters.remove(card.tag, waiter)
+        return ok
+    }
+
+    private fun setContent(card: LensCard, fromTool: Boolean, ttlMs: Long) {
+        val c = Content(card, fromTool, ttlMs, SystemClock.elapsedRealtime() + ttlMs)
+        content?.let { old -> if (old.card.tag != card.tag) shownWaiters.remove(old.card.tag)?.complete(false) }
+        content = c
+        _lensContentActive.value = true
+        pageIndex = 0
+        lensKick.trySend(Unit)
+        scope.launch {
+            while (true) {
+                val left = c.until - SystemClock.elapsedRealtime()
+                if (left <= 0) break
+                delay(left)
+            }
+            if (content === c) clearContent("${c.ttlMs / 1000} s senza novità")
+        }
+    }
+
+    /** Toglie il contenuto ([tag] vuoto = qualsiasi). */
+    private fun clearContent(why: String, tag: String = "") {
+        val c = content ?: return
+        if (tag.isNotEmpty() && c.card.tag != tag) return
+        content = null
+        _lensContentActive.value = false
+        pageIndex = 0
+        shownWaiters.remove(c.card.tag)?.complete(false)
+        Log.i(TAG, "contenuto ${c.card.tag} tolto dalla lente ($why)")
+        lensKick.trySend(Unit)
+    }
+
+    // ── C3: conferma a tocco ────────────────────────────────────────────────────
+
+    /** Dall'hub (thread di lettura): solo stato e sveglia della lente. */
+    private val confirmHooks = object : JarvisController.ConfirmHandler {
+        override fun onRequest(id: String, text: String, ttlS: Int) {
+            val until = SystemClock.elapsedRealtime() + ttlS * 1_000L
+            confirm = Confirm(id, text, until)
+            Log.i(TAG, "conferma $id sulla lente per $ttlS s")
+            lensKick.trySend(Unit)
+            scope.launch {
+                delay(ttlS * 1_000L)
+                if (confirm?.id == id && confirm?.until == until) {
+                    Log.i(TAG, "conferma $id scaduta sulla lente")
+                    confirm = null
+                    lensKick.trySend(Unit)
+                }
+            }
+        }
+
+        override fun onDone(id: String, outcome: String) {
+            if (confirm?.id != id) return
+            Log.i(TAG, "conferma $id chiusa dall'hub: $outcome")
+            confirm = null
+            lensKick.trySend(Unit)
+        }
+    }
+
+    private fun replyConfirm(yes: Boolean, inputSource: String?) {
+        val c = confirm ?: return
+        confirm = null
+        val sent = controller.sendConfirmReply(c.id, if (yes) "yes" else "no", ConfirmFocus.sourceOf(inputSource))
+        Log.i(TAG, "conferma ${c.id}: ${if (yes) "Conferma" else "Annulla"} dalla lente" + if (sent) "" else " (non inviata)")
+        lensKick.trySend(Unit)
+        showNotice(if (yes) "Confermato" else "Annullato")
+    }
+
+    private fun onConfirmTapped(card: LensCard, yes: Boolean) {
+        if (confirm?.id != card.tag) return
+        replyConfirm(yes, null)
+    }
+
+    private fun onItemTapped(card: LensCard, index: Int) {
+        val c = content ?: return
+        if (c.card.tag != card.tag || !c.choose) return
+        choose(c, index)
+    }
+
+    /** Voce scelta da una lista con `scegli` (una sola volta): nota all'hub, lista tolta. */
+    private fun choose(c: Content, index: Int) {
+        val voce = c.card.items.getOrNull(index) ?: return
+        clearContent("scelta", c.card.tag)
+        if (c.fromTool) controller.sendLensSelect(c.card.tag, index, voce)
+        showNotice("Scelto: ${voce.take(40)}")
+    }
+
+    /** Swipe su conferma o lista con scelta: sposta il fuoco. true = gestito. */
+    private fun navOnOverlay(direction: GlassesInput.Direction): Boolean {
+        if (!prefs.glassesControls) return false
+        val now = SystemClock.elapsedRealtime()
+        confirm?.let { c ->
+            if (now < c.until) {
+                c.focus = ConfirmFocus.onNav(c.focus, direction)
+                Log.i(TAG, "conferma ${c.id}: fuoco su ${if (c.focus == ConfirmFocus.CONFIRM) "Conferma" else "Annulla"}")
+                lensKick.trySend(Unit)
+                return true
+            }
+        }
+        content?.let { c ->
+            if (c.choose && now < c.until) {
+                c.focus = ListFocus.onNav(c.focus, direction, c.card.items.size)
+                c.until = now + c.ttlMs
+                lensKick.trySend(Unit)
+                return true
+            }
+        }
+        return false
+    }
+
+    /** Tocco con una conferma o un contenuto sulla lente: valgono per loro. true = gestito. */
+    private fun tapOnOverlay(tap: GlassesControls.Tap, what: String, source: String?): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        confirm?.let { c ->
+            if (now < c.until) {
+                val yes = if (tap == GlassesControls.Tap.DOUBLE) ConfirmFocus.onDoubleTap() else ConfirmFocus.onSelect(c.focus)
+                Log.i(TAG, "$what sulla conferma ${c.id}")
+                replyConfirm(yes, source)
+                return true
+            }
+        }
+        content?.let { c ->
+            if (now < c.until) {
+                Log.i(TAG, "$what sul contenuto ${c.card.tag}")
+                if (c.choose && tap == GlassesControls.Tap.SINGLE) choose(c, c.focus) else clearContent(what, c.card.tag)
+                return true
+            }
+        }
+        return false
     }
 
     /**
@@ -777,6 +1235,12 @@ object GlassesLink {
                 shown = null
                 lensOff(s)
                 continue
+            }
+            if (lensRetryNow) {
+                // Supervisore: caldo passato, la lente fallita si riprova una volta
+                lensRetryNow = false
+                failedFor = null
+                failedAt = 0L
             }
             val sinceFail = SystemClock.elapsedRealtime() - failedAt
             val retryFailed = card != failedFor && sinceFail >= FAILED_RETRY_MS
@@ -802,11 +1266,15 @@ object GlassesLink {
                 scope.launch { delay(wait.coerceAtLeast(0)); lensKick.trySend(Unit) }
             }
             if (s.status.value == GlassesSession.Status.READY && card != shown) {
-                val flash = LensEmphasis.needsFlash(shown, card, noveltyPending, userScroll)
+                val flash = LensEmphasis.needsFlash(shown, card, noveltyPending, userScroll,
+                    continuation = LensEmphasis.isContinuation(shown, card))
                 noveltyPending = false
                 userScroll = false
                 if (flash && s.show(LensStatus.blank(card))) delay(LensEmphasis.FLASH_MS)
-                if (s.show(card)) shown = card
+                if (s.show(card)) {
+                    shown = card
+                    if (card.kind != LensCard.Kind.STATUS && card.tag.isNotEmpty()) shownWaiters.remove(card.tag)?.complete(true)
+                }
                 delay(MIN_SEND_INTERVAL_MS)
             }
             autoOff.offAt()?.let { at ->
@@ -823,7 +1291,7 @@ object GlassesLink {
         // Decisione (a)9 (DAT-FASE0.md): dopo il silenzio anche la live chiude la sessione, e
         // touchpad e tasto di cattura tornano a Meta AI. La tiene aperta solo la fotocamera calda
         // (stream della sessione). L'HFP non la usa (Bluetooth classico).
-        val keepSession = camera.warm.value
+        val keepSession = camera.warm.value || holdSuspended
         when (LensPolicy.whenOff(s.status.value, busyNow, keepSession)) {
             // Chiusa, oppure un'apertura in corso: il cambio di stato sveglia di nuovo il pilota
             LensPolicy.OffAction.NONE -> {}

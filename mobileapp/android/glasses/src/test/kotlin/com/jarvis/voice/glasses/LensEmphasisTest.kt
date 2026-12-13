@@ -54,4 +54,28 @@ class LensEmphasisTest {
         // "Chiudi" mai vuoto: senza pulsanti la lente non dà comandi
         assertEquals("Chiudi", LensStatus.closeLabelOf(b.copy(closeLabel = "")))
     }
+
+    // ── C1: frasi del modello dello stesso turno ────────────────────────────
+
+    @Test fun noFlash_betweenPhrasesOfTheSameModelTurn() {
+        val p1 = LensStatus.card(HeadState.SPEAKING, live = true, line = "Per la carbonara servono uova.", tag = LensStatus.turnTag(3))
+        val p2 = LensStatus.card(HeadState.SPEAKING, live = true, line = "Poi guanciale e pecorino.", tag = LensStatus.turnTag(3))
+        assertTrue(LensEmphasis.isContinuation(p1, p2))
+        assertFalse(LensEmphasis.needsFlash(p1, p2, novelty = true, userScroll = false, continuation = true))
+        // turno nuovo: il lampeggio torna
+        val p3 = LensStatus.card(HeadState.SPEAKING, live = true, line = "Altro?", tag = LensStatus.turnTag(4))
+        assertFalse(LensEmphasis.isContinuation(p2, p3))
+        assertTrue(LensEmphasis.needsFlash(p2, p3, novelty = true, userScroll = false, continuation = LensEmphasis.isContinuation(p2, p3)))
+        // card senza tag (riga del chiamante, stato) non è mai una continuazione
+        assertFalse(LensEmphasis.isContinuation(a, b))
+        assertFalse(LensEmphasis.isContinuation(null, p1))
+    }
+
+    @Test fun lensFrames_tagsOnlyModelLinesInLive() {
+        val f = LensFrames(clock = { 0L }, errorWindowMs = { 8_000L })
+        val model = f.next(HeadState.SPEAKING, true, "Ciao.", false, null, null, null, lineTag = "turn:2")
+        assertEquals("turn:2", model.card!!.tag)
+        val caller = f.next(HeadState.LISTENING, true, "Ehi", true, null, null, null, lineTag = "turn:3")
+        assertEquals("", caller.card!!.tag)
+    }
 }

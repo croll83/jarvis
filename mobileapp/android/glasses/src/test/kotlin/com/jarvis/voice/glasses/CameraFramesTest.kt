@@ -57,4 +57,25 @@ class CameraFramesTest {
         assertTrue(CameraFrames.unavailableReason(true, Registration.REGISTERED, CameraPermission.DENIED)!!.contains("negato"))
         assertTrue(CameraFrames.unavailableReason(true, Registration.REGISTERED, CameraPermission.UNKNOWN)!!.contains("non letto"))
     }
+
+    // ── fotocamera pronta (DESIGN-fase3-4.md 2.1) ───────────────────────────
+
+    @Test fun source_detailThenLatestThenStream() {
+        assertEquals(CameraFrames.Source.DETAIL, CameraFrames.source(1_000, 100))
+        assertEquals(CameraFrames.Source.LATEST, CameraFrames.source(null, 0))
+        assertEquals(CameraFrames.Source.LATEST, CameraFrames.source(CameraFrames.DETAIL_TTL_MS, CameraFrames.LATEST_MAX_AGE_MS))
+        assertEquals(CameraFrames.Source.STREAM, CameraFrames.source(null, CameraFrames.LATEST_MAX_AGE_MS + 1))
+        assertEquals(CameraFrames.Source.STREAM, CameraFrames.source(null, null))
+        assertEquals("latest", CameraFrames.Source.LATEST.wire)
+        assertEquals("detail", CameraFrames.Source.DETAIL.wire)
+        assertEquals("stream", CameraFrames.Source.STREAM.wire)
+    }
+
+    @Test fun budget_isTheMinOfHubAndAppCap() {
+        assertEquals(9_000L, CameraFrames.effectiveBudget(null))
+        assertEquals(9_000L, CameraFrames.effectiveBudget(0))
+        assertEquals(9_000L, CameraFrames.effectiveBudget(20_000))
+        assertEquals(4_000L, CameraFrames.effectiveBudget(4_000))
+        assertEquals(listOf(2, 7, 15), CameraFrames.HOLD_FPS)
+    }
 }

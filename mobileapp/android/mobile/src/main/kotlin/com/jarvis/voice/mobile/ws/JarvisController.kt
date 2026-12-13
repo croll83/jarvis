@@ -72,6 +72,8 @@ class JarvisController(
     private val fallbackWaitMs: Long = FALLBACK_WAIT_MS,
     private val liveAnswerTimeoutMs: Long = LiveWake.ANSWER_TIMEOUT_MS,
     private val commandWindowMs: Long = COMMAND_WINDOW_MS,
+    /** Frasi del modello sulla lente: al più una ogni tanto (C1, solo con `captions_phrase` preso). */
+    private val phraseMinMs: Long = PHRASE_MIN_MS,
 ) {
     private val tag = "JarvisController"
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -136,7 +138,7 @@ class JarvisController(
      * Foto per lo `snapshot` dell'hub (gira su un thread del HubClient, può bloccare).
      * null = nessuna fotocamera: l'hub riceve `error:"no_video"`.
      */
-    @Volatile var snapshotProvider: ((fresh: Boolean) -> HubClient.Snapshot?)? = null
+    @Volatile var snapshotProvider: ((fresh: Boolean, budgetMs: Long?) -> HubClient.Snapshot?)? = null
     /**
      * L'offer dichiara `video: true` (fotocamera pronta a rispondere agli `snapshot`): letto a ogni
      * sessione hub nuova. null = mai (telefono, watch).
@@ -148,6 +150,40 @@ class JarvisController(
      * Si azzera a ogni sessione hub nuova.
      */
     @Volatile var liveMicMuted: Boolean = false
+    /**
+     * Fasi 3 e 4: strumenti della lente (`peer_tools`) e capacità (`caps`) dichiarati nell'offer.
+     * Vuoti = non mandati (telefono, watch): l'hub non li usa.
+     */
+    @Volatile var livePeerTools: List<String> = emptyList()
+    @Volatile var liveCaps: List<String> = emptyList()
+    /** Strumento della lente chiamato dall'hub (thread suo, può bloccare); null = `disabled`. */
+    @Volatile var toolHandler: ((reqId: String, name: String, args: JSONObject) -> HubClient.ToolOutcome)? = null
+    /** Conferme a tocco dell'hub (thread di lettura dell'hub: solo cose brevi); null = ignorate. */
+    @Volatile var confirmHandler: ConfirmHandler? = null
+
+    interface ConfirmHandler {
+        fun onRequest(id: String, text: String, ttlS: Int)
+        fun onDone(id: String, outcome: String)
+    }
+
+    private val _liveAccepted = MutableStateFlow(false)
+    /** Sessione hub accettata (modalità live avviata): da qui la fotocamera può restare pronta. */
+    val liveAccepted: StateFlow<Boolean> = _liveAccepted.asStateFlow()
+
+    /** call_id della sessione hub in corso, null senza sessione. */
+    val liveCallId: String? get() = hub?.callId
+
+    /** L'hub della sessione in corso ha preso la capacità [cap] (accept con `caps`). */
+    fun liveHasCap(cap: String): Boolean = hub?.hasCap(cap) == true
+
+    // ── C1: frasi del modello sulla lente, al più una ogni phraseMinMs ──
+    private val phraseLock = Any()
+    private val phrases = ArrayDeque<LiveLine>()
+    private var phraseShownAt = 0L
+    private var phraseJob: Job? = null
+    /** Turno della live: cresce a ogni riga del chiamante e a ogni barge-in (vedi [LiveLine.turn]). */
+    private var liveTurn = 0
+    @Volatile private var phraseMode = false
 
     private val hubLock = Any()
     @Volatile private var hub: HubClient? = null
@@ -613,6 +649,7 @@ class JarvisController(
         var offerSpec = if (relayMode) spec.copy(vad = HubLiveStart.SPEAKER_NEAR_MIC_VAD) else spec
         liveVadOverride?.let { offerSpec = offerSpec.copy(vad = it) }
         if (liveDevice.isNotEmpty()) offerSpec = offerSpec.copy(device = liveDevice)
+        if (livePeerTools.isNotEmpty() || liveCaps.isNotEmpty()) offerSpec = offerSpec.copy(peerTools = livePeerTools, caps = liveCaps)
         // `video` deciso sul thread dell'hub subito prima dell'offer, non qui (thread di lettura
         // della WebSocket dell'orchestrator): [liveVideo] può bloccare per rileggere il permesso.
         val baseSpec = offerSpec
@@ -644,7 +681,9 @@ class JarvisController(
         }
         liveSession = true
         liveMicMuted = false
+        resetPhrases()
         _liveLine.value = null
+        _liveAccepted.value = false
         _liveHub.value = true
         setState(HeadState.LISTENING)
         Log.i(tag, "sessione hub ${spec.callId} → ${spec.host}:${spec.port}" +
@@ -681,6 +720,10 @@ class JarvisController(
             liveAudio?.stop()
         }
         Log.i(tag, "sessione hub ${c.callId} chiusa (${reason ?: "orchestrator"})")
+        if (hub == null) {
+            _liveAccepted.value = false
+            resetPhrases()
+        }
         val fromRequest = spec?.fromRequest == true
         if (fromRequest && !accepted && reason != null) {
             // Tap la cui sessione non è mai partita (19.2/19.3): l'orchestrator la toglie in
@@ -773,6 +816,10 @@ class JarvisController(
      * `guarda` in questa live, e il perché finisce nel log (hub vecchio o video spento sull'hub).
      */
     private fun logAcceptVideo(client: HubClient) {
+        if (livePeerTools.isNotEmpty() || liveCaps.isNotEmpty()) {
+            Log.i(tag, "accept hub ${client.callId}: video=${client.acceptVideo} peer_tools=${client.acceptPeerTools ?: "-"} " +
+                "caps=${client.acceptCaps ?: "-"}")
+        }
         if (!hubVideo) return
         when (client.acceptVideo) {
             true -> Log.i(tag, "accept hub ${client.callId}: fotocamera presa dall'hub (guarda attivo)")
@@ -840,6 +887,8 @@ class JarvisController(
             }
             if (primedMs >= 0) Log.i(tag, "accept hub ${client.callId}: buffer del comando $primedMs ms all'hub")
             logAcceptVideo(client)
+            phraseMode = client.hasCap(HubClient.CAP_CAPTIONS_PHRASE)
+            _liveAccepted.value = true
             // Da qui l'orchestrator muta la stanza (origine tap) e inoltra gli annunci (19.12 D6)
             val active = JSONObject().put("type", MsgType.LIVE_SESSION_ACTIVE).put("call_id", client.callId)
             spec?.reqId?.takeIf { it.isNotEmpty() }?.let { active.put("req_id", it) }
@@ -852,17 +901,39 @@ class JarvisController(
 
         override fun onClear() {
             if (hub === client && hubAudioOn) liveAudio?.clear()
+            // Barge-in: le frasi del modello ancora in coda non valgono più
+            if (hub === client) synchronized(phraseLock) {
+                phrases.clear()
+                phraseJob?.cancel(); phraseJob = null
+                liveTurn++
+            }
         }
 
         override fun onEnded(reason: String) = endHubSession(client, reason)
 
         override fun onTranscript(role: String, text: String) {
-            if (hub === client) _liveLine.value = LiveLine(role, text)
+            if (hub === client) onLiveTranscript(role, text)
         }
 
-        override fun onSnapshot(reqId: String, fresh: Boolean): HubClient.Snapshot? {
+        override fun onSnapshot(reqId: String, fresh: Boolean, budgetMs: Long?): HubClient.Snapshot? {
             if (hub !== client) return null
-            return snapshotProvider?.invoke(fresh)
+            return snapshotProvider?.invoke(fresh, budgetMs)
+        }
+
+        override fun onToolCall(reqId: String, name: String, args: JSONObject): HubClient.ToolOutcome {
+            if (hub !== client) return HubClient.ToolOutcome.error(HubClient.ToolOutcome.NO_LENS)
+            val h = toolHandler ?: return HubClient.ToolOutcome.error(HubClient.ToolOutcome.DISABLED)
+            val out = h(reqId, name, args)
+            Log.i(tag, "strumento della lente $name ($reqId): $out")
+            return out
+        }
+
+        override fun onConfirmRequest(id: String, text: String, ttlS: Int) {
+            if (hub === client) confirmHandler?.onRequest(id, text, ttlS)
+        }
+
+        override fun onConfirmDone(id: String, outcome: String) {
+            if (hub === client) confirmHandler?.onDone(id, outcome)
         }
     }
 
@@ -1008,7 +1079,7 @@ class JarvisController(
             }
         }
         Log.i(tag, "richiesta live ${p.reqId} annullata ($why)")
-        if (wasHub) { _liveHub.value = false; _jarvisLevel.value = 0f; liveSession = false }
+        if (wasHub) { _liveHub.value = false; _liveAccepted.value = false; _jarvisLevel.value = 0f; liveSession = false }
         sendLiveCancel(p.reqId)
         if (toIdle) setState(HeadState.IDLE)
     }
@@ -1053,11 +1124,93 @@ class JarvisController(
      * pausa da un tap), così `guarda` risponde "in pausa" invece di aspettare una foto. Solo se
      * l'offer ha dichiarato `video`; altrimenti (e senza sessione attiva) non fa niente.
      */
-    fun sendLiveVideoState(on: Boolean, paused: Boolean) {
+    fun sendLiveVideoState(on: Boolean, paused: Boolean, reason: String = "") {
         val h = hub ?: return
         if (!hubVideo) return
-        val msg = JSONObject().put("type", "video").put("call_id", h.callId).put("on", on).put("paused", paused)
-        if (h.sendControl(msg.toString())) Log.i(tag, "stato della fotocamera all'hub: on=$on paused=$paused")
+        if (h.sendControl(HubClient.videoJson(h.callId, on, paused, reason))) {
+            Log.i(tag, "stato della fotocamera all'hub: on=$on paused=$paused" + if (reason.isNotEmpty()) " reason=$reason" else "")
+        }
+    }
+
+    /**
+     * Tasto di cattura (C4): la foto nitida è pronta, l'hub fa chiamare `guarda`. Solo se l'accept
+     * ha preso `look`; false = non mandato (resta l'avviso sulla lente).
+     */
+    fun sendLook(): Boolean {
+        val h = hub ?: return false
+        if (!h.hasCap(HubClient.CAP_LOOK)) return false
+        return h.sendControl(HubClient.lookJson(h.callId)).also { if (it) Log.i(tag, "look all'hub (call ${h.callId})") }
+    }
+
+    /** Voce scelta sulla lente da una lista con `scegli` (C2). false = non mandata. */
+    fun sendLensSelect(reqId: String, index: Int, voce: String): Boolean {
+        val h = hub ?: return false
+        return h.sendControl(HubClient.lensSelectJson(h.callId, reqId, index, voce))
+            .also { if (it) Log.i(tag, "lens_select $reqId voce $index all'hub") }
+    }
+
+    /** Conferma toccata sulla lente (C3): [answer] `yes` o `no`. false = non mandata. */
+    fun sendConfirmReply(id: String, answer: String, source: String): Boolean {
+        val h = hub ?: return false
+        if (!h.hasCap(HubClient.CAP_CONFIRM_TAP)) return false
+        return h.sendControl(HubClient.confirmReplyJson(h.callId, id, answer, source))
+            .also { if (it) Log.i(tag, "confirm_reply $id $answer ($source) all'hub") }
+    }
+
+    // ── C1: frasi del modello per la lente ──────────────────────────────────
+
+    /**
+     * Riga del transcript dell'hub. Senza `captions_phrase` presa: subito in [liveLine], come
+     * prima. Con la capacità le frasi del modello vanno in coda e [liveLine] passa alla successiva
+     * al più ogni [phraseMinMs]; una riga del chiamante svuota la coda e passa subito.
+     */
+    private fun onLiveTranscript(role: String, text: String) {
+        if (!phraseMode) {
+            _liveLine.value = LiveLine(role, text)
+            return
+        }
+        synchronized(phraseLock) {
+            val now = System.currentTimeMillis()
+            val line = LiveLine(role, text)
+            if (line.fromUser) {
+                phrases.clear()
+                phraseJob?.cancel(); phraseJob = null
+                liveTurn++
+                _liveLine.value = line.copy(turn = liveTurn)
+                phraseShownAt = now
+                return
+            }
+            phrases.addLast(line.copy(turn = liveTurn))
+            pumpPhrasesLocked()
+        }
+    }
+
+    /** Sotto [phraseLock]. */
+    private fun pumpPhrasesLocked() {
+        if (phrases.isEmpty() || phraseJob?.isActive == true) return
+        val wait = phraseShownAt + phraseMinMs - System.currentTimeMillis()
+        if (wait <= 0) {
+            _liveLine.value = phrases.removeFirst()
+            phraseShownAt = System.currentTimeMillis()
+            if (phrases.isEmpty()) return
+        }
+        phraseJob = scope.launch {
+            delay(if (wait <= 0) phraseMinMs else wait)
+            synchronized(phraseLock) {
+                phraseJob = null
+                pumpPhrasesLocked()
+            }
+        }
+    }
+
+    private fun resetPhrases() {
+        synchronized(phraseLock) {
+            phrases.clear()
+            phraseJob?.cancel(); phraseJob = null
+            phraseShownAt = 0L
+            liveTurn = 0
+            phraseMode = false
+        }
     }
 
     private fun newReqId(): String = java.util.UUID.randomUUID().toString().replace("-", "").take(16)
@@ -1143,6 +1296,9 @@ class JarvisController(
          */
         const val COMMAND_WINDOW_MS = 1_200L
 
+        /** C1: al più una frase del modello ogni tanto sulla lente (DESIGN-fase3-4.md, 7.2). */
+        const val PHRASE_MIN_MS = 2_000L
+
         /** HubClient di produzione: accept tardivo (7 s) per le sessioni dal tap, 8 s come oggi per le altre. */
         fun defaultHubClient(
             spec: HubLiveStart.Start,
@@ -1165,7 +1321,12 @@ class JarvisController(
  * Frase completata in sessione hub (transcript dell'hub): [role] "caller" per l'utente e
  * "assistant" per il modello (voice_live_hub/session.py); "user" accettato per sicurezza.
  */
-data class LiveLine(val role: String, val text: String) {
+data class LiveLine(
+    val role: String,
+    val text: String,
+    /** Turno della live (C1): le frasi del modello dello stesso turno hanno lo stesso numero. */
+    val turn: Int = 0,
+) {
     val fromUser: Boolean get() = role == "caller" || role == "user"
 }
 

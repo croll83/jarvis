@@ -77,6 +77,30 @@ class GlassesPrefs(context: Context) {
         get() = prefs.getBoolean(KEY_CAMERA, true)
         set(v) = prefs.edit().putBoolean(KEY_CAMERA, v).apply()
 
+    /**
+     * "Fotocamera pronta durante la live" (fase 3, A): con la live accettata dall'hub con la
+     * fotocamera lo stream resta aperto a 2 fps (LED acceso, circa 1% di batteria al minuto) e
+     * "cosa vedi?" risponde subito. Spenta = come la 0.6.3, stream aperto a richiesta e chiuso 45 s
+     * dopo l'ultima foto.
+     */
+    var cameraReadyInLive: Boolean
+        get() = prefs.getBoolean(KEY_CAMERA_READY, true)
+        set(v) = prefs.edit().putBoolean(KEY_CAMERA_READY, v).apply()
+
+    /**
+     * "Contenuti di Jarvis sulla lente": schede e liste mostrate da Gemini nella live (strumenti
+     * dell'hub) e da Hermes fuori dalla live. Spento = lo strumento risponde `disabled` e Hermes
+     * riceve `disabled`.
+     */
+    var lensFromJarvis: Boolean
+        get() = prefs.getBoolean(KEY_LENS_FROM_JARVIS, true)
+        set(v) = prefs.edit().putBoolean(KEY_LENS_FROM_JARVIS, v).apply()
+
+    /** Secondi in cui una scheda mostrata da Gemini nella live resta sulla lente senza novità. */
+    var lensContentS: Int
+        get() = prefs.getInt(KEY_LENS_CONTENT_S, DEFAULT_LENS_CONTENT_S).takeIf { it in LENS_CONTENT_RANGE_S } ?: DEFAULT_LENS_CONTENT_S
+        set(v) = prefs.edit().putInt(KEY_LENS_CONTENT_S, v).apply()
+
     /** Secondi in cui la risposta finale resta sulla lente dopo il ritorno a riposo. */
     var lensAfterTurnS: Int
         get() = prefs.getInt(KEY_LENS_AFTER_TURN_S, (LensAutoOff.DEFAULT_AFTER_TURN_MS / 1_000).toInt())
@@ -141,6 +165,9 @@ class GlassesPrefs(context: Context) {
         const val DEFAULT_WARM_MIN = 5
         const val MAX_WARM_MIN = 30
         val WARM_CHOICES_MIN = listOf(0, 1, 5, 10, 30)
+        const val DEFAULT_LENS_CONTENT_S = 30
+        val LENS_CONTENT_RANGE_S = 10..300
+        val LENS_CONTENT_CHOICES_S = listOf(15, 30, 60, 120)
 
         private const val KEY_ONBOARDING_DONE = "onboarding_done"
         private const val KEY_ONBOARDING_STEP = "onboarding_step"
@@ -155,6 +182,9 @@ class GlassesPrefs(context: Context) {
         private const val KEY_LENS_QUIET_S = "lens_quiet_s"
         private const val KEY_GLASSES_CONTROLS = "glasses_controls"
         private const val KEY_CAMERA = "camera_enabled"
+        private const val KEY_CAMERA_READY = "camera_ready_in_live"
+        private const val KEY_LENS_FROM_JARVIS = "lens_from_jarvis"
+        private const val KEY_LENS_CONTENT_S = "lens_content_s"
         private const val KEY_REMOTE_ENABLED = "remote_enabled"
         /** URL della WebSocket della 0.6.0, tolto all'avvio. */
         private const val KEY_REMOTE_URL_WS_OLD = "remote_url"

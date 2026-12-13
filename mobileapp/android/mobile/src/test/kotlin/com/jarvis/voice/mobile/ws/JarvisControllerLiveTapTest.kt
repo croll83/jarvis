@@ -135,6 +135,7 @@ class JarvisControllerLiveTapTest {
         fallbackWaitMs: Long = 10_000,   // lungo: con origine tap non si deve MAI aspettare il ripiego
         relay: Boolean = false,
         deviceIdOverride: String? = null,
+        phraseMinMs: Long = JarvisController.PHRASE_MIN_MS,
     ) {
         server.start()
         orch.expectConnection()
@@ -149,6 +150,7 @@ class JarvisControllerLiveTapTest {
             fallbackWaitMs = fallbackWaitMs,
             liveAnswerTimeoutMs = answerTimeoutMs,
             commandWindowMs = commandWindowMs,
+            phraseMinMs = phraseMinMs,
         ).also {
             it.liveAudio = port
             it.remoteTtsWriter = {}   // niente AudioTrack nei test JVM
@@ -601,7 +603,7 @@ class JarvisControllerLiveTapTest {
 
         // con il provider (hook fotocamera acceso) parte il JPEG
         val jpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 7)
-        c.snapshotProvider = { HubClient.Snapshot(jpeg, 360, 640) }
+        c.snapshotProvider = { _, _ -> HubClient.Snapshot(jpeg, 360, 640) }
         hub.send("""{"type":"snapshot","call_id":"$CALL","req_id":"n2","fresh":true}""")
         val shot = hub.nextJson()!!
         assertEquals("n2", shot.getString("req_id"))
@@ -782,6 +784,159 @@ class JarvisControllerLiveTapTest {
         assertFalse(offer.has("device"))
         assertFalse(offer.has("vad"))
         assertFalse(offer.has("video"))
+    }
+
+    // ── fasi 3 e 4: peer_tools e caps, strumenti della lente, conferme, frasi, video ──
+
+    /** Live degli occhiali con l'hub nuovo: offer con peer_tools e caps, accept che li prende. */
+    private fun glassesLive(accept: String): HubPeer {
+        orch.liveOnWake = false
+        c.liveDevice = HubLiveStart.DEVICE_GLASSES
+        c.livePeerTools = HubClient.LENS_PEER_TOOLS
+        c.liveCaps = HubClient.LENS_CAPS
+        c.liveVideo = { true }
+        c.requestLive()
+        val req = orch.next("live_start").getString("req_id")
+        awaitCall("capture")
+        repeat(25) { c.feedMicFrame(voice()) }
+        orch.send(hubStart(req))
+        val hub = acceptHub()
+        val offer = hub.json()
+        assertEquals(HubClient.LENS_PEER_TOOLS, (0 until offer.getJSONArray("peer_tools").length()).map { offer.getJSONArray("peer_tools").getString(it) })
+        assertEquals(HubClient.LENS_CAPS, (0 until offer.getJSONArray("caps").length()).map { offer.getJSONArray("caps").getString(it) })
+        assertFalse(offer.getJSONObject("offer_extra").has("peer_tools"))
+        hub.send(accept)
+        assertEquals(req, orch.next("live_session_active").getString("req_id"))
+        return hub
+    }
+
+    private val fullAccept = """{"type":"accept","call_id":"$CALL","video":true,
+        "peer_tools":["glasses_show_card","glasses_show_list","glasses_clear"],
+        "caps":["captions_phrase","confirm_tap","look"]}""".replace("\n", "").replace("        ", "")
+
+    @Test fun phase34_toolsConfirmsLookSelectAndVideoReason() {
+        build()
+        val tools = LinkedBlockingQueue<String>()
+        c.toolHandler = { req, name, args -> tools.add("$req:$name:${args.optString("titolo")}"); HubClient.ToolOutcome.ok("mostrata sulla lente") }
+        val confirms = LinkedBlockingQueue<String>()
+        c.confirmHandler = object : JarvisController.ConfirmHandler {
+            override fun onRequest(id: String, text: String, ttlS: Int) { confirms.add("req:$id:$text:$ttlS") }
+            override fun onDone(id: String, outcome: String) { confirms.add("done:$id:$outcome") }
+        }
+        val budgets = LinkedBlockingQueue<String>()
+        c.snapshotProvider = { _, b -> budgets.add("$b"); null }
+        val hub = glassesLive(fullAccept)
+        assertTrue(c.liveAccepted.value)
+        assertTrue(c.liveHasCap(HubClient.CAP_LOOK))
+
+        // strumento della lente: andata e ritorno
+        hub.send("""{"type":"tool_call","call_id":"$CALL","req_id":"p1","name":"glasses_show_card","args":{"titolo":"Meteo","testo":"Pioggia."}}""")
+        assertEquals("p1:glasses_show_card:Meteo", tools.poll(3, TimeUnit.SECONDS))
+        val r = hub.nextJson()!!
+        assertEquals("tool_result", r.getString("type"))
+        assertEquals("mostrata sulla lente", r.getString("output"))
+
+        // conferma a tocco
+        hub.send("""{"type":"confirm_request","call_id":"$CALL","id":"c3","text":"Apro il cancello","ttl_s":60}""")
+        assertEquals("req:c3:Apro il cancello:60", confirms.poll(3, TimeUnit.SECONDS))
+        assertTrue(c.sendConfirmReply("c3", "yes", HubClient.SOURCE_NEURAL_BAND))
+        val rep = hub.nextJson()!!
+        assertEquals("confirm_reply", rep.getString("type"))
+        assertEquals("neural_band", rep.getString("source"))
+        hub.send("""{"type":"confirm_done","call_id":"$CALL","id":"c3","outcome":"yes"}""")
+        assertEquals("done:c3:yes", confirms.poll(3, TimeUnit.SECONDS))
+
+        // tasto di cattura e scelta dalla lista
+        assertTrue(c.sendLook())
+        assertEquals("look", hub.nextJson()!!.getString("type"))
+        assertTrue(c.sendLensSelect("p2", 1, "Parcheggio Garibaldi"))
+        val sel = hub.nextJson()!!
+        assertEquals("lens_select", sel.getString("type"))
+        assertEquals(1, sel.getInt("index"))
+
+        // stato della fotocamera con il motivo
+        c.sendLiveVideoState(on = false, paused = false, reason = HubClient.VIDEO_THERMAL)
+        val v = hub.nextJson()!!
+        assertEquals("video", v.getString("type"))
+        assertEquals("thermal", v.getString("reason"))
+        assertFalse(v.getBoolean("on"))
+
+        // budget_ms dello snapshot fino al provider
+        hub.send("""{"type":"snapshot","call_id":"$CALL","req_id":"n1","fresh":true,"budget_ms":4000}""")
+        assertEquals("4000", budgets.poll(3, TimeUnit.SECONDS))
+        assertEquals("frame", hub.nextJson()!!.getString("type"))
+
+        c.endLiveSession()
+        orch.next("live_session_end")
+        awaitState(HeadState.IDLE)
+        assertFalse(c.liveAccepted.value)
+    }
+
+    @Test fun phase34_withoutToolHandler_disabled_withoutCaps_noLookNoConfirm() {
+        build()
+        val hub = glassesLive("""{"type":"accept","call_id":"$CALL","video":true}""")
+        hub.send("""{"type":"tool_call","call_id":"$CALL","req_id":"p1","name":"glasses_clear","args":{}}""")
+        assertEquals("disabled", hub.nextJson()!!.getString("error"))
+        // hub di oggi: niente caps, quindi niente look né confirm_reply
+        assertFalse(c.sendLook())
+        assertFalse(c.sendConfirmReply("c1", "yes", HubClient.SOURCE_TOUCHPAD))
+        c.endLiveSession()
+        orch.next("live_session_end")
+    }
+
+    private fun awaitLine(text: String, timeoutMs: Long = 3_000) {
+        val until = System.currentTimeMillis() + timeoutMs
+        while (c.liveLine.value?.text != text) {
+            if (System.currentTimeMillis() > until) fail("liveLine ${c.liveLine.value}, attesa \"$text\"")
+            Thread.sleep(5)
+        }
+    }
+
+    @Test fun phase34_phraseQueue_onePerInterval_flushedByCallerAndClear() {
+        build(phraseMinMs = 400)
+        val hub = glassesLive(fullAccept)
+        val t0 = System.currentTimeMillis()
+        hub.send("""{"type":"transcript","call_id":"$CALL","role":"assistant","text":"Per la carbonara servono uova."}""")
+        hub.send("""{"type":"transcript","call_id":"$CALL","role":"assistant","text":"Poi guanciale e pecorino."}""")
+        hub.send("""{"type":"transcript","call_id":"$CALL","role":"assistant","text":"Pepe a piacere."}""")
+        awaitLine("Per la carbonara servono uova.")
+        val firstTurn = c.liveLine.value!!.turn
+        awaitLine("Poi guanciale e pecorino.")
+        assertTrue("la seconda frase deve aspettare l'intervallo", System.currentTimeMillis() - t0 >= 350)
+        assertEquals(firstTurn, c.liveLine.value!!.turn)
+        awaitLine("Pepe a piacere.")
+        assertTrue(System.currentTimeMillis() - t0 >= 750)
+
+        // la riga del chiamante passa subito e svuota la coda del modello
+        hub.send("""{"type":"transcript","call_id":"$CALL","role":"assistant","text":"Altro?"}""")
+        hub.send("""{"type":"transcript","call_id":"$CALL","role":"assistant","text":"Ancora una cosa."}""")
+        hub.send("""{"type":"transcript","call_id":"$CALL","role":"caller","text":"Basta così"}""")
+        awaitLine("Basta così")
+        assertTrue(c.liveLine.value!!.fromUser)
+        assertTrue(c.liveLine.value!!.turn > firstTurn)
+        Thread.sleep(900)
+        assertEquals("Basta così", c.liveLine.value!!.text)
+
+        // barge-in: le frasi in coda non arrivano più
+        hub.send("""{"type":"transcript","call_id":"$CALL","role":"assistant","text":"Uno."}""")
+        hub.send("""{"type":"transcript","call_id":"$CALL","role":"assistant","text":"Due."}""")
+        awaitLine("Uno.")
+        hub.send("""{"type":"clear","call_id":"$CALL"}""")
+        Thread.sleep(900)
+        assertEquals("Uno.", c.liveLine.value!!.text)
+
+        c.endLiveSession()
+        orch.next("live_session_end")
+    }
+
+    @Test fun phase34_withoutCaptionsPhrase_linesImmediate() {
+        build(phraseMinMs = 2_000)
+        val hub = glassesLive("""{"type":"accept","call_id":"$CALL","video":true,"caps":["look"]}""")
+        hub.send("""{"type":"transcript","call_id":"$CALL","role":"assistant","text":"Uno."}""")
+        hub.send("""{"type":"transcript","call_id":"$CALL","role":"assistant","text":"Due."}""")
+        awaitLine("Due.", timeoutMs = 1_000)
+        c.endLiveSession()
+        orch.next("live_session_end")
     }
 
     private companion object {
