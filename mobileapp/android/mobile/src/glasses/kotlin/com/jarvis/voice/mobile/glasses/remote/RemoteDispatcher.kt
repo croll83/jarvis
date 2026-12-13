@@ -16,8 +16,11 @@ class RemoteDispatcher(
     private val runOnMain: (() -> Unit) -> Unit,
     /** Esegue fuori dal thread principale (HTTP). */
     private val runIo: (() -> Unit) -> Unit,
-    /** POST /phone/ack: true = il comando vale ancora; false o null (rete) = da chiudere. */
-    private val ack: (RemoteAck) -> Boolean?,
+    /**
+     * Dove va l'esito: POST /phone/ack del servizio (true = il comando vale ancora; false o null
+     * per la rete = da chiudere) oppure l'orologio per i comandi di "Jarvis occhiali" (fase 4).
+     */
+    private val ack: AckSink,
     /**
      * Rifiuto per microfono negato: si mostra la notifica "tocca per parlare". true = mostrata,
      * e l'ack diventa `tap_needed` (la lente dice di toccarla); false = notifiche spente.
@@ -51,9 +54,16 @@ class RemoteDispatcher(
      *  - [checkGlasses]: solo con il processo già caldo; dopo un avvio da freddo il DAT non sa
      *    ancora degli occhiali, e la sessione aspetta comunque il loro collegamento.
      */
-    fun dispatch(cmd: RemotePush.Cmd, meta: PushMeta?, tapped: Boolean = false, checkGlasses: Boolean = true) {
+    fun dispatch(
+        cmd: RemotePush.Cmd,
+        meta: PushMeta?,
+        tapped: Boolean = false,
+        checkGlasses: Boolean = true,
+        /** false per i comandi dell'orologio: l'interruttore "Telecomando attivo" vale per le Web App. */
+        requireRemoteOn: Boolean = true,
+    ) {
         runOnMain {
-            val result = execute(cmd, tapped, checkGlasses)
+            val result = execute(cmd, tapped, checkGlasses, requireRemoteOn)
             if (tapped) return@runOnMain
             val reason = if (!result.ok && result.reason == RemoteReason.MIC_DENIED && onMicDenied(cmd)) {
                 RemoteReason.TAP_NEEDED
@@ -63,7 +73,7 @@ class RemoteDispatcher(
             val started = result.ok && result.result == RemoteAck.RESULT_STARTED
             val out = if (result.ok) RemoteAck.ok(cmd.id, result.result!!, meta) else RemoteAck.fail(cmd.id, reason!!, meta)
             runIo {
-                val keep = ack(out)
+                val keep = ack.send(out)
                 if (started && keep != true) {
                     // Ack arrivato dopo che la lente ha detto "il telefono non risponde", oppure
                     // servizio irraggiungibile: niente microfono acceso senza che Marco lo sappia
@@ -82,7 +92,7 @@ class RemoteDispatcher(
     private data class Outcome(val ok: Boolean, val result: String? = null, val reason: String? = null)
 
     /** Decisione ed esecuzione, sul thread principale. */
-    private fun execute(cmd: RemotePush.Cmd, tapped: Boolean, checkGlasses: Boolean): Outcome {
+    private fun execute(cmd: RemotePush.Cmd, tapped: Boolean, checkGlasses: Boolean, requireRemoteOn: Boolean): Outcome {
         // Stop sempre permesso: spegnere il microfono non è mai un rischio
         if (cmd.cmd == RemoteCmd.STOP) {
             target.stop()
@@ -93,7 +103,7 @@ class RemoteDispatcher(
         val reason = when {
             // Il thread principale può arrivare tardi: scaduto non parte più
             !tapped && cmd.exp <= clock() -> RemoteReason.EXPIRED
-            !target.remoteOn() -> RemoteReason.DISABLED
+            requireRemoteOn && !target.remoteOn() -> RemoteReason.DISABLED
             target.busy() -> RemoteReason.BUSY
             !target.micArmed() -> RemoteReason.MIC_DENIED
             checkGlasses && target.glasses() == RemoteState.GLASSES_DISCONNECTED -> RemoteReason.GLASSES_DISCONNECTED
@@ -113,4 +123,13 @@ class RemoteDispatcher(
     companion object {
         private const val TAG = "RemoteDispatcher"
     }
+}
+
+/**
+ * Destinazione dell'esito di un comando: il servizio glasses-remote (POST /phone/ack) oppure
+ * l'orologio ([com.jarvis.voice.shared.wear.DataLayer.PATH_GLASSES_ACK]). Risponde come il
+ * servizio: true = il comando vale ancora, false = da chiudere, null = esito non consegnato.
+ */
+fun interface AckSink {
+    fun send(ack: RemoteAck): Boolean?
 }

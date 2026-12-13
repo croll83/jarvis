@@ -84,7 +84,9 @@ class JarvisForegroundService : LifecycleService() {
         // automatico (intent nullo).
         val fresh = firstStart
         firstStart = false
-        if (intent != null && !micArmed && !rearm() && !fresh &&
+        // Contenuto per la lente (fase 4, da FCM a telefono bloccato): niente microfono da riprendere
+        val lensShow = intent?.action == ACTION_LENS_SHOW
+        if (intent != null && !lensShow && !micArmed && !rearm() && !fresh &&
             GlassesBridgeProvider.bridge.onRearmFailed(this, intent)
         ) {
             // Service vivo e disarmato, riarmo rifiutato (azione della notifica da bloccato): si
@@ -93,7 +95,9 @@ class JarvisForegroundService : LifecycleService() {
             stopSelf()
             return START_NOT_STICKY
         }
-        return GlassesBridgeProvider.bridge.onServiceStart(this, intent)
+        val result = GlassesBridgeProvider.bridge.onServiceStart(this, intent)
+        if (lensShow) GlassesBridgeProvider.bridge.onLensShow(this, intent!!)
+        return result
     }
 
     override fun onDestroy() {
@@ -215,6 +219,12 @@ class JarvisForegroundService : LifecycleService() {
         private const val TAG = "JarvisFGS"
         private const val CHANNEL_ID = "jarvis_voice"
         private const val ACTION_REARM = "com.jarvis.voice.action.REARM"
+        /**
+         * Build "glasses", fase 4: contenuto di Hermes per la lente arrivato con FCM. Il service si
+         * avvia senza microfono (tipo connectedDevice) e si ferma quando la card si chiude, se era
+         * acceso solo per lei.
+         */
+        const val ACTION_LENS_SHOW = "com.jarvis.voice.action.LENS_SHOW"
         private const val NOTIF_ID = 42
         private const val TAP_VIBRATION_MS = 40L
 

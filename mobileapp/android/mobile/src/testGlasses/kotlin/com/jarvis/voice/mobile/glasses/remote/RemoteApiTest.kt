@@ -136,4 +136,49 @@ class RemoteApiTest {
         assertEquals("/phone/pair/window", req.path)
         assertEquals(true, JSONObject(req.body.readUtf8()).getBoolean("open"))
     }
+
+    // ── fase 4: contenuto per la lente ──────────────────────────────────────
+
+    @Test fun `fetchShow 200, 404 e id non valido`() {
+        server.enqueue(json("""{"id":"c2hvd2lk","content":{"v":1,"kind":"text","body":"Ciao"}}"""))
+        server.enqueue(json("""{"err":"gone"}""", code = 404))
+        val ok = api.fetchShow("c2hvd2lk")
+        assertTrue(ok is RemoteApi.ShowFetch.Ok)
+        assertEquals("Ciao", (ok as RemoteApi.ShowFetch.Ok).content.getString("body"))
+        val req = server.takeRequest()
+        assertEquals("GET", req.method)
+        assertEquals("/phone/show/c2hvd2lk", req.path)
+        assertEquals("Bearer tok123", req.getHeader("Authorization"))
+        assertEquals(RemoteApi.ShowFetch.Gone, api.fetchShow("c2hvd2lk"))
+        // l'id finisce nel percorso: niente richieste con un id strano
+        assertTrue(api.fetchShow("../devices") is RemoteApi.ShowFetch.Failed)
+        assertEquals(2, server.requestCount)
+    }
+
+    @Test fun `fetchShow con id diverso o rete giu fallisce`() {
+        server.enqueue(json("""{"id":"altro","content":{"v":1}}"""))
+        assertTrue(api.fetchShow("c2hvd2lk") is RemoteApi.ShowFetch.Failed)
+        server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AT_START))
+        assertTrue(api.fetchShow("c2hvd2lk") is RemoteApi.ShowFetch.Failed)
+        server.enqueue(json("{}", code = 401))
+        assertEquals(RemoteApi.ShowFetch.Unauthorized, api.fetchShow("c2hvd2lk"))
+    }
+
+    @Test fun `ackShow mostrato o con motivo`() {
+        server.enqueue(json("""{"ok":true}"""))
+        server.enqueue(json("""{"ok":true}"""))
+        assertTrue(api.ackShow(ShowAck.shown("c2hvd2lk", 1840)) is RemoteApi.Result.Ok)
+        val a = server.takeRequest()
+        assertEquals("/phone/show/ack", a.path)
+        val body = JSONObject(a.body.readUtf8())
+        assertEquals("c2hvd2lk", body.getString("id"))
+        assertEquals(true, body.getBoolean("ok"))
+        assertEquals("shown", body.getString("result"))
+        assertEquals(1840, body.getInt("lat_ms"))
+        assertTrue(api.ackShow(ShowAck.fail("c2hvd2lk", ShowAck.NOT_WORN)) is RemoteApi.Result.Ok)
+        val b = JSONObject(server.takeRequest().body.readUtf8())
+        assertEquals(false, b.getBoolean("ok"))
+        assertEquals("not_worn", b.getString("reason"))
+        assertTrue(!b.has("result"))
+    }
 }
