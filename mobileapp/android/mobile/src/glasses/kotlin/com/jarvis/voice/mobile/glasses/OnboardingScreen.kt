@@ -429,12 +429,14 @@ private fun PermissionsStep(resumeTick: Int) {
     var cam by remember { mutableStateOf(CameraPermission.UNKNOWN) }
     var camError by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(resumeTick, registered) {
-        cam = if (registered) GlassesSdk.cameraPermission() else CameraPermission.UNKNOWN
+        // Letto attraverso la fotocamera di GlassesLink: lo stesso valore decide `video` nell'offer
+        cam = if (registered) GlassesLink.camera.refreshPermission() else CameraPermission.UNKNOWN
     }
     val camLauncher = rememberLauncherForActivityResult(GlassesSdk.cameraPermissionContract()) { r ->
         camError = r.error
         // Errore (Meta AI assente, occhiali non collegati...): resta l'ultimo stato letto dal DAT
         if (r.error == null) cam = r.permission
+        GlassesLink.camera.notePermission(r.permission)
     }
     CheckCard(
         state = when {

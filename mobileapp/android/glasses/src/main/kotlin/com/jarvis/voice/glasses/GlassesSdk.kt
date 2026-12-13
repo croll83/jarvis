@@ -206,11 +206,22 @@ object GlassesSdk {
     suspend fun cameraPermission(): CameraPermission {
         if (!_initialized.value) return CameraPermission.UNKNOWN
         val r = Wearables.checkPermissionStatus(Permission.CAMERA)
-        return when (r.getOrNull()) {
-            PermissionStatus.Granted -> CameraPermission.GRANTED
-            PermissionStatus.Denied -> CameraPermission.DENIED
-            else -> CameraPermission.UNKNOWN
-        }
+        return r.fold(
+            onSuccess = {
+                when (it) {
+                    PermissionStatus.Granted -> CameraPermission.GRANTED
+                    PermissionStatus.Denied -> CameraPermission.DENIED
+                    else -> {
+                        Log.i(TAG, "permesso fotocamera: stato $it")
+                        CameraPermission.UNKNOWN
+                    }
+                }
+            },
+            onFailure = { e, _ ->
+                Log.w(TAG, "permesso fotocamera non letto: ${e.name} ${e.description}")
+                CameraPermission.UNKNOWN
+            },
+        )
     }
 
     /**

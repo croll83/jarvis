@@ -7,6 +7,19 @@ package com.jarvis.voice.glasses
  */
 object CameraFrames {
 
+    /**
+     * Perché la fotocamera degli occhiali non va nell'offer (`video:false`), null = va. In ordine:
+     * preferenza dell'app, registrazione di Jarvis in Meta AI, permesso fotocamera in Meta AI
+     * (concesso dalla configurazione guidata o dalle impostazioni degli occhiali).
+     */
+    fun unavailableReason(enabled: Boolean, registration: Registration, permission: CameraPermission): String? = when {
+        !enabled -> "fotocamera spenta nelle impostazioni dell'app"
+        registration != Registration.REGISTERED -> "Jarvis non registrata in Meta AI ($registration)"
+        permission == CameraPermission.DENIED -> "permesso fotocamera negato in Meta AI"
+        permission != CameraPermission.GRANTED -> "permesso fotocamera in Meta AI non letto o non ancora chiesto"
+        else -> null
+    }
+
     /** Lato lungo della foto nitida (capturePhoto) mandata all'hub: circa 1024 px (DAT-FASE0.md (a)10). */
     const val PHOTO_MAX_SIDE = 1024
 

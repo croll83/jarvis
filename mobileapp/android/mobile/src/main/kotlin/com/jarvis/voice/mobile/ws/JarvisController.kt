@@ -203,7 +203,18 @@ class JarvisController(
     // ─────────────────────────────────────────────────────────────────────────
     fun onTap() {
         touch()
-        scope.launch { tap(forceLive = false) }
+        scope.launch { tap(TapIntent.AUTO) }
+    }
+
+    /**
+     * Come [onTap], ma a riposo parte SEMPRE il turno classico (pipeline dell'orchestrator), anche
+     * con il flag live_on_wake del device acceso: ingresso esplicito "Chiedi" (occhiali: telecomando
+     * `ask`, "Parla" nella notifica, tile in modalità Parla). Con un turno o una live in corso vale
+     * come un tap (la chiude o la fa avanzare).
+     */
+    fun ask() {
+        touch()
+        scope.launch { tap(TapIntent.CLASSIC) }
     }
 
     /**
@@ -214,17 +225,20 @@ class JarvisController(
      */
     fun requestLive() {
         touch()
-        scope.launch { tap(forceLive = true) }
+        scope.launch { tap(TapIntent.LIVE) }
     }
 
-    private suspend fun tap(forceLive: Boolean) {
+    /** Cosa chiede un ingresso a riposo: [AUTO] segue il flag live_on_wake (tap di telefono e watch). */
+    private enum class TapIntent { AUTO, CLASSIC, LIVE }
+
+    private suspend fun tap(intent: TapIntent) {
         // Tap mentre la sessione live chiesta col tap si sta aprendo: l'utente rinuncia.
         pending?.let { abortPending(it, "tap"); return }
         // In sessione hub il tap (telefono o watch) chiude la sessione.
         if (hub != null) { endHubSession(null, EndReason.BUTTON); return }
         when (_state.value) {
             // tap su errore = ritenta
-            HeadState.IDLE, HeadState.ERROR -> if (wantsLiveOnTap(forceLive)) startLiveRequest() else startTurn()
+            HeadState.IDLE, HeadState.ERROR -> if (wantsLiveOnTap(intent)) startLiveRequest() else startTurn()
             HeadState.LISTENING -> flush()          // secondo tap
             HeadState.THINKING, HeadState.SPEAKING -> bargeStop()
             HeadState.CONNECTING -> { /* ignora, in transito */ }
@@ -372,13 +386,7 @@ class JarvisController(
 
             val req = Request.Builder().url(url).build()
             ws = http.newWebSocket(req, Listener())
-            sendJson(
-                JSONObject()
-                    .put("type", MsgType.HELLO)
-                    .put("fw", FW)
-                    // Classificazione esplicita lato orchestrator (fallback: euristica fw)
-                    .put("device_type", if (relayMode) "AndroidWear" else "AndroidPhone")
-            )
+            sendJson(helloJson())
         }
     }
 
@@ -727,6 +735,46 @@ class JarvisController(
     }
 
     /** Eventi del HubClient (thread di lettura del socket). */
+    /**
+     * Esito della fotocamera all'accept: offer con `video` e accept che non la prende = niente
+     * `guarda` in questa live, e il perché finisce nel log (hub vecchio o video spento sull'hub).
+     */
+    private fun logAcceptVideo(client: HubClient) {
+        if (!hubVideo) return
+        when (client.acceptVideo) {
+            true -> Log.i(tag, "accept hub ${client.callId}: fotocamera presa dall'hub (guarda attivo)")
+            false -> {
+                Log.w(tag, "accept hub ${client.callId}: video:false, l'hub non usa la fotocamera (video_enabled o net_video spenti)")
+                hubVideo = false
+            }
+            null -> {
+                Log.w(tag, "accept hub ${client.callId} senza campo video: hub senza i fotogrammi dai device " +
+                    "(precedente a f7ae9f2), nessun guarda")
+                hubVideo = false
+            }
+        }
+    }
+
+    /**
+     * hello della connessione. device_type esplicito (fallback dell'orchestrator: euristica sul fw).
+     * Controller con device_id suo (watch, occhiali): `parent_device_id` = device_id del telefono e,
+     * per gli occhiali, `device_kind` ([liveDevice]): un orchestrator che li conosce registra il
+     * device nuovo con i default del telefono (utente forzato, location, speaker interno); uno che
+     * non li conosce li ignora.
+     */
+    internal fun helloJson(): JSONObject {
+        val o = JSONObject()
+            .put("type", MsgType.HELLO)
+            .put("fw", FW)
+            .put("device_type", if (relayMode) "AndroidWear" else "AndroidPhone")
+        val own = deviceIdOverride
+        if (own != null && !own.equals(config.deviceId, ignoreCase = true) && config.deviceId.isNotBlank()) {
+            o.put("parent_device_id", config.deviceId)
+        }
+        if (liveDevice.isNotEmpty()) o.put("device_kind", liveDevice)
+        return o
+    }
+
     private inner class HubEvents : HubClient.Listener {
         lateinit var client: HubClient
 
@@ -758,6 +806,7 @@ class JarvisController(
                 return
             }
             if (primedMs >= 0) Log.i(tag, "accept hub ${client.callId}: buffer del comando $primedMs ms all'hub")
+            logAcceptVideo(client)
             // Da qui l'orchestrator muta la stanza (origine tap) e inoltra gli annunci (19.12 D6)
             val active = JSONObject().put("type", MsgType.LIVE_SESSION_ACTIVE).put("call_id", client.callId)
             spec?.reqId?.takeIf { it.isNotEmpty() }?.let { active.put("req_id", it) }
@@ -796,11 +845,13 @@ class JarvisController(
 
     /**
      * Il tap chiede la sessione live: interruttore dell'app, flag del device in cache, lato audio
-     * pronto. [force] = ingresso esplicito "Live" ([requestLive]): il flag in cache non conta.
+     * pronto. [TapIntent.LIVE] = ingresso esplicito "Live" ([requestLive]): il flag in cache non
+     * conta. [TapIntent.CLASSIC] = ingresso esplicito "Chiedi" ([ask]): mai la live.
      */
-    private fun wantsLiveOnTap(force: Boolean = false): Boolean {
+    private fun wantsLiveOnTap(intent: TapIntent): Boolean {
+        if (intent == TapIntent.CLASSIC) return false
         if (!config.liveOnTapAllowed || liveAudio == null) return false
-        if (force) return true
+        if (intent == TapIntent.LIVE) return true
         val id = currentDeviceId()
         val f = liveFlag
         return if (f != null && f.first == id) f.second else config.cachedLiveOnWake(id)

@@ -90,6 +90,14 @@ class HubClient(
     private val sendQueue = LinkedBlockingQueue<ByteArray>(MAX_QUEUED)
     @Volatile private var socket: Socket? = null
 
+    /**
+     * Campo `video` dell'`accept` (hub con i fotogrammi dai device, f7ae9f2/c2dcd0c): true = l'hub
+     * ha preso la fotocamera (Gemini ha `guarda`), false = l'ha rifiutata (video_enabled o net_video
+     * spenti). null = accept senza `video`: offer senza video, oppure hub precedente (lo ignora).
+     */
+    @Volatile var acceptVideo: Boolean? = null
+        private set
+
     /** Motivo del `rejected` dell'hub (provider_unavailable, too many calls, timeout...), vuoto se nessuno. */
     @Volatile var rejectDetail: String = ""
         private set
@@ -223,6 +231,7 @@ class HubClient(
         when (msg.optString("type")) {
             "accept" -> if (cid == callId && state == State.OFFERED) {
                 runCatching { s.soTimeout = 0 }
+                acceptVideo = if (msg.has("video")) msg.optBoolean("video", false) else null
                 state = State.ACTIVE
                 listener.onAccepted()
             }

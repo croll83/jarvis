@@ -5,6 +5,7 @@ import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -291,6 +292,60 @@ class HubClientTest {
         hub.send("""{"type":"snapshot","call_id":"$CALL","req_id":"n1"}""")
         assertNull(events.poll(200, TimeUnit.MILLISECONDS))
         c.end()
+    }
+
+    @Test fun acceptVideo_readFromAccept() {
+        for ((accept, want) in listOf(
+            """{"type":"accept","call_id":"$CALL","video":true}""" to true,
+            """{"type":"accept","call_id":"$CALL","video":false}""" to false,
+            """{"type":"accept","call_id":"$CALL"}""" to null,
+        )) {
+            val c = client()
+            c.start()
+            val hub = accept()
+            hub.json()
+            hub.send(accept)
+            assertEquals("accepted", next())
+            assertEquals(want, c.acceptVideo)
+            c.end()
+            events.clear()
+        }
+    }
+
+    /**
+     * Contratto di c2dcd0c (channels/orchestrator.py _read_frame, service.py _device_keys): il
+     * frame ha call_id e req_id dello snapshot, jpeg_b64 base64 standard che decodifica a un JPEG
+     * (FF D8), w/h/age_ms interi >= 0; gli errori sono tra FRAME_ERROR_CODES; device e video stanno
+     * al primo livello dell'offer e NON in offer_extra (altrimenti l'hub li ignora).
+     */
+    @Test fun frameAndOffer_matchHubDeviceFramesContract() {
+        val jpeg = ByteArray(5_000) { (it % 251).toByte() }.also { it[0] = 0xFF.toByte(); it[1] = 0xD8.toByte() }
+        shot = HubClient.Snapshot(jpeg, width = 504, height = 896)
+        val (c, hub) = active()
+        hub.send("""{"type":"snapshot","call_id":"$CALL","req_id":"n7","fresh":true}""")
+        assertEquals("snapshot:n7:true", next())
+        val frame = hub.nextJson()
+        assertEquals(setOf("type", "call_id", "req_id", "jpeg_b64", "w", "h"), frame.keys().asSequence().toSet())
+        assertEquals(CALL, frame.getString("call_id"))
+        val data = java.util.Base64.getDecoder().decode(frame.getString("jpeg_b64"))   // validate=True lato hub
+        assertEquals(0xFF.toByte(), data[0]); assertEquals(0xD8.toByte(), data[1])
+        assertTrue(frame.get("w") is Int && frame.get("h") is Int)
+        c.end()
+
+        val hubErrors = setOf("no_video", "paused", "timeout", "decode")
+        assertTrue(HubClient.FRAME_NO_VIDEO in hubErrors)
+        assertTrue(HubClient.FRAME_DECODE in hubErrors)
+
+        val fromOrch = HubLiveStart.Start(CALL, "p", "n", "", "", "", emptyList(), "127.0.0.1", 1,
+            origin = "tap", offerExtra = """{"origin":"tap","identified":true,"video":false,"device":"atom"}""",
+            device = HubLiveStart.DEVICE_GLASSES, video = true)
+        val offer = JSONObject(fromOrch.offerJson(command = true))
+        assertTrue(offer.getBoolean("video"))
+        assertEquals("glasses", offer.getString("device"))
+        val extra = offer.getJSONObject("offer_extra")
+        assertFalse(extra.has("video"))
+        assertFalse(extra.has("device"))
+        assertTrue(extra.getBoolean("command"))
     }
 
     @Test fun offer_carriesDeviceOnlyWhenSet() {
