@@ -323,4 +323,3 @@ def build_svc_app(hub: ShowHub, token: str) -> web.Application:
     app[TOKEN_KEY] = token
     app.router.add_post("/svc/show", svc_show)
     return app
-
