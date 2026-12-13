@@ -75,6 +75,10 @@ class GlassesCamera(private val session: GlassesSession, private val scope: Coro
     @Volatile private var holdFirstLogged = false
     @Volatile private var holdFrames = 0L
     @Volatile private var holdFps = 0
+    /** Stream aperto da [hold] (a 2 fps o al ripiego accettato), non a richiesta a 15 fps. */
+    @Volatile private var streamForHold = false
+    /** Foto nitida del tasto di cattura in corso: lo stream non va riaperto sotto di lei. */
+    @Volatile private var detailBusy = false
     /** Ultimo fotogramma non compresso dello stream (solo con l'hold) e quando è arrivato. */
     @Volatile private var latest: RawFrame? = null
     @Volatile private var latestAt = 0L
@@ -155,7 +159,9 @@ class GlassesCamera(private val session: GlassesSession, private val scope: Coro
      * Foto per lo `snapshot` dell'hub. Gira sul thread del HubClient e blocca al più
      * [CameraFrames.effectiveBudget] di [budgetMs] (`budget_ms` dell'hub, tetto
      * [SNAPSHOT_BUDGET_MS]). Fonte nell'ordine della 2.1: foto nitida del tasto di cattura, ultimo
-     * fotogramma della fotocamera pronta, stream. null = nessuna immagine (l'hub riceve `no_video`).
+     * fotogramma della fotocamera pronta, stream. null = fotocamera non usabile (l'hub riceve
+     * `no_video`); [HubClient.Snapshot.timedOut] = usabile ma nessun fotogramma entro il budget
+     * (l'hub riceve `timeout` e riprova una volta).
      */
     fun snapshot(@Suppress("UNUSED_PARAMETER") fresh: Boolean, budgetMs: Long? = null): HubClient.Snapshot? {
         unavailableReason()?.let {
@@ -196,9 +202,9 @@ class GlassesCamera(private val session: GlassesSession, private val scope: Coro
         val total = SystemClock.elapsedRealtime() - t0
         Log.i(CAM_TAG, "snapshot src=${src.wire} age_ms=$ageMs jpeg_ms=$jpegMs bytes=${shot?.jpeg?.size ?: 0} " +
             "total_ms=$total budget_ms=$budget")
-        Log.i(tag, "snapshot: " + (shot?.let { "${src.wire} ${it.width}x${it.height}, ${it.jpeg.size} B" } ?: "nessuna immagine") +
+        Log.i(tag, "snapshot: " + (shot?.let { "${src.wire} ${it.width}x${it.height}, ${it.jpeg.size} B" } ?: "nessuna immagine (timeout)") +
             " in $total ms")
-        return shot
+        return shot ?: HubClient.Snapshot.timedOut()
     }
 
     /**
@@ -219,7 +225,17 @@ class GlassesCamera(private val session: GlassesSession, private val scope: Coro
             holdFrames = 0
             coolJob?.cancel(); coolJob = null
         }
-        val opened = mutex.withLock { stream ?: openStream(CameraFrames.HOLD_FPS) }
+        val opened = mutex.withLock {
+            val s = stream
+            // Stream aperto a richiesta (15 fps, la foto nitida del tasto che avvia la live): a foto
+            // finita si riapre a 2 fps, altrimenti batteria e calore restano quelli dei 15 fps
+            if (s != null && !streamForHold && !detailBusy) {
+                closeStream("fotocamera pronta: riapro a ${CameraFrames.HOLD_FPS.first()} fps")
+                openStream(CameraFrames.HOLD_FPS, forHold = true)
+            } else {
+                s ?: openStream(CameraFrames.HOLD_FPS, forHold = true)
+            }
+        }
         if (holdReason == null) {
             // release arrivato durante l'apertura
             mutex.withLock { closeStream("hold annullato") }
@@ -251,6 +267,19 @@ class GlassesCamera(private val session: GlassesSession, private val scope: Coro
      */
     suspend fun detailPhoto(): Boolean {
         if (!available()) return false
+        detailBusy = true
+        try {
+            return takeDetail()
+        } finally {
+            detailBusy = false
+            // L'hold arrivato durante la foto ha tenuto lo stream a 15 fps: ora si riapre a 2
+            if (holdReason != null && stream != null && !streamForHold) {
+                holdReason?.let { r -> scope.launch { hold(r, holdCall) } }
+            }
+        }
+    }
+
+    private suspend fun takeDetail(): Boolean {
         val t0 = SystemClock.elapsedRealtime()
         val s = ensureStream() ?: return false
         val photo = withTimeoutOrNull(PHOTO_TIMEOUT_MS) {
@@ -285,7 +314,8 @@ class GlassesCamera(private val session: GlassesSession, private val scope: Coro
     /** Chiude lo stream (fine della live, service staccato). Idempotente. */
     fun stop() {
         if (holdReason != null) release(CameraHold.REASON_LIVE_END)
-        scope.launch { mutex.withLock { closeStream("stop") } }
+        // Un hold nuovo (live partita subito dopo) tiene il suo stream
+        scope.launch { mutex.withLock { if (holdReason == null) closeStream("stop") } }
         detail = null
     }
 
@@ -322,7 +352,7 @@ class GlassesCamera(private val session: GlassesSession, private val scope: Coro
 
     /** Stream aperto e con almeno un fotogramma arrivato; null = non apribile. */
     private suspend fun ensureStream(): Stream? {
-        val opened = mutex.withLock { stream ?: openStream(listOf(FRAME_RATE)) } ?: return null
+        val opened = mutex.withLock { stream ?: openStream(listOf(FRAME_RATE), forHold = false) } ?: return null
         val first = firstFrame
         if (first != null && withTimeoutOrNull(FIRST_FRAME_TIMEOUT_MS) { first.await() } == null) {
             Log.w(tag, "nessun fotogramma entro $FIRST_FRAME_TIMEOUT_MS ms: chiudo lo stream")
@@ -333,9 +363,12 @@ class GlassesCamera(private val session: GlassesSession, private val scope: Coro
     }
 
     /** Sotto [mutex]. [rates] = fotogrammi al secondo da provare in ordine (vale il primo accettato). */
-    private suspend fun openStream(rates: List<Int>): Stream? {
+    private suspend fun openStream(rates: List<Int>, forHold: Boolean): Stream? {
         for (fps in rates) {
-            openStreamAt(fps)?.let { return it }
+            openStreamAt(fps)?.let {
+                streamForHold = forHold
+                return it
+            }
             if (rates.size > 1) Log.w(tag, "stream a $fps fps non aperto" + if (fps != rates.last()) ": riprovo" else "")
         }
         return null
@@ -393,14 +426,16 @@ class GlassesCamera(private val session: GlassesSession, private val scope: Coro
                         Log.i(tag, "primo fotogramma ${f.width}x${f.height} in ${SystemClock.elapsedRealtime() - t0} ms")
                         first.complete(Unit)
                     }
-                    if (holdReason != null && !f.isCompressed) {
-                        // Fotocamera pronta: copia dell'ultimo fotogramma (a 2 fps circa 1,4 MB/s), JPEG solo a richiesta
+                    val now = SystemClock.elapsedRealtime()
+                    if (holdReason != null && !f.isCompressed) holdFrames++
+                    if (holdReason != null && !f.isCompressed && now - latestAt >= LATEST_COPY_MIN_MS) {
+                        // Fotocamera pronta: copia dell'ultimo fotogramma al più ogni LATEST_COPY_MIN_MS
+                        // (a 2 fps circa 1,4 MB/s; a 15 fps sarebbero 10 MB/s), JPEG solo a richiesta
                         val b = f.buffer.duplicate()
                         val bytes = ByteArray(b.remaining())
                         b.get(bytes)
                         latest = RawFrame(bytes, f.width, f.height)
-                        latestAt = SystemClock.elapsedRealtime()
-                        holdFrames++
+                        latestAt = now
                         if (!holdFirstLogged) {
                             holdFirstLogged = true
                             Log.i(CAM_TAG, "first_frame ms=${latestAt - holdStartAt}")
@@ -539,5 +574,7 @@ class GlassesCamera(private val session: GlassesSession, private val scope: Coro
         const val JPEG_QUALITY = 85
         /** Rilettura del permesso prima dell'offer, se non è mai stato letto. */
         const val PERMISSION_READ_MS = 500L
+        /** Copia di `latest` al più ogni tanto (sotto [CameraFrames.LATEST_MAX_AGE_MS]). */
+        const val LATEST_COPY_MIN_MS = 450L
     }
 }

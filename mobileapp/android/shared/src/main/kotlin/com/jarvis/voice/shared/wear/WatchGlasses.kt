@@ -23,8 +23,13 @@ object WatchGlasses {
     const val REASON_MIC_DENIED = "mic_denied"
     const val REASON_NO_GLASSES_APP = "no_glasses_app"
 
-    /** Attesa dell'esito sull'orologio. */
-    const val ACK_TIMEOUT_MS = 4_000L
+    /**
+     * Attesa dell'esito sull'orologio: più di [CMD_TTL_MS], perché il percorso WAKE (fino a 2,5 s
+     * di attesa più l'avvio del service) e il Data Layer nei due sensi si sommano, e `exp` parte
+     * dalla ricezione sul telefono (review 13/12: con 4 s l'orologio diceva "Telefono non
+     * raggiungibile" a comando partito).
+     */
+    const val ACK_TIMEOUT_MS = 8_000L
     /** Validità del comando sul telefono (come `exp` del telecomando). */
     const val CMD_TTL_MS = 4_000L
 

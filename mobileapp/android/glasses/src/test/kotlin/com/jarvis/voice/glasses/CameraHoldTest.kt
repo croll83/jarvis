@@ -89,7 +89,10 @@ class CameraHoldTest {
 
     @Test fun streamError_oneRetryAfter30s_thenBlocked() {
         h.onStreamError("PEAK_POWER_LIMIT")
-        assertEquals(video(false, false, "error"), h.evaluate(live).video)
+        // hold rilasciato, ma per l'hub la fotocamera resta accesa: lo snapshot la apre a richiesta
+        // (un on:false toglieva guarda a tutta la live, review 13/12)
+        assertEquals(video(true, false), h.evaluate(live).video)
+        assertEquals("error", h.evaluate(live).release)
         now += CameraHold.ERROR_RETRY_MS - 1
         assertFalse(h.evaluate(live).hold)
         now += 1
@@ -98,11 +101,16 @@ class CameraHoldTest {
         h.onStreamError(CameraHold.OPEN_FAILED)
         now += 10 * CameraHold.ERROR_RETRY_MS
         assertEquals("error", h.evaluate(live).release)
+        assertEquals(video(true, false), h.evaluate(live).video)
     }
 
     @Test fun prefOffDuringLive_userOff_prefOffFromStart_onDemand() {
         assertTrue(h.evaluate(live).hold)
-        assertEquals(video(false, false, "user_off"), h.evaluate(live.copy(prefOn = false)).video)
+        // spenta durante la live: hold rilasciato, foto a richiesta, per l'hub accesa
+        val off = h.evaluate(live.copy(prefOn = false))
+        assertEquals(CameraHold.REASON_USER_OFF, off.release)
+        assertFalse(off.hold)
+        assertEquals(video(true, false), off.video)
         // dall'inizio spenta: fotocamera a richiesta (0.6.3), all'hub resta accesa
         val fresh = CameraHold { now }
         val d = fresh.evaluate(live.copy(prefOn = false))

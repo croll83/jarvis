@@ -156,6 +156,12 @@ class JarvisController(
      */
     @Volatile var livePeerTools: List<String> = emptyList()
     @Volatile var liveCaps: List<String> = emptyList()
+    /**
+     * Strumenti della lente da offrire in questa live: false = `peer_tools` non mandati (preferenza
+     * "Contenuti di Jarvis sulla lente" spenta), così Gemini non li vede invece di sentirsi
+     * rispondere `disabled` a ogni chiamata.
+     */
+    @Volatile var livePeerToolsEnabled: () -> Boolean = { true }
     /** Strumento della lente chiamato dall'hub (thread suo, può bloccare); null = `disabled`. */
     @Volatile var toolHandler: ((reqId: String, name: String, args: JSONObject) -> HubClient.ToolOutcome)? = null
     /** Conferme a tocco dell'hub (thread di lettura dell'hub: solo cose brevi); null = ignorate. */
@@ -649,7 +655,8 @@ class JarvisController(
         var offerSpec = if (relayMode) spec.copy(vad = HubLiveStart.SPEAKER_NEAR_MIC_VAD) else spec
         liveVadOverride?.let { offerSpec = offerSpec.copy(vad = it) }
         if (liveDevice.isNotEmpty()) offerSpec = offerSpec.copy(device = liveDevice)
-        if (livePeerTools.isNotEmpty() || liveCaps.isNotEmpty()) offerSpec = offerSpec.copy(peerTools = livePeerTools, caps = liveCaps)
+        val peerTools = if (livePeerToolsEnabled()) livePeerTools else emptyList()
+        if (peerTools.isNotEmpty() || liveCaps.isNotEmpty()) offerSpec = offerSpec.copy(peerTools = peerTools, caps = liveCaps)
         // `video` deciso sul thread dell'hub subito prima dell'offer, non qui (thread di lettura
         // della WebSocket dell'orchestrator): [liveVideo] può bloccare per rileggere il permesso.
         val baseSpec = offerSpec
@@ -1162,7 +1169,7 @@ class JarvisController(
     /**
      * Riga del transcript dell'hub. Senza `captions_phrase` presa: subito in [liveLine], come
      * prima. Con la capacità le frasi del modello vanno in coda e [liveLine] passa alla successiva
-     * al più ogni [phraseMinMs]; una riga del chiamante svuota la coda e passa subito.
+     * al più ogni [phraseMinMs]; una riga del chiamante passa subito, senza togliere le frasi in coda.
      */
     private fun onLiveTranscript(role: String, text: String) {
         if (!phraseMode) {
@@ -1173,11 +1180,16 @@ class JarvisController(
             val now = System.currentTimeMillis()
             val line = LiveLine(role, text)
             if (line.fromUser) {
-                phrases.clear()
-                phraseJob?.cancel(); phraseJob = null
+                // Passa davanti, ma le frasi del modello ancora in coda restano: la trascrizione del
+                // chiamante arriva spesso in ritardo, a risposta già partita (review 13/12). La coda
+                // la svuotano solo il barge-in (onClear) e la fine della live.
                 liveTurn++
                 _liveLine.value = line.copy(turn = liveTurn)
                 phraseShownAt = now
+                if (phrases.isNotEmpty()) {
+                    phraseJob?.cancel(); phraseJob = null
+                    pumpPhrasesLocked()
+                }
                 return
             }
             phrases.addLast(line.copy(turn = liveTurn))

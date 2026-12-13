@@ -61,6 +61,19 @@ class LensContentTest {
         bad("""{"v":1,"kind":"video","title":"t","body":"x"}""")
         // caratteri di controllo: solo l'a capo
         bad("""{"v":1,"kind":"card","title":"t","body":"a\tb"}""")
+        // code point come Python: 60 emoji (120 unità UTF-16) sono un titolo valido
+        val emoji = "\uD83C\uDF55".repeat(60)
+        ok("""{"v":1,"kind":"card","title":"$emoji","body":"x"}""")
+        bad("""{"v":1,"kind":"card","title":"$emoji a","body":"x"}""")
+    }
+
+    @Test fun takeCodePoints_neverSplitsASurrogatePair() {
+        with(LensContent.Companion) {
+            val s = "ab\uD83C\uDF55cd"
+            assertEquals("ab\uD83C\uDF55", s.takeCodePoints(3))
+            assertEquals(5, s.codePointLength())
+            assertEquals(s, s.takeCodePoints(10))
+        }
     }
 
     @Test fun icons_andUnknownKeys() {

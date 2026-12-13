@@ -24,14 +24,17 @@ class LensShowDispatcher(
         fun enabled(): Boolean
         fun fetch(id: String): RemoteApi.ShowFetch
         fun glasses(): GlassesView
-        /** Card sulla lente (sessione aperta se serve); true = mostrata. */
-        fun show(content: LensContent, id: String): Boolean
+        /** Card sulla lente (sessione aperta se serve), attesa al più [waitMs]; true = mostrata. */
+        fun show(content: LensContent, id: String, waitMs: Long): Boolean
         fun ack(ack: ShowAck)
     }
 
-    /** [receivedAt] = arrivo del messaggio FCM (millisecondi epoch), per `lat_ms`. */
-    fun run(id: String, receivedAt: Long): ShowAck {
-        val ack = decide(id, receivedAt)
+    /**
+     * [receivedAt] = arrivo del messaggio FCM (millisecondi epoch), per `lat_ms` e per l'attesa
+     * della lente; [meta] = priorità e ritardo di FCM, che vanno nell'ack (prove F8 e F9).
+     */
+    fun run(id: String, receivedAt: Long, meta: PushMeta? = null): ShowAck {
+        val ack = decide(id, receivedAt).with(meta)
         Log.i(TAG, "contenuto $id: " + if (ack.ok) "sulla lente in ${ack.latMs} ms" else ack.reason)
         env.ack(ack)
         return ack
@@ -62,11 +65,23 @@ class LensShowDispatcher(
             // "indossati" sconosciuto: si prova lo stesso
             g.worn == false -> return ShowAck.fail(id, ShowAck.NOT_WORN)
         }
-        if (!env.show(content, id)) return ShowAck.fail(id, ShowAck.LENS_FAILED)
+        if (!env.show(content, id, lensWaitMs(receivedAt))) return ShowAck.fail(id, ShowAck.LENS_FAILED)
         return ShowAck.shown(id, clock() - receivedAt)
     }
 
-    private companion object {
-        const val TAG = "LensShow"
+    /**
+     * Attesa della lente: fino a [SHOW_DEADLINE_MS] dalla ricezione FCM, almeno [MIN_WAIT_MS].
+     * Da freddo (processo nato da FCM, init del DAT, link, sessione 0,8-3,5 s, scaricamento) 6 s
+     * fissi dopo lo scaricamento non bastavano (review 13/12). Dopo la scadenza la card non compare
+     * più: glasses-remote smette di aspettare a 12 s dall'invio e Hermes ripiega su Telegram, un
+     * contenuto mostrato dopo sarebbe un doppione.
+     */
+    fun lensWaitMs(receivedAt: Long): Long = (receivedAt + SHOW_DEADLINE_MS - clock()).coerceAtLeast(MIN_WAIT_MS)
+
+    companion object {
+        private const val TAG = "LensShow"
+        /** Card sulla lente entro tanto dalla ricezione FCM (glasses-remote aspetta l'ack 12 s dall'invio). */
+        const val SHOW_DEADLINE_MS = 10_000L
+        const val MIN_WAIT_MS = 2_000L
     }
 }

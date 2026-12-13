@@ -121,6 +121,8 @@ object RemoteControl {
     private const val LENS_ONLY_GRACE_MS = 1_000L
     private const val EXTRA_SHOW_ID = "lens_show_id"
     private const val EXTRA_SHOW_AT = "lens_show_at"
+    private const val EXTRA_SHOW_PRIO = "lens_show_prio"
+    private const val EXTRA_SHOW_LAT = "lens_show_lat"
 
     private lateinit var appCtx: Context
     private val prefs: GlassesPrefs by lazy { GlassesPrefs(appCtx) }
@@ -161,7 +163,7 @@ object RemoteControl {
     /** Contenuti per la lente in lavorazione (scaricamento, apertura): il service non va fermato. */
     private val _lensShowBusy = MutableStateFlow(0)
     /** Contenuti passati al foreground service che sta nascendo: se muore prima, ack `fgs_denied`. */
-    private val pendingShows = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val pendingShows = java.util.concurrent.ConcurrentHashMap<String, PushMeta>()
     /** Il service è nato da un contenuto per la lente: finito quello, si ferma subito. */
     @Volatile private var lensOnlyStart = false
 
@@ -454,7 +456,8 @@ object RemoteControl {
         if (!::appCtx.isInitialized) return
         // Service morto prima di prendere i contenuti (startForeground rifiutato): l'esito si sa subito
         for (id in pendingShows.keys.toList()) {
-            if (pendingShows.remove(id) != null) io.launch { note(api.ackShow(ShowAck.fail(id, ShowAck.FGS_DENIED)), "ack del contenuto") }
+            val meta = pendingShows.remove(id) ?: continue
+            io.launch { note(api.ackShow(ShowAck.fail(id, ShowAck.FGS_DENIED).with(meta)), "ack del contenuto") }
         }
         _lensShowBusy.value = 0
         if (prefs.remoteToken.isNotBlank()) {
@@ -565,27 +568,29 @@ object RemoteControl {
         Log.i(TAG, "contenuto per la lente ${m.id}: prio ${meta.prio}, ${meta.latMs} ms da FCM")
         // prefs di RemoteControl: da freddo (processo nato per FCM) GlassesLink non è inizializzato
         if (!prefs.lensFromJarvis) {
-            ackShowFromPush(ShowAck.fail(m.id, ShowAck.DISABLED))
+            ackShowFromPush(ShowAck.fail(m.id, ShowAck.DISABLED).with(meta))
             return
         }
         _lensShowBusy.update { it + 1 }
         if (GlassesLink.attached.value) {
-            io.launch { runShow(m.id, receivedAt) }
+            io.launch { runShow(m.id, receivedAt, meta) }
             return
         }
         val i = Intent(appCtx, JarvisForegroundService::class.java)
             .setAction(JarvisForegroundService.ACTION_LENS_SHOW)
             .putExtra(EXTRA_SHOW_ID, m.id)
             .putExtra(EXTRA_SHOW_AT, receivedAt)
+            .putExtra(EXTRA_SHOW_PRIO, meta.prio)
+        meta.latMs?.let { i.putExtra(EXTRA_SHOW_LAT, it) }
         try {
-            pendingShows[m.id] = receivedAt
+            pendingShows[m.id] = meta
             ContextCompat.startForegroundService(appCtx, i)
         } catch (e: RuntimeException) {
             pendingShows.remove(m.id)
             // ForegroundServiceStartNotAllowedException (IllegalStateException) o SecurityException
             Log.w(TAG, "contenuto ${m.id}: foreground service non avviato: ${e.javaClass.simpleName} ${e.message}")
             _lensShowBusy.update { (it - 1).coerceAtLeast(0) }
-            ackShowFromPush(ShowAck.fail(m.id, ShowAck.FGS_DENIED))
+            ackShowFromPush(ShowAck.fail(m.id, ShowAck.FGS_DENIED).with(meta))
         }
     }
 
@@ -598,12 +603,15 @@ object RemoteControl {
         }
         pendingShows.remove(id)
         val at = intent.getLongExtra(EXTRA_SHOW_AT, System.currentTimeMillis())
-        io.launch { runShow(id, at) }
+        val meta = intent.getStringExtra(EXTRA_SHOW_PRIO)?.let {
+            PushMeta(it, if (intent.hasExtra(EXTRA_SHOW_LAT)) intent.getLongExtra(EXTRA_SHOW_LAT, 0L) else null)
+        }
+        io.launch { runShow(id, at, meta) }
     }
 
-    private fun runShow(id: String, receivedAt: Long) {
+    private fun runShow(id: String, receivedAt: Long, meta: PushMeta?) {
         try {
-            showDispatcher.run(id, receivedAt)
+            showDispatcher.run(id, receivedAt, meta)
         } finally {
             _lensShowBusy.update { (it - 1).coerceAtLeast(0) }
         }
@@ -634,7 +642,7 @@ object RemoteControl {
                 worn = g?.worn,
             )
         }
-        override fun show(content: LensContent, id: String) = GlassesLink.pushContent(content, id)
+        override fun show(content: LensContent, id: String, waitMs: Long) = GlassesLink.pushContent(content, id, waitMs)
         override fun ack(ack: ShowAck) = note(api.ackShow(ack), "ack del contenuto")
     }
 

@@ -12,6 +12,7 @@ import com.jarvis.voice.glasses.ConfirmFocus
 import com.jarvis.voice.glasses.GlassesCamera
 import com.jarvis.voice.glasses.GlassesControls
 import com.jarvis.voice.glasses.GlassesInput
+import com.jarvis.voice.glasses.GlassesLinkState
 import com.jarvis.voice.glasses.GlassesSdk
 import com.jarvis.voice.glasses.GlassesSession
 import com.jarvis.voice.glasses.InputsStatus
@@ -127,6 +128,7 @@ object GlassesLink {
             it.liveVadOverride = HubLiveStart.SPEAKER_NEAR_MIC_VAD
             // Fasi 3 e 4: strumenti della lente e capacità, solo nomi (gli schemi sono dell'hub)
             it.livePeerTools = HubClient.LENS_PEER_TOOLS
+            it.livePeerToolsEnabled = { prefs.lensFromJarvis }
             it.liveCaps = HubClient.LENS_CAPS
         }
     }
@@ -266,8 +268,11 @@ object GlassesLink {
     private const val TAP_FROM_CARD = -1L
     /** Risposta a uno strumento della lente: la card deve essere sulla lente entro tanto (l'hub aspetta 5 s). */
     private const val TOOL_SHOW_WAIT_MS = 4_000L
-    /** D: apertura della sessione (0,8-3,5 s) e card; glasses-remote aspetta l'ack 8 s. */
-    const val LENS_SHOW_WAIT_MS = 6_000L
+    /**
+     * D: apertura della sessione (0,8-3,5 s) e card, quando il chiamante non ha una scadenza sua
+     * (LensShowDispatcher la calcola dalla ricezione FCM; glasses-remote aspetta l'ack 12 s).
+     */
+    const val LENS_SHOW_WAIT_MS = 8_000L
     /** Tra due tentativi di aprire la fotocamera pronta. */
     private const val HOLD_RETRY_MS = 5_000L
     private const val HEALTH_TICK_MS = 1_000L
@@ -277,6 +282,8 @@ object GlassesLink {
     const val OUT_SHOWN = "mostrata sulla lente"
     const val OUT_SHOWN_CHOOSE = "mostrata sulla lente: la scelta arriverà come nota"
     const val OUT_CLEAR = "lente libera"
+    const val OUT_CLEAR_OTHER = "tolto quello che avevi mostrato; resta un contenuto mandato da Hermes"
+    private const val NOT_SENT_ALERT_MS = 3_000L
 
     /** Sveglia il pilota della lente (card nuova, stato della sessione, scadenza): conflated. */
     private val lensKick = Channel<Unit>(Channel.CONFLATED)
@@ -636,8 +643,11 @@ object GlassesLink {
         showNotice("Scatto la foto...", NOTICE_MS * 3)
         scope.launch {
             val ok = camera.detailPhoto()
+            // In pausa (muto o sessione in pausa) l'hub direbbe a Gemini solo "in pausa": niente look
+            val paused = appMuted.value || session.pausedWithoutLens.value
             when {
                 !ok -> showNotice(GlassesControls.NO_CAMERA_NOTICE)
+                paused -> showNotice("Foto pronta: riattiva con un tocco e chiedimi cosa vedi")
                 controller.sendLook() -> showNotice("Foto a Jarvis: guardo")
                 else -> showNotice("Foto pronta: chiedimi cosa vedi")
             }
@@ -927,7 +937,8 @@ object GlassesLink {
                 while (true) {
                     delay(HEALTH_TICK_MS)
                     if (!c.liveHub.value) continue
-                    runHealth(LiveGlassesHealth.Event.Tick)
+                    val g = GlassesSdk.firstGlasses()
+                    runHealth(LiveGlassesHealth.Event.Tick(g?.hingeOpen, g?.link))
                     if (++n % CAMERA_TICKS == 0) cameraKick.trySend(Unit)
                 }
             },
@@ -982,9 +993,18 @@ object GlassesLink {
         holdTryAt = now
         val ok = camera.hold("live", c.liveCallId ?: "")
         if (!ok && c.liveHub.value) {
-            Log.w(TAG, "fotocamera pronta non aperta: nuovo tentativo tra ${CameraHold.ERROR_RETRY_MS / 1000} s")
-            cameraHold.onStreamError(CameraHold.OPEN_FAILED)
-            cameraKick.trySend(Unit)
+            // Errore della fotocamera solo con la sessione aperta e gli occhiali collegati: senza
+            // sessione (link perso un attimo, sessione in apertura) si riprova tra HOLD_RETRY_MS
+            // senza bruciare l'unico nuovo tentativo di CameraHold (review 13/12)
+            val after = session.status.value
+            val linked = GlassesSdk.firstGlasses()?.link == GlassesLinkState.CONNECTED
+            if (linked && (after == GlassesSession.Status.READY || after == GlassesSession.Status.LENS_OFF)) {
+                Log.w(TAG, "fotocamera pronta non aperta: nuovo tentativo tra ${CameraHold.ERROR_RETRY_MS / 1000} s")
+                cameraHold.onStreamError(CameraHold.OPEN_FAILED)
+                cameraKick.trySend(Unit)
+            } else {
+                Log.i(TAG, "fotocamera pronta non aperta (sessione $after, collegati=$linked): riprovo tra ${HOLD_RETRY_MS / 1000} s")
+            }
         }
     }
 
@@ -1031,7 +1051,8 @@ object GlassesLink {
         when (tool) {
             LensContent.Tool.Clear -> {
                 if (content?.fromTool == true) clearContent("glasses_clear")
-                return HubClient.ToolOutcome.ok(OUT_CLEAR)
+                // Un contenuto di Hermes (D) non è del modello e resta: la lente non è libera
+                return HubClient.ToolOutcome.ok(if (content != null) OUT_CLEAR_OTHER else OUT_CLEAR)
             }
             is LensContent.Tool.Card -> {
                 card = LensContent(LensContent.Kind.CARD, tool.title, tool.text, icon = tool.icon).toCard(reqId)
@@ -1149,9 +1170,14 @@ object GlassesLink {
 
     private fun replyConfirm(yes: Boolean, inputSource: String?) {
         val c = confirm ?: return
-        confirm = null
         val sent = controller.sendConfirmReply(c.id, if (yes) "yes" else "no", ConfirmFocus.sourceOf(inputSource))
         Log.i(TAG, "conferma ${c.id}: ${if (yes) "Conferma" else "Annulla"} dalla lente" + if (sent) "" else " (non inviata)")
+        if (!sent) {
+            // Sessione chiusa o coda piena: la card resta (vale ancora il sì a voce), niente "Confermato"
+            showAlert("Non inviato", "Rispondi a voce: sì o no.", NOT_SENT_ALERT_MS)
+            return
+        }
+        if (confirm === c) confirm = null
         lensKick.trySend(Unit)
         showNotice(if (yes) "Confermato" else "Annullato")
     }

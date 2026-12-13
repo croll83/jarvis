@@ -105,7 +105,17 @@ class HubClient(
      * Foto per la risposta a `snapshot`: JPEG (ben sotto [HubIpc.MAX_FRAME] dopo il base64). [src]
      * = da dove viene (`latest`, `stream`, `detail`), vuoto = non mandato.
      */
-    class Snapshot(val jpeg: ByteArray, val width: Int = 0, val height: Int = 0, val ageMs: Long = 0, val src: String = "")
+    class Snapshot(val jpeg: ByteArray, val width: Int = 0, val height: Int = 0, val ageMs: Long = 0, val src: String = "",
+                   /** Senza immagine: codice di `frame.error` (oggi solo [FRAME_TIMEOUT]); vuoto con l'immagine. */
+                   val error: String = "") {
+        companion object {
+            /**
+             * Fotocamera usabile ma nessun fotogramma entro il budget: l'hub riceve `timeout` e fa
+             * il secondo tentativo (con `no_video` non lo farebbe: review 13/12).
+             */
+            fun timedOut(): Snapshot = Snapshot(ByteArray(0), error = FRAME_TIMEOUT)
+        }
+    }
 
     /** Esito di un `tool_call`: [output] (testo fisso per Gemini) oppure [error] (`no_lens`, `bad_args`, `disabled`). */
     class ToolOutcome private constructor(val output: String?, val error: String?) {
@@ -347,7 +357,8 @@ class HubClient(
         val shot = runCatching { listener.onSnapshot(reqId, fresh, budgetMs) }.getOrNull()
         val o = JSONObject().put("type", "frame").put("call_id", callId).put("req_id", reqId)
         if (shot == null || shot.jpeg.isEmpty()) {
-            o.put("error", FRAME_NO_VIDEO)
+            // null = nessuna fotocamera (no_video); vuoto con error = fotocamera lenta (timeout)
+            o.put("error", if (shot?.error == FRAME_TIMEOUT) FRAME_TIMEOUT else FRAME_NO_VIDEO)
         } else if (shot.jpeg.size > MAX_SNAPSHOT_BYTES) {
             // Frame oltre il MAX_FRAME dell'hub = connessione chiusa, e la chiamata con lei
             o.put("error", FRAME_DECODE)
@@ -403,6 +414,7 @@ class HubClient(
 
         /** Codici d'errore di `frame` che l'hub conosce (channels/orchestrator.py FRAME_ERROR_CODES). */
         const val FRAME_NO_VIDEO = "no_video"
+        const val FRAME_TIMEOUT = "timeout"
         const val FRAME_DECODE = "decode"
         /** JPEG massimo: in base64 cresce di 4/3 e il frame JSON deve restare sotto 1 MiB. */
         const val MAX_SNAPSHOT_BYTES = 700_000

@@ -268,6 +268,20 @@ class HubClientTest {
         c.end()
     }
 
+    @Test fun snapshotTimedOut_answersTimeout_soTheHubRetries() {
+        // Fotocamera usabile ma nessun fotogramma entro budget_ms: `timeout`, non `no_video`
+        // (l'hub riprova solo dopo timeout o decode, review 13/12)
+        shot = HubClient.Snapshot.timedOut()
+        val (c, hub) = active()
+        hub.send("""{"type":"snapshot","call_id":"$CALL","req_id":"n9","fresh":true,"budget_ms":9000}""")
+        next()
+        val frame = hub.nextJson()
+        assertEquals(HubClient.FRAME_TIMEOUT, frame.getString("error"))
+        assertEquals("timeout", HubClient.FRAME_TIMEOUT)
+        assertTrue(!frame.has("jpeg_b64"))
+        c.end()
+    }
+
     @Test fun snapshotWithCamera_answersJpegBase64() {
         val jpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 1, 2, 3, 0xFF.toByte(), 0xD9.toByte())
         shot = HubClient.Snapshot(jpeg, width = 360, height = 640, ageMs = 120)
@@ -335,6 +349,7 @@ class HubClientTest {
         val hubErrors = setOf("no_video", "paused", "timeout", "decode")
         assertTrue(HubClient.FRAME_NO_VIDEO in hubErrors)
         assertTrue(HubClient.FRAME_DECODE in hubErrors)
+        assertTrue(HubClient.FRAME_TIMEOUT in hubErrors)
 
         val fromOrch = HubLiveStart.Start(CALL, "p", "n", "", "", "", emptyList(), "127.0.0.1", 1,
             origin = "tap", offerExtra = """{"origin":"tap","identified":true,"video":false,"device":"atom"}""",

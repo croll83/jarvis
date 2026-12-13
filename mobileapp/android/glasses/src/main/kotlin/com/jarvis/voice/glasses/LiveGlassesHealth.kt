@@ -8,7 +8,7 @@ package com.jarvis.voice.glasses
  *
  * | Evento | Azione |
  * | cerniera chiusa (o HINGE_CLOSED) | timer di [FOLD_END_LIVE_MS] |
- * | cerniera riaperta prima | timer annullato (sessione e audio si riagganciano da soli) |
+ * | cerniera riaperta prima (evento, o Tick con cerniera aperta e link collegato) | timer annullato (sessione e audio si riagganciano da soli) |
  * | timer scaduto | fine della live |
  * | link perso a cerniera aperta per [LINK_WARNING_MS] | avviso sul telefono, la live continua |
  * | thermal da SEVERE in su o THERMAL_HOT | avviso sulla lente per [ALERT_MS] (una volta per episodio) |
@@ -23,7 +23,14 @@ class LiveGlassesHealth {
         data class SessionError(val name: String) : Event()
         /** Errore dello stream della fotocamera (nome di StreamError). */
         data class StreamError(val name: String) : Event()
-        object Tick : Event() { override fun toString() = "Tick" }
+        /**
+         * Passare del tempo, con lo stato attuale degli occhiali: [GlassesSdk.devices] è uno
+         * StateFlow e non riemette metadati uguali, quindi una cerniera riaperta dopo un
+         * `HINGE_CLOSED` dello stream si vede solo qui.
+         */
+        data class Tick(val hingeOpen: Boolean? = null, val link: GlassesLinkState? = null) : Event() {
+            override fun toString() = "Tick"
+        }
     }
 
     sealed class Action {
@@ -59,7 +66,7 @@ class LiveGlassesHealth {
             }
             emptyList()
         }
-        Event.Tick -> tick(now)
+        is Event.Tick -> tick(e, now)
     }
 
     /** Fine della live: tutto azzerato (e l'avviso del telefono tolto, se c'era). */
@@ -117,8 +124,16 @@ class LiveGlassesHealth {
         return listOf(Action.LensAlert(THERMAL_ALERT, ALERT_MS))
     }
 
-    private fun tick(now: Long): List<Action> {
+    private fun tick(e: Event.Tick, now: Long): List<Action> {
         val out = mutableListOf<Action>()
+        // Occhiali collegati con la cerniera aperta da almeno HINGE_STALE_MS dopo la piega: la piega
+        // è finita anche senza un evento nuovo (gli occhiali piegati di solito perdono il link)
+        foldAt?.let {
+            if (e.hingeOpen == true && e.link == GlassesLinkState.CONNECTED && now - it >= HINGE_STALE_MS) {
+                foldAt = null
+                out += Action.FoldCancelled
+            }
+        }
         foldAt?.let {
             if (now - it >= FOLD_END_LIVE_MS) {
                 foldAt = null
@@ -141,6 +156,8 @@ class LiveGlassesHealth {
     }
 
     companion object {
+        /** Dopo una piega, cerniera aperta e link collegato a un Tick almeno tanto dopo: piega finita. */
+        const val HINGE_STALE_MS = 3_000L
         /** Cerniera chiusa per tanto durante la live: la live finisce. */
         const val FOLD_END_LIVE_MS = 20_000L
         /** Link perso (cerniera aperta) per tanto: avviso sul telefono. */
