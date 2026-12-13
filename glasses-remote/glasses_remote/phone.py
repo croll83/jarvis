@@ -31,6 +31,7 @@ from . import fcm
 from .auth import Alerts, b64u, tokens_equal
 from .fcm import FcmSender
 from .pairing import Pairing
+from .show import clean_show_ack
 from .store import PhoneStore, Store
 
 log = logging.getLogger("glasses_remote.phone")
@@ -103,6 +104,8 @@ class PhoneHub:
         self._acks: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._tests: dict[str, int] = {}  # id della prova -> ms di invio
         self._bg: set[asyncio.Task[Any]] = set()
+        # "mostra sugli occhiali" (show.py): lo imposta Remote, None nei test che non lo usano
+        self.shows: Any = None
 
     # ---- stato -------------------------------------------------------------
     @property
@@ -397,8 +400,36 @@ class PhoneHub:
         log.info("telefono: prova del telecomando, invio %s", "riuscito" if res["ok"] else res["err"])
         return web.json_response(res)
 
+    async def h_show_get(self, request: web.Request) -> web.Response:
+        sid = request.match_info["sid"]
+        content = (self.shows.get(sid) if self.shows is not None and RE_ID.match(sid)
+                   else None)
+        if content is None:
+            log.info("telefono: contenuto della lente già scaduto o consegnato")
+            return web.json_response({"err": "gone"}, status=404)
+        return web.json_response({"id": sid, "content": content})
+
+    async def h_show_ack(self, request: web.Request) -> web.Response:
+        m = await self._json(request)
+        sid = m.get("id")
+        prio = m.get("prio") if m.get("prio") in PRIORITIES else "?"
+        if not isinstance(sid, str) or not RE_ID.match(sid) or self.shows is None:
+            log.info("telefono: ack della lente senza id valido")
+            return web.json_response({"ok": True})
+        ok, result, reason, lat = clean_show_ack(m)
+        waited = self.shows.ack(sid, ok, result, reason, lat)
+        log.info("telefono: ack della lente %s %s prio=%s lat_ms=%s%s",
+                 "ok" if ok else "ko", result or reason, prio, lat,
+                 "" if waited else " (nessuno in attesa)")
+        if prio == "normal":
+            log.warning("telefono: contenuto della lente consegnato con priorità normale "
+                        "(declassato da FCM)")
+        return web.json_response({"ok": True})
+
     def add_routes(self, app: web.Application) -> None:
         r = app.router
+        r.add_get("/phone/show/{sid}", self.h_show_get, allow_head=False)
+        r.add_post("/phone/show/ack", self.h_show_ack)
         r.add_post("/phone/fcm-token", self.h_fcm_token)
         r.add_post("/phone/ack", self.h_ack)
         r.add_post("/phone/state", self.h_state)

@@ -62,6 +62,17 @@
     "n": "3",
     "sig": "KYMZRYVBP_zJ79_2dtMHC_84EjJNF_0S1MMxkPRaEFk"
    }
+  },
+  {
+   "a": "",
+   "canonical": "jrp1\nshow\n\nc2hvd2lkc2hvd2lkc2hvdw\n1765540830000",
+   "data": {
+    "t": "show",
+    "v": "1",
+    "id": "c2hvd2lkc2hvd2lkc2hvdw",
+    "exp": "1765540830000",
+    "sig": "AhTrTKkiUjPLKW5isX3WG6DQ7V49XI6QIJb5FJf_XFI"
+   }
   }
  ]
 }
