@@ -1324,9 +1324,16 @@ class JarvisController(
 data class LiveLine(
     val role: String,
     val text: String,
-    /** Turno della live (C1): le frasi del modello dello stesso turno hanno lo stesso numero. */
-    val turn: Int = 0,
+    /**
+     * Turno della live (C1): le frasi del modello dello stesso turno hanno lo stesso numero. [NO_TURN]
+     * = hub senza `captions_phrase` (righe intere, come nella 0.6.3).
+     */
+    val turn: Int = NO_TURN,
 ) {
+    companion object {
+        const val NO_TURN = -1
+    }
+
     val fromUser: Boolean get() = role == "caller" || role == "user"
 }
 

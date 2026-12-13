@@ -373,7 +373,10 @@ class GlassesCamera(private val session: GlassesSession, private val scope: Coro
                 s.state.collect { st ->
                     Log.i(tag, "stream $st (+${SystemClock.elapsedRealtime() - t0} ms)")
                     if ((st == StreamState.STOPPED || st == StreamState.CLOSED) && stream === s && first.isCompleted) {
-                        mutex.withLock { if (stream === s) closeStream("stream $st") }
+                        val closed = mutex.withLock { (stream === s).also { if (it) closeStream("stream $st") } }
+                        // Fotocamera pronta: uno stream che si ferma da solo conta come errore (un
+                        // solo nuovo tentativo dopo 30 s), non va riaperto ogni 5 s
+                        if (closed && holdReason != null) runCatching { onStreamError?.invoke(STREAM_STOPPED) }
                     }
                 }
             },
@@ -529,6 +532,8 @@ class GlassesCamera(private val session: GlassesSession, private val scope: Coro
         const val SNAPSHOT_BUDGET_MS = CameraFrames.SNAPSHOT_BUDGET_MS
         /** Tag dei log per le misure (`adb logcat -s JarvisCam`), righe chiave=valore (DESIGN-fase3-4.md 2.3). */
         const val CAM_TAG = "JarvisCam"
+        /** Errore sintetico: stream fermato da solo durante l'hold (per CameraHold). */
+        const val STREAM_STOPPED = "STREAM_STOPPED"
         /** Attesa del link dopo lo stop di uno stream (cade per circa 0,5 s). */
         const val LINK_WAIT_MS = 2_000L
         const val JPEG_QUALITY = 85
