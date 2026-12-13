@@ -262,8 +262,14 @@ con storia fa `history.back()`, senza storia apre il menu di navigazione del sis
 un secondo Back esce (è il doppio pizzico di Marco). Il menu universale (tocco centrale)
 ha solo Restart, Resume e Permissions. `window.close()` in Chromium è concessa a una
 finestra con una sola voce di storia, il caso delle Web App; se l'host la inoltra
-(WebView `onCloseWindow`) l'app si chiude davvero, altrimenti resta la pagina nera. Da
-verificare sugli occhiali quale dei due succede (FASE1-PRONTI.md 5.7).
+(WebView `onCloseWindow`) l'app si chiude davvero, altrimenti resta la pagina nera.
+Prova del 13/12 (0.6.3): dopo l'esito la Web App resta in primo piano, nera, e servono
+comunque i due Back, quindi l'host non inoltra la chiusura (conferma definitiva con lo
+Stop a riposo, senza la lente DAT sopra). La chiamata resta perché è innocua. Nessun
+altro modo di uscire: storia, `location.replace()`, schemi e `intent://`, manifest e
+SDK DAT del telefono non portano alla home (ricerca del 13/12, WEBAPP-USCITA.md). Per
+restare sulla home si avvia Jarvis dal telefono o dall'orologio; dalla Web App si fanno
+i due Back appena compare l'esito.
 
 **Chiave per Web App.** `localStorage` sarebbe per origine, ma il runtime del Display
 lo isola per singola Web App (visto da Marco il 13/12): `/`, `/chiedi/`, `/live/` e
