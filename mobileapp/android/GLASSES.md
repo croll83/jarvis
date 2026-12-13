@@ -156,3 +156,13 @@ Da verificare alla prossima sessione:
 - che `removeDisplay` con la sessione aperta spenga davvero la lente e che `addDisplay` sulla stessa sessione la riaccenda con tempi simili ai 52 ms (serve solo con fotocamera o HFP attivi);
 - cosa fa il DAT con una sessione rimasta senza capability;
 - T3 (HFP con la lente aperta), T4-T7.
+
+## 0.6.3 (13/12/2026): Chiedi classico, fotocamera spiegata, device registrato
+
+Dalla prova sul campo della 0.6.2 (Fold7, Web App del telecomando):
+
+- **Chiedi è sempre un turno classico.** L'orchestrator manda `live_on_wake: true` a ogni device idoneo all'hub, e il tap degli occhiali lo seguiva: anche "Jarvis Chiedi" apriva Gemini Live. Ora gli ingressi Chiedi degli occhiali (comando `ask` del telecomando, "Occhiali: parla" della notifica, tile in modalità Parla, pulsante Parla nell'app) chiamano `JarvisController.ask()`, che a riposo fa sempre lo `startTurn` di oggi. La live solo da un ingresso Live esplicito (`requestLive()`). Il tap di telefono e watch (`onTap()`) segue ancora il flag, come prima.
+- **Perché la live non ha la fotocamera, nel log.** A ogni offer `GlassesLink` scrive "live con la fotocamera degli occhiali" oppure "live senza fotocamera" con il motivo (`CameraFrames.unavailableReason`: fotocamera spenta nell'app, Jarvis non registrata, permesso negato in Meta AI, permesso non letto). Il permesso mai letto si rilegge prima dell'offer (al più 500 ms). All'accept `JarvisController` dice se l'hub ha preso la fotocamera: `video:true`, `video:false` (video spento sull'hub) o accept senza `video` (hub precedente a f7ae9f2: niente `guarda`). In questi due casi non manda più i messaggi `video` all'hub.
+- **Permesso fotocamera nelle impostazioni.** La sezione "Fotocamera degli occhiali" mostra il permesso letto in Meta AI e, se non è concesso, il tasto "Concedi in Meta AI". Onboarding e impostazioni aggiornano lo stesso valore che decide `video` nell'offer.
+- **Offer come la vuole l'hub (c2dcd0c).** `device` e `video` stanno al primo livello e non in `offer_extra` (l'hub li ignora se `offer_extra` li ha: `_device_keys`). Test del contratto di `frame` in `HubClientTest`.
+- **hello con il telefono.** Watch e occhiali (controller con device_id suo) mandano `parent_device_id` (il device_id del telefono) e gli occhiali `device_kind: "glasses"`. L'orchestrator di questo repo, su un device nuovo dell'app, accende `use_internal_speaker` e, se il padre è il gemello già registrato (stesso id tranne l'ultima cifra), ne copia utente forzato e location con una nota; il nome resta vuoto e si dà dalla dashboard. Un orchestrator più vecchio ignora i due campi. Il device già registrato non cambia.

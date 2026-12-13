@@ -134,12 +134,14 @@ class JarvisControllerLiveTapTest {
         commandWindowMs: Long = 400,
         fallbackWaitMs: Long = 10_000,   // lungo: con origine tap non si deve MAI aspettare il ripiego
         relay: Boolean = false,
+        deviceIdOverride: String? = null,
     ) {
         server.start()
         orch.expectConnection()
         cfg.url = "ws://${server.hostName}:${server.port}"
         controller = JarvisController(
             cfg,
+            deviceIdOverride = deviceIdOverride,
             hubClientFactory = { spec, offer, l ->
                 JarvisController.defaultHubClient(spec, offer, l,
                     connectTimeoutMs = 2_000, acceptTimeoutMs = if (spec.fromRequest) 2_500 else 2_000, endGraceMs = 300)
@@ -572,10 +574,11 @@ class JarvisControllerLiveTapTest {
         assertEquals("glasses", offer.getString("device"))
         assertEquals("START_SENSITIVITY_LOW", offer.getJSONObject("vad").getString("startOfSpeechSensitivity"))
         assertTrue(offer.getBoolean("video"))
-        hub.send("""{"type":"accept","call_id":"$CALL"}""")
+        assertFalse(offer.getJSONObject("offer_extra").has("video"))
+        hub.send("""{"type":"accept","call_id":"$CALL","video":true}""")
         assertEquals(req, orch.next("live_session_active").getString("req_id"))
 
-        // occhiali in pausa da un tap: l'hub lo sa (offer con video)
+        // occhiali in pausa da un tap: l'hub lo sa (offer con video, accept che la prende)
         c.sendLiveVideoState(on = true, paused = true)
         val video = hub.nextJson()!!
         assertEquals("video", video.getString("type"))
@@ -607,6 +610,95 @@ class JarvisControllerLiveTapTest {
         c.endLiveSession()
         assertEquals(EndReason.BUTTON, orch.next("live_session_end").getString("reason"))
         awaitState(HeadState.IDLE)
+    }
+
+    @Test fun hubWithoutDeviceFrames_acceptWithoutVideo_noVideoMessages() {
+        // Hub precedente a f7ae9f2: accept senza `video`, la fotocamera non c'è per lui
+        orch.liveOnWake = false
+        build()
+        c.liveDevice = HubLiveStart.DEVICE_GLASSES
+        c.liveVideo = { true }
+        c.requestLive()
+        val req = orch.next("live_start").getString("req_id")
+        awaitCall("capture")
+        repeat(25) { c.feedMicFrame(voice()) }
+        orch.send(hubStart(req))
+        val hub = acceptHub()
+        assertTrue(hub.json().getBoolean("video"))
+        hub.send("""{"type":"accept","call_id":"$CALL"}""")
+        orch.next("live_session_active")
+        c.sendLiveVideoState(on = true, paused = true)
+        // nessun `video` all'hub: il prossimo frame JSON è la risposta allo snapshot
+        hub.send("""{"type":"snapshot","call_id":"$CALL","req_id":"n1","fresh":true}""")
+        assertEquals("frame", hub.nextJson()!!.getString("type"))
+        c.endLiveSession()
+        orch.next("live_session_end")
+    }
+
+    @Test fun hubRefusesVideo_acceptVideoFalse_noVideoMessages() {
+        orch.liveOnWake = false
+        build()
+        c.liveVideo = { true }
+        c.requestLive()
+        val req = orch.next("live_start").getString("req_id")
+        awaitCall("capture")
+        repeat(25) { c.feedMicFrame(voice()) }
+        orch.send(hubStart(req))
+        val hub = acceptHub()
+        hub.json()
+        hub.send("""{"type":"accept","call_id":"$CALL","video":false}""")
+        orch.next("live_session_active")
+        c.sendLiveVideoState(on = false, paused = true)
+        hub.send("""{"type":"snapshot","call_id":"$CALL","req_id":"n1","fresh":true}""")
+        assertEquals("frame", hub.nextJson()!!.getString("type"))
+        c.endLiveSession()
+        orch.next("live_session_end")
+    }
+
+    // ── occhiali: Chiedi = sempre il turno classico ─────────────────────────
+
+    @Test fun ask_withLiveFlagOn_isAlwaysClassicTurn() {
+        build()
+        learnFlag()
+        assertTrue(cfg.cachedLiveOnWake(cfg.deviceId))
+        c.ask()
+        orch.next("audio_start")
+        orch.assertNone("live_start", 300)
+        assertNull(port.calls.poll())   // niente mic della live: mic del turno di oggi
+        // il tap di telefono e watch resta quello di prima: con il flag apre la live
+        orch.send("""{"type":"tts_done"}""")
+        awaitState(HeadState.IDLE)
+        tapLive()
+    }
+
+    @Test fun ask_duringLiveRequest_cancelsLikeATap() {
+        build()
+        learnFlag()
+        tapLive()
+        c.ask()
+        orch.next("live_cancel")
+        awaitState(HeadState.IDLE)
+    }
+
+    // ── hello: device con id suo (watch, occhiali) ─────────────────────────
+
+    @Test fun hello_ownDeviceId_carriesParentAndKind() {
+        build(deviceIdOverride = "AABBCCDDEEF1")
+        c.liveDevice = HubLiveStart.DEVICE_GLASSES
+        c.ask()
+        val hello = orch.next("hello")
+        assertEquals("AndroidPhone", hello.getString("device_type"))
+        assertEquals(cfg.deviceId, hello.getString("parent_device_id"))
+        assertEquals("glasses", hello.getString("device_kind"))
+    }
+
+    @Test fun hello_phone_unchanged() {
+        build()
+        c.onTap()
+        val hello = orch.next("hello")
+        assertFalse(hello.has("parent_device_id"))
+        assertFalse(hello.has("device_kind"))
+        assertEquals("AndroidPhone", hello.getString("device_type"))
     }
 
     @Test fun requestLive_declined_startsClassicTurn() {

@@ -3,6 +3,7 @@ package com.jarvis.voice.glasses
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** Fotogrammi dello stream (I420), dimensioni della foto per l'hub, scelta dell'immagine. */
@@ -47,5 +48,13 @@ class CameraFramesTest {
         assertEquals(CameraFrames.Source.DETAIL, CameraFrames.source(0))
         assertEquals(CameraFrames.Source.DETAIL, CameraFrames.source(CameraFrames.DETAIL_TTL_MS - 1))
         assertEquals(CameraFrames.Source.STREAM, CameraFrames.source(CameraFrames.DETAIL_TTL_MS))
+    }
+
+    @Test fun unavailableReason_explainsWhyVideoIsOff() {
+        assertNull(CameraFrames.unavailableReason(true, Registration.REGISTERED, CameraPermission.GRANTED))
+        assertTrue(CameraFrames.unavailableReason(false, Registration.REGISTERED, CameraPermission.GRANTED)!!.contains("impostazioni"))
+        assertTrue(CameraFrames.unavailableReason(true, Registration.AVAILABLE, CameraPermission.GRANTED)!!.contains("non registrata"))
+        assertTrue(CameraFrames.unavailableReason(true, Registration.REGISTERED, CameraPermission.DENIED)!!.contains("negato"))
+        assertTrue(CameraFrames.unavailableReason(true, Registration.REGISTERED, CameraPermission.UNKNOWN)!!.contains("non letto"))
     }
 }

@@ -3618,15 +3618,49 @@ def upsert_voice_device(
     return True
 
 
+# App Android: altoparlante suo, la risposta va li' e non allo speaker della stanza
+_OWN_SPEAKER_TYPES = ("AndroidPhone", "AndroidWear")
+
+
+def is_sibling_device_id(device_id: str, parent_id: str) -> bool:
+    """Id gemello di un altro dell'app (watch/occhiali del telefono, JarvisConfig.siblingId):
+    stessa lunghezza, diverso solo nell'ultimo carattere."""
+    a = (device_id or "").strip().upper()
+    b = (parent_id or "").strip().upper()
+    return len(a) >= 2 and len(a) == len(b) and a != b and a[:-1] == b[:-1]
+
+
+def new_device_defaults(device_id: str, device_type: Optional[str],
+                        parent: Optional["VoiceDevice"] = None,
+                        device_kind: Optional[str] = None) -> Dict[str, Any]:
+    """Default di un device nuovo auto-registrato (friendly_name resta NULL: si configura
+    dalla dashboard). App Android: use_internal_speaker acceso. Con il device padre (telefono)
+    gemello e gia' registrato: utente forzato e location copiati, e una nota che lo dice."""
+    out: Dict[str, Any] = {"use_internal_speaker": device_type in _OWN_SPEAKER_TYPES,
+                           "forced_user_id": None, "location_id": None, "notes": None}
+    if parent is not None and device_type in _OWN_SPEAKER_TYPES \
+            and is_sibling_device_id(device_id, parent.device_id):
+        out["forced_user_id"] = parent.forced_user_id
+        out["location_id"] = parent.location_id
+        kind = (device_kind or "").strip().lower()[:32]
+        what = "occhiali" if kind == "glasses" else ("watch" if device_type == "AndroidWear" else "device")
+        name = parent.friendly_name or parent.device_id
+        out["notes"] = f"auto: {what} di {name} ({parent.device_id})"
+    return out
+
+
 def register_unknown_voice_device(
     device_id: str,
     firmware_version: Optional[str] = None,
     ip_address: Optional[str] = None,
-    device_type: Optional[str] = None
+    device_type: Optional[str] = None,
+    parent_device_id: Optional[str] = None,
+    device_kind: Optional[str] = None,
 ) -> VoiceDevice:
     """
     Registra un device sconosciuto per auto-discovery.
-    Crea un record con friendly_name=NULL e valori di default.
+    Crea un record con friendly_name=NULL e i default di new_device_defaults
+    (parent_device_id/device_kind dall'hello dell'app: watch e occhiali del telefono).
     Ritorna il device (nuovo o esistente).
     """
     device_id = device_id.upper()
@@ -3656,13 +3690,22 @@ def register_unknown_voice_device(
         loc_row = c.fetchone()
         default_location = loc_row['id'] if loc_row else None
 
+        parent = None
+        if parent_device_id:
+            c.execute("SELECT * FROM voice_devices WHERE device_id = ?", (parent_device_id.strip().upper(),))
+            prow = c.fetchone()
+            parent = _row_to_voice_device(prow) if prow else None
+        d = new_device_defaults(device_id, device_type or "AtomS3R", parent, device_kind)
+
         c.execute("""
             INSERT INTO voice_devices (
                 device_id, friendly_name, location_id, output_speaker,
                 fallback_telegram, fallback_local_speaker, enabled,
-                last_seen_at, firmware_version, ip_address, device_type
-            ) VALUES (?, NULL, ?, 'tts.speak', 1, 1, 1, ?, ?, ?, COALESCE(?, 'AtomS3R'))
-        """, (device_id, default_location, time.time(), firmware_version, ip_address, device_type))
+                last_seen_at, firmware_version, ip_address, device_type,
+                use_internal_speaker, forced_user_id, notes
+            ) VALUES (?, NULL, ?, 'tts.speak', 1, 1, 1, ?, ?, ?, COALESCE(?, 'AtomS3R'), ?, ?, ?)
+        """, (device_id, d["location_id"] or default_location, time.time(), firmware_version, ip_address,
+              device_type, 1 if d["use_internal_speaker"] else 0, d["forced_user_id"], d["notes"]))
         conn.commit()
 
         c.execute("SELECT * FROM voice_devices WHERE device_id = ?", (device_id,))

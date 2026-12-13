@@ -1,6 +1,7 @@
 package com.jarvis.voice.mobile.glasses
 
 import android.app.Activity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -24,6 +25,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -35,6 +37,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.jarvis.voice.glasses.CameraFrames
+import com.jarvis.voice.glasses.CameraPermission
 import com.jarvis.voice.glasses.GlassesSdk
 import com.jarvis.voice.glasses.GlassesSession
 import com.jarvis.voice.glasses.InputsStatus
@@ -193,6 +197,8 @@ fun GlassesSettingsScreen(resumeTick: Int, onWizard: () -> Unit, onClose: () -> 
             )
         }
 
+        CameraPermissionCard(resumeTick, registration == Registration.REGISTERED, cameraOn)
+
         RemoteSettingsSection(resumeTick)
 
         SectionTitle("Spegnimento della lente")
@@ -270,6 +276,48 @@ private fun Choice(selected: Boolean, title: String, subtitle: String, onSelect:
         Column(Modifier.padding(start = 4.dp)) {
             Text(title, color = JarvisColors.textPrimary, fontSize = 14.sp)
             if (subtitle.isNotEmpty()) Text(subtitle, color = JarvisColors.textMuted, fontSize = 12.sp)
+        }
+    }
+}
+
+/**
+ * Permesso fotocamera degli occhiali in Meta AI: senza, la live parte senza `video` e Gemini non
+ * può "guardare" (LED mai acceso). Riletto a ogni ritorno sulla schermata; il tasto apre Meta AI.
+ */
+@Composable
+private fun CameraPermissionCard(resumeTick: Int, registered: Boolean, cameraOn: Boolean) {
+    val cam = GlassesLink.camera
+    val permission by cam.permissionState.collectAsState()
+    var camError by remember { mutableStateOf<String?>(null) }
+    var answers by remember { mutableStateOf(0) }
+    val launcher = rememberLauncherForActivityResult(GlassesSdk.cameraPermissionContract()) { r ->
+        camError = r.error
+        cam.notePermission(r.permission)
+        answers++
+    }
+    // Riletto dal DAT anche dopo la risposta di Meta AI: è lo stesso valore che decide l'offer
+    LaunchedEffect(resumeTick, registered, answers) { if (registered) cam.refreshPermission() }
+    val reason = CameraFrames.unavailableReason(cameraOn, if (registered) Registration.REGISTERED else Registration.UNKNOWN, permission)
+    CheckCard(
+        state = when {
+            reason == null -> CheckState.OK
+            permission == CameraPermission.DENIED || camError != null || !registered -> CheckState.KO
+            else -> CheckState.UNKNOWN
+        },
+        title = "Permesso fotocamera in Meta AI: " + when (permission) {
+            CameraPermission.GRANTED -> "concesso"
+            CameraPermission.DENIED -> "negato"
+            CameraPermission.UNKNOWN -> "non letto"
+        },
+        detail = (camError?.let { "$it\n" } ?: "") + if (reason == null) {
+            "La live dichiara la fotocamera all'hub (video): Gemini può guardare."
+        } else {
+            "La live parte senza fotocamera: $reason. Con \"Consenti sempre\" in Meta AI Gemini può guardare " +
+                "(serve anche l'hub con i fotogrammi dai device)."
+        },
+    ) {
+        if (permission != CameraPermission.GRANTED) {
+            OutlinedButton(onClick = { launcher.launch(Unit) }, enabled = registered) { Text("Concedi in Meta AI") }
         }
     }
 }

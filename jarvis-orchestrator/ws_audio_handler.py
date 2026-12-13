@@ -717,13 +717,21 @@ async def ws_audio_endpoint(
                             from database import get_voice_device, register_unknown_voice_device, update_voice_device_heartbeat
                             dev = get_voice_device(device_id)
                             if not dev:
+                                # App: watch e occhiali col device_id loro dicono il telefono
+                                # (parent_device_id) e cosa sono (device_kind): default dal telefono
+                                _parent = ctrl.get("parent_device_id")
+                                _kind = ctrl.get("device_kind")
                                 dev = register_unknown_voice_device(
                                     device_id=device_id,
                                     firmware_version=conn.firmware_version,
                                     device_type=conn.device_type,
+                                    parent_device_id=_parent if isinstance(_parent, str) else None,
+                                    device_kind=_kind if isinstance(_kind, str) else None,
                                 )
                                 logger.info(f"Device {device_id}: auto-registered in database "
-                                            f"(type={conn.device_type}, fw={conn.firmware_version})")
+                                            f"(type={conn.device_type}, fw={conn.firmware_version}, "
+                                            f"internal_speaker={dev.use_internal_speaker}, "
+                                            f"forced_user={dev.forced_user_id}, parent={_parent!r})")
                             else:
                                 # Update last_seen_at on WS connect (keeps device online)
                                 update_voice_device_heartbeat(

@@ -76,7 +76,12 @@ class GlassesCamera(private val session: GlassesSession, private val scope: Coro
      */
     val warm: StateFlow<Boolean> = _warm.asStateFlow()
 
-    @Volatile private var permission = CameraPermission.UNKNOWN
+    private val _permission = MutableStateFlow(CameraPermission.UNKNOWN)
+    /** Ultimo permesso fotocamera letto in Meta AI ([refreshPermission]), per le impostazioni. */
+    val permissionState: StateFlow<CameraPermission> = _permission.asStateFlow()
+    private var permission: CameraPermission
+        get() = _permission.value
+        set(v) { _permission.value = v }
     /** Preferenza "Fotocamera degli occhiali" (impostazioni). */
     @Volatile var enabled: () -> Boolean = { true }
 
@@ -90,8 +95,27 @@ class GlassesCamera(private val session: GlassesSession, private val scope: Coro
      * Fotocamera usabile adesso: preferenza accesa, Jarvis registrata e permesso concesso in Meta
      * AI (ultimo valore letto da [refreshPermission]). Decide `video: true` nell'offer.
      */
-    fun available(): Boolean =
-        enabled() && GlassesSdk.registration.value == Registration.REGISTERED && permission == CameraPermission.GRANTED
+    fun available(): Boolean = unavailableReason() == null
+
+    /**
+     * Perché la fotocamera non è usabile adesso (null = usabile): finisce nel log a ogni live, così
+     * "Gemini non vede" si spiega senza indovinare.
+     */
+    fun unavailableReason(): String? =
+        CameraFrames.unavailableReason(enabled(), GlassesSdk.registration.value, permission)
+
+    /**
+     * Come [available], ma con il permesso mai letto (UNKNOWN: DAT non ancora pronto all'avvio,
+     * lettura dell'ingresso non ancora tornata) lo rilegge prima, al più per [timeoutMs]. Blocca:
+     * va chiamata fuori dal thread principale (decide `video` dell'offer sul thread della WebSocket
+     * dell'orchestrator, al live_session_start; di solito la lettura dell'ingresso è già tornata).
+     */
+    fun availableNow(timeoutMs: Long = PERMISSION_READ_MS): Boolean {
+        if (permission == CameraPermission.UNKNOWN && enabled() && GlassesSdk.registration.value == Registration.REGISTERED) {
+            runBlocking { withTimeoutOrNull(timeoutMs) { refreshPermission() } }
+        }
+        return available()
+    }
 
     /** Rilegge il permesso fotocamera in Meta AI (a ogni ingresso: è veloce, nessuna UI). */
     suspend fun refreshPermission(): CameraPermission {
@@ -100,14 +124,19 @@ class GlassesCamera(private val session: GlassesSession, private val scope: Coro
         return permission
     }
 
+    /** Esito del contratto di Meta AI (onboarding, impostazioni): vale subito, UNKNOWN non cancella. */
+    fun notePermission(p: CameraPermission) {
+        if (p != CameraPermission.UNKNOWN) permission = p
+    }
+
     /**
      * Foto per lo `snapshot` dell'hub. Gira sul thread del HubClient e blocca al più
      * [SNAPSHOT_BUDGET_MS] (l'hub aspetta 5 s e tiene un fotogramma tardivo per 10 s). null =
      * nessuna immagine (l'hub riceve `no_video`).
      */
     fun snapshot(@Suppress("UNUSED_PARAMETER") fresh: Boolean): HubClient.Snapshot? {
-        if (!available()) {
-            Log.i(tag, "snapshot: fotocamera non disponibile (permesso $permission)")
+        unavailableReason()?.let {
+            Log.i(tag, "snapshot: fotocamera non disponibile ($it)")
             return null
         }
         val t0 = SystemClock.elapsedRealtime()
@@ -382,5 +411,7 @@ class GlassesCamera(private val session: GlassesSession, private val scope: Coro
         /** Attesa del link dopo lo stop di uno stream (cade per circa 0,5 s). */
         const val LINK_WAIT_MS = 2_000L
         const val JPEG_QUALITY = 85
+        /** Rilettura del permesso prima dell'offer, se non è mai stato letto. */
+        const val PERMISSION_READ_MS = 500L
     }
 }

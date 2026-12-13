@@ -77,6 +77,10 @@ sealed class HubLiveStart {
             if (extra != null) {
                 if (fromRequest && !extra.has("origin")) extra.put("origin", origin)
                 if (command != null) extra.put("command", command)
+                // device e video sono del peer: l'hub li ignora al primo livello se offer_extra li ha
+                // (service.py _device_keys), quindi una copia arrivata dall'orchestrator va tolta
+                if (device.isNotEmpty()) extra.remove("device")
+                if (video) extra.remove("video")
                 // Le chiavi già nell'offer (call_id, profile, name, vad...) non si toccano
                 val keys = extra.keys()
                 while (keys.hasNext()) {

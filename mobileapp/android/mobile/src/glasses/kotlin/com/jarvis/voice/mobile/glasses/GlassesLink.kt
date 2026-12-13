@@ -79,7 +79,10 @@ import kotlinx.coroutines.launch
 object GlassesLink {
     private const val TAG = "GlassesLink"
 
-    /** Ingresso: turno classico (come il tap) o sessione live (live_start esplicito). */
+    /**
+     * Ingresso: turno classico (pipeline dell'orchestrator, mai la live anche con live_on_wake
+     * acceso) o sessione live (live_start esplicito).
+     */
     enum class Mode { TURN, LIVE }
 
     /** Ogni sendContent ridisegna tutta la lente: al più uno ogni tanto (~1 al secondo). */
@@ -246,7 +249,13 @@ object GlassesLink {
         // preferenza), e lo `snapshot` dell'hub la apre a richiesta
         val cam = camera
         c.snapshotProvider = { fresh -> cam.snapshot(fresh) }
-        c.liveVideo = { cam.available() }
+        c.liveVideo = {
+            // Al live_session_start, prima dell'offer: il permesso mai letto si rilegge qui (al più 500 ms)
+            val on = cam.availableNow()
+            if (on) Log.i(TAG, "live con la fotocamera degli occhiali: video:true nell'offer")
+            else Log.w(TAG, "live senza fotocamera (video non nell'offer): ${cam.unavailableReason() ?: "permesso non letto in tempo"}")
+            on
+        }
         scope.launch { cam.refreshPermission() }
         // Comandi arrivati prima (o rimasti da un service precedente) non valgono più
         while (inputQueue.tryReceive().isSuccess) Unit
@@ -361,7 +370,9 @@ object GlassesLink {
         // Permesso fotocamera riletto prima dell'offer (che arriva dopo la risposta dell'orchestrator)
         if (idle) scope.launch { camera.refreshPermission() }
         Log.i(TAG, "ingresso occhiali $mode (idle=$idle)")
-        if (mode == Mode.LIVE) c.requestLive() else c.onTap()
+        // Chiedi (telecomando, notifica, tile) = SEMPRE il turno classico, anche con live_on_wake
+        // acceso per il device; la live solo da un ingresso Live esplicito
+        if (mode == Mode.LIVE) c.requestLive() else c.ask()
         return true
     }
 
