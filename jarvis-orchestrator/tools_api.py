@@ -18,6 +18,7 @@ All endpoints are behind bearer token authentication (AI_AGENT_TOKEN).
 - media_cast/stop:       Stop active cast on a TV
 - notify_device:         Speak an async notice (timer/alarm/monitor) on a voice device
 - voice_devices:         List configured voice devices with audio path + connection
+- show_on_device:        Show a card/list/text on the glasses lens (glasses_show_api.py)
 """
 
 import asyncio

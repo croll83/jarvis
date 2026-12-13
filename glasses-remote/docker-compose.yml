@@ -1,6 +1,8 @@
 # glasses-remote su CT 100. Le porte sono pubblicate SOLO su 127.0.0.1:
 # - 5011 la raggiunge cloudflared (tunnel esistente, hostname dedicato);
-# - 5012 la espone alla tailnet `tailscale serve --bg --tcp 5012 tcp://127.0.0.1:5012`.
+# - 5012 la espone alla tailnet `tailscale serve --bg --tcp 5012 tcp://127.0.0.1:5012`;
+# - 5013 ("mostra sugli occhiali", /svc/show) la usa solo l'orchestrator, che gira con la rete
+#   dell'host: mai in tailnet né nel tunnel. Si apre solo con SHOW_TOKEN nel .env.
 # Il JSON del service account FCM sta in ./secrets/fcm-sa.json (cartella 0700, file 0600,
 # proprietario 10011) ed entra in sola lettura; nel .env FCM_CREDENTIALS=/run/secrets/fcm-sa.json.
 # Il container deve uscire in HTTPS verso oauth2.googleapis.com e fcm.googleapis.com.
@@ -17,6 +19,7 @@ services:
     ports:
       - "127.0.0.1:5011:5011"
       - "127.0.0.1:5012:5012"
+      - "127.0.0.1:5013:5013"
     volumes:
       - ./data:/app/data
       # la cartella e non il file: se il file manca Docker non crea una directory al suo posto
