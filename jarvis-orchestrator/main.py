@@ -58,6 +58,7 @@ from ai_engines import (
 from security import SecurityManager, should_require_approval, get_approval_priority
 from security_levels import check_security, needs_approval as needs_l3_approval, SecurityLevel, get_security_summary
 from tools_api import router as tools_router
+from glasses_show_api import router as glasses_show_router
 from voice_recognition import voice_recognizer, get_speaker_context
 import live_wake
 from user_api import router as user_router, web_router
@@ -921,6 +922,7 @@ app.include_router(auth_router)
 app.include_router(device_router)
 app.include_router(image_router)
 app.include_router(tools_router)
+app.include_router(glasses_show_router)
 app.include_router(log_router)
 
 

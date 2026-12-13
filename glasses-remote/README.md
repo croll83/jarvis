@@ -17,6 +17,12 @@ un'icona").
 L'orchestrator e l'hub non si toccano e restano privati: la superficie pubblica è
 solo questo processo, con una lista chiusa di percorsi e di comandi.
 
+Lo stesso servizio porta anche **"mostra sugli occhiali"** fuori dalla live
+(DESIGN-fase3-4.md, sezione 5): l'orchestrator chiama `POST /svc/show` su
+`127.0.0.1:5013`, il servizio sveglia il telefono con un FCM `show` senza contenuto, il
+telefono scarica il contenuto in tailnet, lo mostra sulla lente e risponde con un ack
+(vedi "Mostra sugli occhiali").
+
 ## Come è fatto
 
 ```
@@ -34,6 +40,7 @@ Un solo processo aiohttp, due porte:
 |:-|:-|:-|
 | 5011 | solo cloudflared (loopback) | `GET /`, `/app.js`, `/style.css`, `/icon.svg`, `/.well-known/meta-wearables-manifest.json` e, per ogni cartella `chiedi`, `live`, `stop`, `/<cartella>/`, `/<cartella>/icon.svg`, `/<cartella>/.well-known/meta-wearables-manifest.json`; `POST /api/pair/start`, `/api/pair/poll`, `/api/v1/cmd` |
 | 5012 | solo la tailnet (`tailscale serve --tcp`) | `/phone/*` in HTTP con `Authorization: Bearer <PHONE_TOKEN>` (vedi "Canale del telefono") |
+| 5013 | solo l'orchestrator (loopback, rete dell'host); aperta solo con `SHOW_TOKEN` | `POST /svc/show` con `Authorization: Bearer <SHOW_TOKEN>` (vedi "Mostra sugli occhiali") |
 
 | File | Contenuto |
 |:-|:-|
@@ -41,6 +48,7 @@ Un solo processo aiohttp, due porte:
 | `glasses_remote/auth.py` | firma HMAC (`jr1`), finestra di 30 s, nonce monouso, limiti per IP e per dispositivo, blocco IP crescente, contatori degli avvisi |
 | `glasses_remote/pairing.py` | finestra di abbinamento, codice di 6 cifre, consegna unica della chiave |
 | `glasses_remote/phone.py` | canale del telefono: registrazione FCM, comandi con attesa dell'ack, stato, abbinamento, dispositivi, avvisi, prova |
+| `glasses_remote/show.py` | "mostra sugli occhiali": validazione di `LensContent` v1, contenuti in attesa (60 s in memoria), invio FCM `show` con attesa dell'ack, app `/svc` |
 | `glasses_remote/fcm.py` | invio FCM HTTP v1: JWT RS256 del service account, token OAuth in memoria rinnovato in background, errori, firma dei messaggi |
 | `glasses_remote/store.py` | `data/devices.json` e `data/phone.json` (0600, scrittura atomica, lock condiviso con la CLI) |
 | `glasses_remote/cli.py` | `list`, `revoke`, `disable`, `enable` |
@@ -94,6 +102,13 @@ Un solo processo aiohttp, due porte:
   dal repo (`.gitignore`). Il JSON entra nel container in sola lettura.
 - **Interruttori:** "Telecomando attivo" nell'app, `REMOTE_ENABLED=0` nel `.env`,
   `cli disable`, revoca del singolo dispositivo, rimozione dell'hostname dal tunnel.
+- **Mostra sugli occhiali:** la porta 5013 è pubblicata solo su `127.0.0.1` e vuole un
+  token suo (`SHOW_TOKEN`, diverso da `PHONE_TOKEN`), confrontato a tempo costante.
+  Nessuna regola WAF: la porta non passa dal tunnel. Il contenuto non va mai a Google
+  (FCM con solo id, orario e firma), resta in memoria al più 60 s e si cancella al
+  primo ack. Nei log solo tipo, titolo accorciato a 30 caratteri e dimensioni. Al più
+  10 invii al minuto. Immagini solo JPEG o PNG, al più 256000 byte, magic byte
+  controllati.
 - Intestazioni: CSP rigida (`default-src 'self'`, niente script esterni), `no-referrer`,
   `nosniff`, `frame-ancestors 'none'`; `Cache-Control: no-store` sull'API.
 
@@ -166,6 +181,17 @@ il suo via libera esplicito.
    `curl -s -H "Host: <host>" http://127.0.0.1:5011/ | head -3`.
 5. `tailscale serve --bg --tcp 5012 tcp://127.0.0.1:5012`. Se le ACL Tailscale sono
    restrittive, permettere il telefono verso CT 100 porta 5012.
+6. Facoltativo, "mostra sugli occhiali": `SHOW_TOKEN` nel `.env`, generato sul server
+   senza stamparlo:
+   ```bash
+   grep -q '^SHOW_TOKEN=.' .env || { sed -i '/^SHOW_TOKEN=/d' .env; printf 'SHOW_TOKEN=%s\n' "$(openssl rand -hex 32)" >> .env; }
+   ```
+   poi `docker compose up -d --build`. Nel log: `mostra sugli occhiali: /svc/show su
+   0.0.0.0:5013`. Lo stesso valore va in `GLASSES_SHOW_TOKEN` nel `.env`
+   dell'orchestrator (TELECOMANDO.md 11.14). Prova senza token, deve rispondere 401:
+   `curl -s -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:5013/svc/show`.
+   Mai `tailscale serve` né tunnel sulla 5013. Per spegnere: `SHOW_TOKEN=` vuoto e
+   `docker compose up -d`.
 
 **Cloudflare** (dal pannello):
 
@@ -362,6 +388,8 @@ HTTP semplice dentro Tailscale, sempre con `Authorization: Bearer <PHONE_TOKEN>`
 | `POST /phone/pair/deny` | `{"pair_id"}` | `{"ok":bool}` |
 | `GET /phone/devices` | | `{"list":[{"device_id","name","created","last_used"}]}` |
 | `POST /phone/devices/revoke` | `{"device_id"}` | `{"list":[...]}` |
+| `GET /phone/show/<id>` | | `{"id","content":LensContent}` oppure 404 `{"err":"gone"}` (scaduto, già confermato o sconosciuto) |
+| `POST /phone/show/ack` | `{"id","ok":true,"result":"shown","lat_ms","prio"}` o `{"id","ok":false,"reason"}` | sempre `{"ok":true}`, anche in ritardo |
 | `POST /phone/test` | `{}` | `{"ok":true}` se Google ha accettato il messaggio `test`, altrimenti `{"ok":false,"err":"no_phone\|push_failed"}` |
 
 `remote_on` (interruttore "Telecomando attivo" dell'app) e la registrazione stanno in
@@ -381,13 +409,14 @@ per il campo deprecato).
 | `pair` | alta, 120 s | `v`, `id` = `pair_id`, `exp`, `sig` | notifica "Richiesta di abbinamento"; i dettagli da `GET /phone/pair/pending` |
 | `alert` | normale, 24 h, `collapse_key` `alert_<kind>` | `v`, `kind` (`bad_sig`, `pair_attempt`, `ip_blocked`), `n`, `id`, `exp`, `sig` | notifica di riepilogo a bassa importanza |
 | `test` | alta, 10 s | `v`, `id`, `exp`, `sig` | notifica "Telecomando: prova riuscita" e ack (risposta `keep:false`) |
+| `show` | alta, 20 s, senza `collapse_key` | `v`, `id` (16 byte casuali), `exp` (ora + 20 s), `sig` | scarica `GET /phone/show/<id>`, mostra sulla lente, `POST /phone/show/ack` |
 
 Firma (vettore in `tests/push_vector.json`):
 
 ```
 K_push = HMAC-SHA256(key = PHONE_TOKEN in UTF-8, msg = "jr-push-v1")
 sig    = base64url senza padding di HMAC-SHA256(K_push, "jrp1\n" + t + "\n" + a + "\n" + id + "\n" + exp)
-a      = cmd per "cmd", kind per "alert", stringa vuota per "pair" e "test"
+a      = cmd per "cmd", kind per "alert", stringa vuota per "pair", "test" e "show"
 ```
 
 `n` degli avvisi non è firmato: è solo un contatore da mostrare.
@@ -400,3 +429,39 @@ log; 500 e 503 (e i timeout di rete) hanno un solo nuovo tentativo dopo 300 ms, 
 `exp` lo permette. Il token OAuth (JWT RS256 del service account, scope
 `firebase.messaging`) si ottiene all'avvio e si rinnova in background 5 minuti prima
 della scadenza.
+
+### Mostra sugli occhiali (`POST /svc/show`, porta 5013)
+
+Solo per l'orchestrator, su `127.0.0.1:5013`, con `Authorization: Bearer <SHOW_TOKEN>`
+(senza o sbagliato: 401 `{"err":"auth"}`), corpo al più 512 KB (oltre: 413).
+
+```json
+{"content": {"v":1,"kind":"card","title":"Lista della spesa","body":"Latte, pane","icon":"spesa","ttl_s":20},
+ "source": "hermes-marco:glasses-display"}
+```
+
+`LensContent` v1 (DESIGN-fase3-4.md 7.3): `v` sempre 1; `kind` `card`, `list` o
+`text`; `title` 1-60 caratteri, obbligatorio per `card` e `list` (per `text` vale
+"Jarvis"); `body` 1-1200 caratteri per `card` e `text`, vietato per `list`; `items` 1-10
+voci di 1-80 caratteri, solo per `list`; `icon` tra `info`, `meteo`, `casa`,
+`calendario`, `posto`, `auto`, `attenzione`, `ok`, `musica`, `cibo`, `spesa`, `persona`
+(default `info`); `image` `{"mime":"image/jpeg"|"image/png","b64"}` solo per `card`, al
+più 256000 byte decodificati con i magic byte giusti; `ttl_s` intero 5-120 (default 20).
+Niente caratteri di controllo tranne `\n`, nessuna chiave sconosciuta: altrimenti 400
+`{"err":"bad_request"}`. Oltre 10 invii al minuto: 429 `{"err":"rate"}`.
+
+Risposta 200:
+
+```json
+{"delivered":true,"result":"shown","lat_ms":1840}
+{"delivered":false,"reason":"not_worn"}
+```
+
+`reason` dal telefono: `disabled`, `expired`, `fetch_failed`, `bad_content`,
+`glasses_disconnected`, `not_worn`, `folded`, `lens_failed`, `fgs_denied` (sconosciuto:
+`phone_error`); dal servizio: `no_phone`, `push_failed`, `phone_timeout` (nessun ack in
+12 s, invio FCM compreso). Il telefono rinuncia alla lente 10 s dopo aver ricevuto il
+messaggio FCM, così di norma risponde prima; dopo `phone_timeout` il contenuto resta
+scaricabile fino ai 60 s, e un telefono che riceve il messaggio molto in ritardo può ancora
+mostrarlo (il suo ack riceve `{"ok":true}`). L'ack del telefono porta anche `prio` (come FCM
+ha consegnato il messaggio) e `fcm_lat_ms`, che finiscono nel log.
