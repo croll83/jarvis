@@ -27,6 +27,15 @@
 # Senza, la glasses si builda lo stesso con il telecomando spento (::warning::).
 # La standard e il watch non li leggono. Il JSON del service account FCM NON va
 # mai qui: serve solo al servizio glasses-remote.
+#
+# Solo per la build "glasses", facoltativi: le credenziali del progetto nel
+# Meta Wearables Developer Center (Configuration del progetto):
+#   MWDAT_APPLICATION_ID → Wearables Application ID
+#   MWDAT_CLIENT_TOKEN   → Client token
+# Con entrambi l'APK occhiali si registra dal canale Beta privato (Developer Mode
+# spenta in Meta AI); senza, vale "0" e l'APK funziona solo in Developer Mode.
+# L'APK va sempre firmato con la stessa chiave (KEYSTORE_B64): il suo hash è la
+# "App signature" registrata nel progetto.
 
 name: mobile-release
 
@@ -127,6 +136,21 @@ jobs:
             echo "Valori Firebase aggiunti a local.properties."
           else
             echo "::warning::Secret FCM_* mancanti: APK occhiali senza Firebase, telecomando degli occhiali spento."
+          fi
+
+      - name: Credenziali DAT (canale Beta del Wearables Developer Center)
+        env:
+          MWDAT_APPLICATION_ID: ${{ secrets.MWDAT_APPLICATION_ID }}
+          MWDAT_CLIENT_TOKEN: ${{ secrets.MWDAT_CLIENT_TOKEN }}
+        run: |
+          if [ -n "$MWDAT_APPLICATION_ID" ] && [ -n "$MWDAT_CLIENT_TOKEN" ]; then
+            {
+              echo "mwdat_application_id=$MWDAT_APPLICATION_ID"
+              echo "mwdat_client_token=$MWDAT_CLIENT_TOKEN"
+            } >> local.properties
+            echo "Credenziali DAT aggiunte: l'APK occhiali si registra dal canale Beta (Developer Mode spenta)."
+          else
+            echo "Secret MWDAT_* assenti: APK occhiali per la Developer Mode (APPLICATION_ID e CLIENT_TOKEN = 0)."
           fi
 
       - name: Build APK occhiali (flavor glasses)
