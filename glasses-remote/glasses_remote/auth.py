@@ -263,12 +263,14 @@ class IpGuard:
 
     - `api`: 20 richieste al minuto per IP su /api/pair/start e /api/v1/cmd;
     - `poll`: 40 /api/pair/poll al minuto per IP (la pagina interroga ogni 2 s);
-    - `pair_ip`: 3 pair/start all'ora per IP; `pair_global`: 10 all'ora in tutto;
+    - `pair_ip`: 8 pair/start all'ora per IP (ogni icona del Display può avere lo
+      storage suo e quindi il suo abbinamento: 4 Web App, con margine per un errore
+      ciascuna); `pair_global`: 10 all'ora in tutto;
     - 5 errori di autenticazione in 10 minuti: IP bloccato 1 ora, poi 2, 4, ...
       fino a 24 ore se l'IP ricade (blocco crescente, memoria di 24 ore).
     """
 
-    def __init__(self, api_per_min: int = 20, poll_per_min: int = 40, pair_per_ip_h: int = 3,
+    def __init__(self, api_per_min: int = 20, poll_per_min: int = 40, pair_per_ip_h: int = 8,
                  pair_global_h: int = 10, fail_limit: int = 5,
                  fail_window_s: float = 600.0, block_s: float = 3600.0,
                  block_max_s: float = 86_400.0, clock: Clock = time.monotonic) -> None:

@@ -641,15 +641,20 @@ async def test_pair_window_close(pub, phone_client):
 
 async def test_pair_start_limits(pub, remote, phone_client):
     await phone_post(phone_client, "/phone/pair/window", {"open": True})
-    codes = []
-    for _ in range(4):
-        r = await pub.post("/api/pair/start", data=b"{}", headers=public_headers())
-        codes.append(r.status)
-        if r.status == 200:
-            d = await phone_post(phone_client, "/phone/pair/deny",
-                                 {"pair_id": (await r.json())["pair_id"]})
-            assert await d.json() == {"ok": True}
-    assert codes == [200, 200, 200, 429]
+    # 8 all'ora per IP: ogni Web App a un'icona può doversi abbinare per conto suo
+    # (storage isolato), 4 icone con un errore ciascuna; 10 all'ora in tutto
+    async def starts(ip, n):
+        codes = []
+        for _ in range(n):
+            r = await pub.post("/api/pair/start", data=b"{}", headers=public_headers(ip))
+            codes.append(r.status)
+            if r.status == 200:
+                d = await phone_post(phone_client, "/phone/pair/deny",
+                                     {"pair_id": (await r.json())["pair_id"]})
+                assert await d.json() == {"ok": True}
+        return codes
+    assert await starts("203.0.113.20", 9) == [200] * 8 + [429]
+    assert await starts("203.0.113.21", 3) == [200, 200, 429]
 
 
 async def test_pair_denied(pub, remote, phone_client):

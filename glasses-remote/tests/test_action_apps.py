@@ -36,7 +36,7 @@ async def test_action_app_served(pub, folder, cmd):
     assert f'<body data-cmd="{cmd}">' in html
     assert 'name="mrbd-web-app-capable" content="yes"' in html
     # script e stile condivisi, percorsi assoluti (stessa origine, stessa chiave)
-    assert '<script src="/app.js" defer></script>' in html
+    assert re.search(r'<script src="/app\.js\?v=[0-9.]+" defer></script>', html)
     assert 'href="/style.css"' in html
     for el in ("status", "retry", "pair", "code"):
         assert f'id="{el}"' in html
@@ -239,3 +239,15 @@ async def test_once_needs_valid_signature(pub, remote, phone_client, fake_fcm):
     assert (await pub.post("/api/v1/cmd", data=body, headers=h)).status == 200
     assert (await pub.post("/api/v1/cmd", data=body, headers=h)).status == 401
     assert len(fake_fcm.messages) == 1
+
+
+async def test_script_version_same_on_every_page(pub):
+    """`?v=` cambia a ogni versione della pagina: Cloudflare tiene /app.js in cache per ore
+    (chiave con la query), e una pagina nuova con lo script vecchio non deve capitare."""
+    versions = set()
+    for prefix in ["/", *(f"/{f}/" for f in ACTION_APPS)]:
+        html = await (await pub.get(prefix, headers={"Host": HOST})).text()
+        versions.update(re.findall(r'src="/app\.js\?v=([0-9.]+)"', html))
+    assert len(versions) == 1
+    r = await pub.get(f"/app.js?v={versions.pop()}", headers={"Host": HOST})
+    assert r.status == 200 and "javascript" in r.headers["Content-Type"]

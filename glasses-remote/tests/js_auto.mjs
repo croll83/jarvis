@@ -1,6 +1,7 @@
 // Web App a un'icona per azione (web/<cartella>/index.html, <body data-cmd>): comando
 // all'apertura, una sola volta entro AUTO_MS, stessa intenzione (once) nel nuovo tentativo
-// dopo un errore di rete, pulsante Riprova. fetch, DOM e storage finti.
+// dopo un errore di rete, pulsante Riprova, uscita dopo l'esito (window.close() e pagina
+// nera). fetch, DOM e storage finti.
 // Uso: node tests/js_auto.mjs <app.js>
 import fs from 'node:fs';
 import vm from 'node:vm';
@@ -21,7 +22,7 @@ function memStore(data, { failWrites = false } = {}) {
   };
 }
 
-function makeCtx({ cmd, replies = [], local, session, hidden = false }) {
+function makeCtx({ cmd, replies = [], local, session, hidden = false, search = '' }) {
   const el = () => {
     const e = { hidden: false, said: [], listeners: {}, focus() {},
       addEventListener(ev, fn) { this.listeners[ev] = fn; } };
@@ -48,22 +49,41 @@ function makeCtx({ cmd, replies = [], local, session, hidden = false }) {
     if (r.throw) throw new TypeError('Failed to fetch');
     return { status: r.status, headers: { get: () => null }, json: async () => r.body };
   };
-  // timer veri solo per le attese brevi (nuovo tentativo dopo 1 s), il polling resta fermo
-  const setTimeout = (fn, ms) => (ms <= 1000 ? globalThis.setTimeout(fn, 5) : 0);
+  // timer veri solo per le attese brevi (nuovo tentativo dopo 1 s); quelli lunghi
+  // (polling, uscita) restano in `timers` e partono solo se il test li chiama
+  const timers = new Map();
+  let tid = 0;
+  const setTimeout = (fn, ms) => {
+    if (ms <= 1000) return globalThis.setTimeout(fn, 5);
+    timers.set(++tid, { fn, ms });
+    return tid;
+  };
+  const clearTimeout = (id) => { if (typeof id === 'number') timers.delete(id); };
+  // fa partire il timer lungo di durata ms (deve essercene esattamente uno)
+  const fire = (ms) => {
+    const hit = [...timers].filter(([, t]) => t.ms === ms);
+    if (hit.length !== 1) fail(`timer ${ms} ms: ${hit.length} invece di 1`);
+    timers.delete(hit[0][0]);
+    hit[0][1].fn();
+  };
+  const has = (ms) => [...timers.values()].some((t) => t.ms === ms);
+  const win = { closed: 0 };
   const g = {
     crypto: globalThis.crypto, TextEncoder, btoa, atob, document, fetch,
-    AbortController, setTimeout, clearTimeout() {}, console,
+    AbortController, setTimeout, clearTimeout, console,
+    location: { search },
   };
   if (local) g.localStorage = local;
   if (session) g.sessionStorage = session;
   const ctx = vm.createContext(g);
   ctx.window = ctx;
   ctx.addEventListener = (ev, fn) => { winListeners[ev] = fn; };
+  ctx.close = () => { win.closed += 1; };
   // orologio spostabile per simulare il tempo che passa (ctx.__shift in ms)
   ctx.__shift = 0;
   vm.runInContext('{ const n = Date.now; Date.now = () => n() + globalThis.__shift; }', ctx);
   vm.runInContext(src, ctx, { filename: 'app.js' });
-  return { ctx, calls, els, docListeners, winListeners };
+  return { ctx, calls, els, docListeners, winListeners, fire, has, win };
 }
 
 const dev = JSON.stringify({ device_id: 'A'.repeat(22), key: 'B'.repeat(43) });
@@ -71,6 +91,7 @@ const settle = () => new Promise((r) => globalThis.setTimeout(r, 200));
 const started = (state = { phone: 'registered', remote_on: true, mode: 'live' }) =>
   ({ status: 200, body: { ok: true, result: 'started', state } });
 const parse = (c) => JSON.parse(c.body);
+const dark = (t) => !!(t.els.app && t.els.app.hidden);
 
 // 1) prima apertura: un solo comando, con once, marcatore salvato
 let firstOnce;
@@ -232,5 +253,88 @@ const local = memStore({ 'jr.dev': dev });
   const reload = makeCtx({ cmd: 'live', local: st });
   await settle();
   if (reload.calls.length !== 0) fail('ricarica della live: comando rimandato');
+}
+// 13) uscita dopo l'esito positivo: esito visibile CLOSE_MS, poi window.close() e pagina
+//     nera, polling fermo; Resume la lascia nera; un input la riaccende senza comandi
+//     (solo stato) e dopo IDLE_MS senza input torna nera senza un'altra chiusura
+{
+  const t = makeCtx({ cmd: 'live', replies: [started()], local: memStore({ 'jr.dev': dev }) });
+  await settle();
+  if (t.els.status.textContent !== 'Live avviata') fail(`uscita: "${t.els.status.textContent}"`);
+  if (dark(t)) fail('uscita: nera prima del tempo');
+  if (!t.has(1500)) fail('uscita: chiusura non programmata');
+  t.fire(1500);
+  if (t.win.closed !== 1) fail(`uscita: window.close() chiamata ${t.win.closed} volte`);
+  if (!dark(t)) fail('uscita: pagina non nera');
+  if (t.has(3000) || t.has(15000)) fail('uscita: polling ancora attivo a pagina nera');
+  const n = t.calls.length;
+  t.docListeners.visibilitychange();
+  await settle();
+  if (t.calls.length !== n) fail('uscita: Resume a pagina nera manda richieste');
+  if (!dark(t)) fail('uscita: Resume riaccende la pagina');
+  let stopped = false;
+  t.docListeners.keydown({ preventDefault() {}, stopPropagation() { stopped = true; } });
+  await settle();
+  if (dark(t)) fail('uscita: input non riaccende');
+  if (!stopped) fail('uscita: l\'input che riaccende passa ai pulsanti');
+  const cmds = t.calls.slice(n).map((c) => parse(c).cmd);
+  if (cmds.join() !== 'status') fail(`uscita: dopo l'input ${cmds}`);
+  // il resto del gesto (click dopo pointerdown) non arriva ai pulsanti appena riaccesi
+  let eaten = false;
+  t.docListeners.click({ stopPropagation() { eaten = true; } });
+  if (!eaten) fail('uscita: il click del gesto che riaccende arriva ai pulsanti');
+  t.ctx.__shift = 1000;
+  eaten = false;
+  t.docListeners.click({ stopPropagation() { eaten = true; } });
+  if (eaten) fail('uscita: un tocco dopo il risveglio non arriva ai pulsanti');
+  // input a pagina accesa: rinvia il nero (un solo timer)
+  t.docListeners.keydown({});
+  t.fire(20000);
+  if (!dark(t)) fail('uscita: inattività senza nero');
+  if (t.win.closed !== 1) fail('uscita: inattività chiama window.close()');
+}
+
+// 14) esito negativo: niente chiusura, testo leggibile, nero dopo IDLE_MS
+{
+  const t = makeCtx({ cmd: 'ask', local: memStore({ 'jr.dev': dev }),
+    replies: [{ status: 200, body: { ok: false, reason: 'no_phone', state: {} } }] });
+  await settle();
+  if (t.has(1500)) fail('errore: chiusura programmata');
+  if (dark(t)) fail('errore: pagina già nera');
+  t.fire(20000);
+  if (!dark(t) || t.win.closed !== 0) fail('errore: nero o chiusura sbagliati');
+}
+
+// 15) Stop: esce anche lui; "già inviato" (ricarica nella finestra) resta acceso IDLE_MS
+{
+  const st = memStore({ 'jr.dev': dev });
+  const s = makeCtx({ cmd: 'stop', local: st, replies: [{ status: 200, body: { ok: true,
+    result: 'stopped', state: { phone: 'registered', remote_on: true, mode: 'idle' } } }] });
+  await settle();
+  s.fire(1500);
+  if (s.win.closed !== 1 || !dark(s)) fail('stop: non esce');
+  const a = makeCtx({ cmd: 'ask', local: st, replies: [started()] });
+  await settle();
+  const again = makeCtx({ cmd: 'ask', local: st });
+  await settle();
+  if (again.calls.length !== 0) fail('già inviato: comando rimandato');
+  if (again.has(1500)) fail('già inviato: chiusura programmata');
+  if (!again.has(20000)) fail('già inviato: nero non programmato');
+  if (a.win.closed !== 0) fail('chiedi: chiusa prima del tempo');
+}
+
+// 16) ?resta (prove dal PC): nessuna uscita
+{
+  const t = makeCtx({ cmd: 'live', search: '?resta', replies: [started()],
+    local: memStore({ 'jr.dev': dev }) });
+  await settle();
+  if (t.has(1500) || t.has(20000)) fail('resta: uscita programmata');
+}
+
+// 17) non abbinato: mai nera (serve il pulsante Abbina)
+{
+  const t = makeCtx({ cmd: 'live', local: memStore({}) });
+  await settle();
+  if (t.has(1500) || t.has(20000)) fail('non abbinato: uscita programmata');
 }
 console.log('ok');
