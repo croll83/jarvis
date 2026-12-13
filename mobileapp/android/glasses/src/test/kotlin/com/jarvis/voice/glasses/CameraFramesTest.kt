@@ -78,4 +78,14 @@ class CameraFramesTest {
         assertEquals(4_000L, CameraFrames.effectiveBudget(4_000))
         assertEquals(listOf(2, 7, 15), CameraFrames.HOLD_FPS)
     }
+
+    @Test fun sampleSize_powerOfTwo_rejectsHugeSources() {
+        assertEquals(1, CameraFrames.sampleSize(320, 200, 320, 4096))
+        assertEquals(1, CameraFrames.sampleSize(500, 300, 320, 4096))
+        assertEquals(2, CameraFrames.sampleSize(640, 480, 320, 4096))
+        assertEquals(8, CameraFrames.sampleSize(4096, 4096, 320, 4096))
+        assertEquals(null, CameraFrames.sampleSize(10_000, 10_000, 320, 4096))
+        assertEquals(null, CameraFrames.sampleSize(0, 100, 320, 4096))
+        assertEquals(null, CameraFrames.sampleSize(-1, -1, 320, 4096))
+    }
 }

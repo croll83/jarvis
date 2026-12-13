@@ -892,7 +892,7 @@ class JarvisControllerLiveTapTest {
         }
     }
 
-    @Test fun phase34_phraseQueue_onePerInterval_flushedByCallerAndClear() {
+    @Test fun phase34_phraseQueue_onePerInterval_keptByCallerFlushedByClear() {
         build(phraseMinMs = 400)
         val hub = glassesLive(fullAccept)
         val t0 = System.currentTimeMillis()
@@ -907,15 +907,16 @@ class JarvisControllerLiveTapTest {
         awaitLine("Pepe a piacere.")
         assertTrue(System.currentTimeMillis() - t0 >= 750)
 
-        // la riga del chiamante passa subito e svuota la coda del modello
+        // la riga del chiamante (spesso in ritardo) passa subito, ma le frasi del modello in coda
+        // restano e arrivano dopo, una per intervallo (review 13/12)
         hub.send("""{"type":"transcript","call_id":"$CALL","role":"assistant","text":"Altro?"}""")
         hub.send("""{"type":"transcript","call_id":"$CALL","role":"assistant","text":"Ancora una cosa."}""")
         hub.send("""{"type":"transcript","call_id":"$CALL","role":"caller","text":"Basta così"}""")
         awaitLine("Basta così")
         assertTrue(c.liveLine.value!!.fromUser)
         assertTrue(c.liveLine.value!!.turn > firstTurn)
-        Thread.sleep(900)
-        assertEquals("Basta così", c.liveLine.value!!.text)
+        awaitLine("Ancora una cosa.")
+        assertFalse(c.liveLine.value!!.fromUser)
 
         // barge-in: le frasi in coda non arrivano più
         hub.send("""{"type":"transcript","call_id":"$CALL","role":"assistant","text":"Uno."}""")
@@ -941,5 +942,29 @@ class JarvisControllerLiveTapTest {
 
     private companion object {
         const val CALL = "ab12cd34"
+    }
+
+    @Test fun phase34_lensContentOff_offerWithoutPeerTools() {
+        // Preferenza "Contenuti di Jarvis sulla lente" spenta: Gemini non vede gli strumenti
+        build()
+        orch.liveOnWake = false
+        c.liveDevice = HubLiveStart.DEVICE_GLASSES
+        c.livePeerTools = HubClient.LENS_PEER_TOOLS
+        c.livePeerToolsEnabled = { false }
+        c.liveCaps = HubClient.LENS_CAPS
+        c.liveVideo = { true }
+        c.requestLive()
+        val req = orch.next("live_start").getString("req_id")
+        awaitCall("capture")
+        repeat(25) { c.feedMicFrame(voice()) }
+        orch.send(hubStart(req))
+        val hub = acceptHub()
+        val offer = hub.json()
+        assertFalse(offer.has("peer_tools"))
+        assertEquals(HubClient.LENS_CAPS.size, offer.getJSONArray("caps").length())
+        hub.send("""{"type":"accept","call_id":"$CALL","video":true,"caps":["look"]}""")
+        assertEquals(req, orch.next("live_session_active").getString("req_id"))
+        c.endLiveSession()
+        orch.next("live_session_end")
     }
 }

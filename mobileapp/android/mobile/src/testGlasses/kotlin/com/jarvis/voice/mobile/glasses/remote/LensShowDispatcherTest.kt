@@ -15,6 +15,7 @@ class LensShowDispatcherTest {
     private var view = LensShowDispatcher.GlassesView(known = true, connected = true, hingeOpen = true, worn = true)
     private var lensOk = true
     private val shown = mutableListOf<Pair<LensContent, String>>()
+    private val waits = mutableListOf<Long>()
     private val acks = mutableListOf<ShowAck>()
     private val fetched = mutableListOf<String>()
 
@@ -22,8 +23,9 @@ class LensShowDispatcherTest {
         override fun enabled() = enabled
         override fun fetch(id: String): RemoteApi.ShowFetch { fetched += id; return fetch }
         override fun glasses() = view
-        override fun show(content: LensContent, id: String): Boolean {
+        override fun show(content: LensContent, id: String, waitMs: Long): Boolean {
             shown += content to id
+            waits += waitMs
             now += 1_840
             return lensOk
         }
@@ -86,5 +88,29 @@ class LensShowDispatcherTest {
         assertEquals(ShowAck.LENS_FAILED, a.reason)
         assertEquals(false, a.toJson().getBoolean("ok"))
         assertEquals("lens_failed", a.toJson().getString("reason"))
+    }
+
+    @Test fun ackCarriesFcmPriorityAndLatency() {
+        // glasses-remote logga prio e avvisa se è normal: senza, le prove F8 e F9 non si misurano
+        val a = d.run("s2", receivedAt = now, meta = PushMeta(PushMeta.NORMAL, 350))
+        val j = a.toJson()
+        assertEquals("normal", j.getString("prio"))
+        assertEquals(350L, j.getLong("fcm_lat_ms"))
+        enabled = false
+        val f = d.run("s3", receivedAt = now, meta = PushMeta(PushMeta.HIGH, null)).toJson()
+        assertEquals("high", f.getString("prio"))
+        assertTrue(!f.has("fcm_lat_ms"))
+        assertTrue(!ShowAck.shown("x", 1).toJson().has("prio"))
+    }
+
+    @Test fun lensWaitCountsFromTheFcmReceipt() {
+        // Da freddo il tempo passato prima della lente (processo, scaricamento) si toglie dall'attesa
+        val received = now
+        now += 3_000
+        assertEquals(LensShowDispatcher.SHOW_DEADLINE_MS - 3_000, d.lensWaitMs(received))
+        now += 20_000
+        assertEquals(LensShowDispatcher.MIN_WAIT_MS, d.lensWaitMs(received))
+        run()  // ricevuto adesso: tutta l'attesa
+        assertEquals(LensShowDispatcher.SHOW_DEADLINE_MS, waits.last())
     }
 }

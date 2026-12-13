@@ -15,7 +15,7 @@ class LiveGlassesHealthTest {
     private fun glasses(hinge: Boolean? = true, link: GlassesLinkState? = GlassesLinkState.CONNECTED, thermal: String = "NONE") =
         h.onEvent(Event.Glasses(link, hinge, thermal), now)
 
-    private fun tick() = h.onEvent(Event.Tick, now)
+    private fun tick(hinge: Boolean? = null, link: GlassesLinkState? = null) = h.onEvent(Event.Tick(hinge, link), now)
 
     @Test fun foldFor20s_endsTheLive() {
         assertEquals(listOf(Action.FoldStarted(LiveGlassesHealth.FOLD_END_LIVE_MS)), glasses(hinge = false))
@@ -41,6 +41,19 @@ class LiveGlassesHealthTest {
         assertEquals(listOf(Action.FoldStarted(LiveGlassesHealth.FOLD_END_LIVE_MS)), h.onEvent(Event.StreamError("HINGE_CLOSED"), now))
         now = LiveGlassesHealth.FOLD_END_LIVE_MS
         assertEquals(listOf(Action.EndLive(LiveGlassesHealth.FOLD_END_WHY)), tick())
+    }
+
+    @Test fun hingeClosedStreamError_cancelledByTicksWithTheHingeOpen() {
+        // GlassesSdk.devices non riemette metadati uguali: la cerniera aperta arriva solo col Tick
+        h.onEvent(Event.StreamError("HINGE_CLOSED"), now)
+        now = LiveGlassesHealth.HINGE_STALE_MS - 1
+        assertEquals(emptyList<Action>(), tick(hinge = true, link = GlassesLinkState.CONNECTED))
+        now = LiveGlassesHealth.HINGE_STALE_MS
+        // scollegati: potrebbero essere piegati davvero, il timer resta
+        assertEquals(emptyList<Action>(), tick(hinge = true, link = GlassesLinkState.DISCONNECTED))
+        assertEquals(listOf<Action>(Action.FoldCancelled), tick(hinge = true, link = GlassesLinkState.CONNECTED))
+        now = LiveGlassesHealth.FOLD_END_LIVE_MS * 2
+        assertEquals(emptyList<Action>(), tick(hinge = true, link = GlassesLinkState.CONNECTED))
     }
 
     @Test fun linkLostFor120s_warnsOnThePhone_andClearsWhenBack() {

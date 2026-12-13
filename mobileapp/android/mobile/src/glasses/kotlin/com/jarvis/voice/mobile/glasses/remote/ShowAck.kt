@@ -12,6 +12,10 @@ data class ShowAck(
     val reason: String? = null,
     /** Dalla ricezione del messaggio FCM alla card sulla lente. */
     val latMs: Long? = null,
+    /** Priorità con cui FCM ha consegnato il messaggio (`high` o `normal`), per le prove F8 e F9. */
+    val prio: String? = null,
+    /** Dall'invio di FCM alla ricezione sul telefono (sentTime di FCM). */
+    val fcmLatMs: Long? = null,
 ) {
     fun toJson(): JSONObject = JSONObject().put("id", id).put("ok", ok).apply {
         if (ok) {
@@ -20,7 +24,12 @@ data class ShowAck(
         } else {
             put("reason", reason ?: BAD_CONTENT)
         }
+        prio?.let { put("prio", it) }
+        fcmLatMs?.let { put("fcm_lat_ms", it.coerceAtLeast(0L)) }
     }
+
+    /** Lo stesso esito con come è arrivato il messaggio FCM (null = sconosciuto). */
+    fun with(meta: PushMeta?): ShowAck = if (meta == null) this else copy(prio = meta.prio, fcmLatMs = meta.latMs)
 
     companion object {
         const val RESULT_SHOWN = "shown"

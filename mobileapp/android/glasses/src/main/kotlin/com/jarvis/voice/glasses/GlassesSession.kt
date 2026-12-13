@@ -873,12 +873,26 @@ class GlassesSession(private val scope: CoroutineScope) {
     private fun bitmapOf(bytes: ByteArray): Bitmap? {
         lastImage?.let { (b, bmp) -> if (b === bytes) return bmp }
         val bmp = try {
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.let { src ->
-                val (w, h) = CameraFrames.scaledSize(src.width, src.height, IMAGE_MAX_SIDE)
-                if (w == src.width && h == src.height) src else Bitmap.createScaledBitmap(src, w, h, true)
+            // Prima solo le dimensioni: una PNG di 256 KB può valere 10000x10000 (400 MB di ARGB), e
+            // un OutOfMemoryError farebbe cadere il service con la live (review 13/12)
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            val sample = CameraFrames.sampleSize(bounds.outWidth, bounds.outHeight, IMAGE_MAX_SIDE, IMAGE_MAX_SOURCE_SIDE)
+            if (sample == null) {
+                Log.w(tag, "immagine della card rifiutata: ${bounds.outWidth}x${bounds.outHeight}")
+                null
+            } else {
+                val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)?.let { src ->
+                    val (w, h) = CameraFrames.scaledSize(src.width, src.height, IMAGE_MAX_SIDE)
+                    if (w == src.width && h == src.height) src else Bitmap.createScaledBitmap(src, w, h, true)
+                }
             }
         } catch (e: Exception) {
             Log.w(tag, "immagine della card non decodificata: ${e.javaClass.simpleName} ${e.message}")
+            null
+        } catch (e: OutOfMemoryError) {
+            Log.w(tag, "immagine della card troppo grande in memoria")
             null
         }
         lastImage = bytes to bmp
@@ -932,6 +946,8 @@ class GlassesSession(private val scope: CoroutineScope) {
         const val MAX_SESSION_REVIVALS = 2
         /** Lato lungo dell'immagine di un contenuto sulla lente (600x600). */
         const val IMAGE_MAX_SIDE = 320
+        /** Lato massimo dell'immagine di partenza, come in glasses-remote e nell'orchestrator. */
+        const val IMAGE_MAX_SOURCE_SIDE = 4096
 
         /**
          * Touchpad, Neural Band (Nav e Select) e tasto di cattura. Non il trascinamento della band

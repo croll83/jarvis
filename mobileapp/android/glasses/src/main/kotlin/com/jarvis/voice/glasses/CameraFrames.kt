@@ -81,6 +81,18 @@ object CameraFrames {
         return maxOf(1, Math.round(w * f).toInt()) to maxOf(1, Math.round(h * f).toInt())
     }
 
+    /**
+     * `inSampleSize` di BitmapFactory (potenza di 2) perché la decodifica abbia il lato lungo non
+     * sotto [targetSide] ma senza sprechi; null = dimensioni illeggibili o lato oltre [maxSource]
+     * (immagine da rifiutare prima di decodificarla).
+     */
+    fun sampleSize(w: Int, h: Int, targetSide: Int, maxSource: Int): Int? {
+        if (w <= 0 || h <= 0 || w > maxSource || h > maxSource) return null
+        var sample = 1
+        while (maxOf(w, h) / (sample * 2) >= targetSide) sample *= 2
+        return sample
+    }
+
     /** Da dove prendere l'immagine di uno `snapshot` dell'hub. */
     enum class Source {
         /** La foto nitida scattata col tasto di cattura poco fa. */

@@ -164,12 +164,22 @@ data class LensContent(
             else -> null
         }
 
-        private fun toolText(v: Any?, max: Int): String? = (v as? String)?.trim()?.takeIf { it.isNotEmpty() }?.take(max)
+        private fun toolText(v: Any?, max: Int): String? = (v as? String)?.trim()?.takeIf { it.isNotEmpty() }?.takeCodePoints(max)
+
+        /**
+         * Caratteri come li conta Python (code point), non unità UTF-16: un'emoji vale 1 anche qui,
+         * come nell'orchestrator, in glasses-remote e nell'hub (review 13/12).
+         */
+        internal fun String.codePointLength(): Int = codePointCount(0, length)
+
+        /** I primi [n] code point, senza spezzare una coppia surrogata. */
+        internal fun String.takeCodePoints(n: Int): String =
+            if (codePointLength() <= n) this else substring(0, offsetByCodePoints(0, n))
 
         /** Stringa da 1 a [max] caratteri, senza caratteri di controllo tranne l'a capo. */
         private fun text(v: Any?, max: Int): String? {
             val s = v as? String ?: return null
-            if (s.isEmpty() || s.length > max) return null
+            if (s.isEmpty() || s.codePointLength() > max) return null
             if (s.any { it != '\n' && Character.isISOControl(it) }) return null
             return s
         }

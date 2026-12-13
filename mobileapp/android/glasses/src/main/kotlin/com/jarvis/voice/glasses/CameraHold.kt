@@ -12,8 +12,11 @@ package com.jarvis.voice.glasses
  *  - cerniera chiusa (`hingeOpen` falso o `HINGE_CLOSED`): `{on:false, reason:"hinge"}`, pronta
  *    quando si riapre;
  *  - errore dello stream (`PEAK_POWER_LIMIT`, `STREAM_ERROR`, `TIMEOUT`, apertura fallita):
- *    `{on:false, reason:"error"}`, un solo nuovo tentativo dopo [ERROR_RETRY_MS];
- *  - impostazione spenta durante la live: `{on:false, reason:"user_off"}`;
+ *    hold rilasciato, un solo nuovo tentativo dopo [ERROR_RETRY_MS]; all'hub `{on:true}`, perché
+ *    la foto a richiesta (come nella 0.6.3) resta possibile;
+ *  - impostazione spenta durante la live: hold rilasciato, all'hub `{on:true}` (foto a richiesta).
+ *  Solo caldo, batteria e cerniera dicono all'hub `on:false`: lì nemmeno la foto a richiesta
+ *  riuscirebbe. Un `on:false` per un solo errore lasciava l'hub senza `guarda` (review 13/12);
  *  - muto dal tocco singolo: `{on:true, paused:true, reason:"muted"}`;
  *  - sessione in pausa: `{on:true, paused:true, reason:"session_paused"}`;
  *  - altrimenti `{on:true, paused:false}` e, con l'impostazione accesa, stream tenuto aperto.
@@ -92,8 +95,9 @@ class CameraHold(private val clock: () -> Long) {
             batteryBlocked -> Video(false, false, REASON_BATTERY) to REASON_BATTERY
             thermalBlocked -> Video(false, false, REASON_THERMAL) to REASON_THERMAL
             hinge -> Video(false, false, REASON_HINGE) to REASON_HINGE
-            errorActive -> Video(false, false, REASON_ERROR) to REASON_ERROR
-            userOff -> Video(false, false, REASON_USER_OFF) to REASON_USER_OFF
+            // Hold rilasciato, fotocamera a richiesta: per l'hub resta accesa (snapshot come nella 0.6.3)
+            errorActive -> Video(true, false) to REASON_ERROR
+            userOff -> Video(true, false) to REASON_USER_OFF
             i.muted -> Video(true, true, REASON_MUTED) to REASON_MUTED
             i.sessionPaused -> Video(true, true, REASON_SESSION_PAUSED) to REASON_SESSION_PAUSED
             !i.prefOn -> Video(true, false) to REASON_PREF_OFF
