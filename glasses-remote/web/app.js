@@ -1,20 +1,17 @@
 'use strict';
-// Telecomando Jarvis per Meta Ray-Ban Display. Firma: vedi glasses_remote/auth.py.
-// Due usi: la pagina con i pulsanti (/) e le Web App a un'icona per azione (/chiedi/,
-// /live/, /stop/, <body data-cmd>), che mandano il comando appena si aprono e, appena
-// arriva l'esito positivo, si tolgono di mezzo (window.close(), poi pagina nera).
+// Telecomando Jarvis per Meta Ray-Ban Display (firma: glasses_remote/auth.py). Pagina
+// con i pulsanti (/) e Web App a un'icona (<body data-cmd>): comando all'apertura, poi
+// uscita (README).
 var DEV_KEY = 'jr.dev';
 var SKEW_KEY = 'jr.skew';
 // marcatore dell'ultimo invio di ogni comando: niente secondo invio automatico entro
-// AUTO_MS (Restart, ricarica, ritorno dalla cache), solo col pulsante Riprova. Non vale se
-// dopo è partito un altro comando (live, stop, live di nuovo) e mai per lo stop, sempre
-// sicuro da ripetere.
+// AUTO_MS (Restart, ricarica, cache), solo con Riprova. Non vale dopo un altro comando,
+// per lo stop, e con l'esito già arrivato se il telefono è di nuovo a riposo (README).
 var MARK_KEY = 'jr.auto.';
 var LAST = 'last';
 var AUTO_MS = 20000;
-// Web App a un'icona: esito positivo visibile CLOSE_MS, poi window.close() e pagina nera
-// (il nero non accende la lente). Le doc Meta v1.1 non hanno un'API per uscire. Altri
-// esiti: nera dopo IDLE_MS senza input. Un input la riaccende. ?resta: sempre accesa.
+// esito positivo visibile CLOSE_MS, poi window.close() e pagina nera (il nero non accende
+// la lente); altri esiti: nera dopo IDLE_MS senza input. ?resta: sempre accesa.
 var CLOSE_MS = 1500;
 var IDLE_MS = 20000;
 var enc = new TextEncoder();
@@ -98,7 +95,7 @@ function setDark(on) {
     if (f && f.blur && f !== document.body) f.blur();
   }
 }
-// input dell'utente: a pagina nera riaccende (e l'input non agisce), altrimenti rinvia il nero
+// input: a pagina nera riaccende (senza agire), altrimenti rinvia il nero
 function onInput(e) {
   if (!AUTO) return;
   // il resto del gesto che ha riacceso (keyup, click dopo pointerdown) non tocca i pulsanti
@@ -126,9 +123,8 @@ function loadSkew() {
   var v = Number(localStorage.getItem(SKEW_KEY));
   skew = isFinite(v) ? v : 0;
 }
-// Marcatore in localStorage (condiviso tra le Web App dello stesso host, sopravvive al
-// Restart) e in sessionStorage (se localStorage è pieno o negato); in memoria come ultima
-// risorsa. Vale il più recente.
+// Marcatore in localStorage (sopravvive al Restart), sessionStorage (localStorage pieno o
+// negato) e in memoria. Vale il più recente.
 var memMark = {};
 function stores() {
   var out = [];
@@ -205,8 +201,7 @@ async function post(path, body, headers) {
   } finally { clearTimeout(to); }
 }
 
-// once: id dell'intenzione (un'apertura o un tocco). Si riusa solo per ripetere la stessa
-// richiesta dopo un errore di rete: il servizio non la manda due volte al telefono.
+// once: id dell'intenzione, riusato solo nel nuovo tentativo dopo un errore di rete
 async function sendCmd(cmd, retried, once) {
   var body = JSON.stringify(once ? { cmd: cmd, once: once } : { cmd: cmd });
   var ts = String(Math.round(Date.now() + skew));
@@ -275,10 +270,29 @@ function recentlySent() {
   return m;
 }
 
-// Web App a un'icona: comando all'apertura, salvo un invio recente (recentlySent)
+// telefono in un turno o in una live per il servizio; null = non si sa
+async function phoneBusy() {
+  try {
+    var r = await sendCmd('status', false);
+    if (r.status !== 200 || !r.data) return null;
+    if (r.data.state) state = r.data.state;
+    var mode = r.data.state && r.data.state.mode;
+    return mode === 'turn' || mode === 'live';
+  } catch (e) { return null; }
+}
+
+// Web App a un'icona: comando all'apertura, salvo un invio recente (recentlySent) con il
+// telefono occupato o stato ignoto. Senza esito (txt vuoto) blocca e basta.
 async function autoRun() {
   if (!AUTO || !dev || needPair || busy) return false;
   var m = recentlySent();
+  if (m && m.txt) {
+    busy = true;
+    var b;
+    try { b = await phoneBusy(); } finally { busy = false; }
+    if (!dev || needPair) { render(); return false; }
+    if (b === false) m = null;
+  }
   if (m) {
     var age = Date.now() - m.t;
     var s = Math.max(1, Math.round(age / 1000)) + ' s fa';
@@ -372,9 +386,7 @@ async function init() {
   ['ask', 'live', 'stop'].forEach((c) => { if ($(c)) $(c).addEventListener('click', () => act(c)); });
   if ($('retry')) $('retry').addEventListener('click', () => act(AUTO));
   $('pair').addEventListener('click', pair);
-  // Resume dal menu universale (la pagina non si ricarica) o ritorno dopo la sessione
-  // della lente: solo lo stato, mai un comando (una live non voluta è peggio di un tocco).
-  // Una Web App a un'icona già uscita (nera) resta nera: si riaccende con un input.
+  // Resume o ritorno dopo la lente: solo lo stato, mai un comando; nera resta nera
   document.addEventListener('visibilitychange', () => {
     if (document.hidden || dark) clearTimeout(timer);
     else refresh().then(schedule);

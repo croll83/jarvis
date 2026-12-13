@@ -91,6 +91,11 @@ const settle = () => new Promise((r) => globalThis.setTimeout(r, 200));
 const started = (state = { phone: 'registered', remote_on: true, mode: 'live' }) =>
   ({ status: 200, body: { ok: true, result: 'started', state } });
 const parse = (c) => JSON.parse(c.body);
+// stato letto dal servizio (status): modalità del telefono
+const statusOf = (mode) => ({ status: 200, body: { ok: true, result: 'status',
+  state: { phone: 'registered', remote_on: true, mode } } });
+// comandi veri, senza le letture dello stato
+const sent = (calls) => calls.map(parse).filter((b) => b.cmd !== 'status');
 const dark = (t) => !!(t.els.app && t.els.app.hidden);
 
 // 1) prima apertura: un solo comando, con once, marcatore salvato
@@ -112,15 +117,17 @@ const local = memStore({ 'jr.dev': dev });
 
 // 2) ricarica (Restart) entro la finestra: nessun comando, stato visibile, Riprova manda di nuovo
 {
-  const { calls, els } = makeCtx({ cmd: 'live', replies: [started()], local });
+  // la live è ancora in corso secondo il servizio
+  const { calls, els } = makeCtx({ cmd: 'live', replies: [statusOf('live'), started()], local });
   await settle();
-  if (calls.length !== 0) fail(`ricarica: ${calls.length} richieste invece di 0`);
+  if (sent(calls).length !== 0) fail(`ricarica: ${sent(calls).length} comandi invece di 0`);
+  if (calls.length !== 1) fail(`ricarica: ${calls.length} richieste invece di 1 (stato)`);
   if (!/Live avviata, \d+ s fa\. Riprova/.test(els.status.textContent)) fail(`ricarica: "${els.status.textContent}"`);
   if (els.retry.hidden) fail('ricarica: Riprova nascosto');
   els.retry.listeners.click();
   await settle();
-  if (calls.length !== 1 || parse(calls[0]).cmd !== 'live') fail('Riprova: comando non inviato');
-  if (parse(calls[0]).once === firstOnce) fail('Riprova: once riusato per una nuova intenzione');
+  if (sent(calls).length !== 1 || sent(calls)[0].cmd !== 'live') fail('Riprova: comando non inviato');
+  if (sent(calls)[0].once === firstOnce) fail('Riprova: once riusato per una nuova intenzione');
 }
 
 // 3) altra Web App dello stesso host (chiedi): il marcatore è per comando
@@ -159,15 +166,21 @@ const local = memStore({ 'jr.dev': dev });
   await settle();
   if (calls.length !== 2) fail(`rete giù: ${calls.length} richieste invece di 2`);
   if (els.status.textContent !== 'Rete non disponibile') fail(`rete giù: "${els.status.textContent}"`);
-  const again = makeCtx({ cmd: 'live', local: st });
+  // stato non leggibile (rete ancora giù): resta bloccato
+  const again = makeCtx({ cmd: 'live', local: st, replies: [{ throw: true }] });
   await settle();
-  if (again.calls.length !== 0) fail('rete giù: la ricarica rimanda il comando');
+  if (sent(again.calls).length !== 0) fail('rete giù: la ricarica rimanda il comando');
+  // il comando era arrivato lo stesso (live in corso): resta bloccato
+  const busyNow = makeCtx({ cmd: 'live', local: st, replies: [statusOf('live')] });
+  await settle();
+  if (sent(busyNow.calls).length !== 0) fail('rete giù: comando rimandato con la live in corso');
 }
 
 // 7) Resume (visibilitychange) e ritorno dalla cache: mai un secondo comando entro la finestra
 {
   const st = memStore({ 'jr.dev': dev });
-  const { ctx, calls, docListeners, winListeners } = makeCtx({ cmd: 'live', replies: [started()], local: st });
+  const { ctx, calls, docListeners, winListeners } = makeCtx({ cmd: 'live',
+    replies: [started(), statusOf('live'), statusOf('live')], local: st });
   await settle();
   docListeners.visibilitychange();
   await settle();
@@ -195,9 +208,9 @@ const local = memStore({ 'jr.dev': dev });
   await settle();
   if (first.calls.length !== 1) fail('sessionStorage: primo comando mancante');
   if (!('jr.auto.live' in session.data)) fail('sessionStorage: marcatore non salvato');
-  const again = makeCtx({ cmd: 'live', local: ro, session });
+  const again = makeCtx({ cmd: 'live', local: ro, session, replies: [statusOf('live')] });
   await settle();
-  if (again.calls.length !== 0) fail('sessionStorage: la ricarica rimanda il comando');
+  if (sent(again.calls).length !== 0) fail('sessionStorage: la ricarica rimanda il comando');
 }
 
 // 9) non abbinato: nessuna richiesta, Abbina visibile
@@ -250,9 +263,9 @@ const local = memStore({ 'jr.dev': dev });
   const live3 = makeCtx({ cmd: 'live', replies: [started()], local: st });
   await settle();
   if (live3.calls.length !== 1) fail('live dopo stop: non inviata');
-  const reload = makeCtx({ cmd: 'live', local: st });
+  const reload = makeCtx({ cmd: 'live', local: st, replies: [statusOf('live')] });
   await settle();
-  if (reload.calls.length !== 0) fail('ricarica della live: comando rimandato');
+  if (sent(reload.calls).length !== 0) fail('ricarica della live: comando rimandato');
 }
 // 13) uscita dopo l'esito positivo: esito visibile CLOSE_MS, poi window.close() e pagina
 //     nera, polling fermo; Resume la lascia nera; un input la riaccende senza comandi
@@ -315,9 +328,9 @@ const local = memStore({ 'jr.dev': dev });
   if (s.win.closed !== 1 || !dark(s)) fail('stop: non esce');
   const a = makeCtx({ cmd: 'ask', local: st, replies: [started()] });
   await settle();
-  const again = makeCtx({ cmd: 'ask', local: st });
+  const again = makeCtx({ cmd: 'ask', local: st, replies: [statusOf('turn')] });
   await settle();
-  if (again.calls.length !== 0) fail('già inviato: comando rimandato');
+  if (sent(again.calls).length !== 0) fail('già inviato: comando rimandato');
   if (again.has(1500)) fail('già inviato: chiusura programmata');
   if (!again.has(20000)) fail('già inviato: nero non programmato');
   if (a.win.closed !== 0) fail('chiedi: chiusa prima del tempo');
@@ -336,5 +349,37 @@ const local = memStore({ 'jr.dev': dev });
   const t = makeCtx({ cmd: 'live', local: memStore({}) });
   await settle();
   if (t.has(1500) || t.has(20000)) fail('non abbinato: uscita programmata');
+}
+
+// 18) storage per Web App (Display): Chiedi riaperta entro la finestra a turno finito
+//     manda di nuovo; con il turno in corso o senza esito (invio interrotto) no
+{
+  const chiedi = memStore({ 'jr.dev': dev });
+  const turn = () => started({ phone: 'registered', remote_on: true, mode: 'turn' });
+  const a1 = makeCtx({ cmd: 'ask', replies: [turn()], local: chiedi });
+  await settle();
+  if (sent(a1.calls).length !== 1) fail('chiedi di nuovo: primo comando mancante');
+  // turno ancora in corso: bloccata, con il motivo
+  const a2 = makeCtx({ cmd: 'ask', replies: [statusOf('turn')], local: chiedi });
+  await settle();
+  if (sent(a2.calls).length !== 0) fail('chiedi di nuovo: inviata con il turno in corso');
+  if (!/Parla pure, \d+ s fa/.test(a2.els.status.textContent)) fail(`chiedi di nuovo: "${a2.els.status.textContent}"`);
+  // turno finito (lo Stop di un'altra icona non si vede da qui): comando nuovo, once nuovo
+  const a3 = makeCtx({ cmd: 'ask', replies: [statusOf('idle'), turn()], local: chiedi });
+  await settle();
+  const c3 = sent(a3.calls);
+  if (c3.length !== 1 || c3[0].cmd !== 'ask') fail('chiedi di nuovo: turno finito ma comando bloccato');
+  if (c3[0].once === sent(a1.calls)[0].once) fail('chiedi di nuovo: once riusato');
+  if (a3.els.status.textContent !== 'Parla pure') fail(`chiedi di nuovo: "${a3.els.status.textContent}"`);
+  if (!a3.has(1500)) fail('chiedi di nuovo: uscita non programmata');
+  // stato non disponibile: resta bloccata
+  const a4 = makeCtx({ cmd: 'ask', replies: [{ status: 503, body: null }], local: chiedi });
+  await settle();
+  if (sent(a4.calls).length !== 0) fail('chiedi di nuovo: inviata senza stato');
+  // invio senza esito (pagina chiusa durante l'invio): bloccata senza chiedere lo stato
+  chiedi.data['jr.auto.ask'] = JSON.stringify({ t: Date.now(), txt: '' });
+  const a5 = makeCtx({ cmd: 'ask', replies: [statusOf('idle')], local: chiedi });
+  await settle();
+  if (a5.calls.length !== 0) fail(`invio senza esito: ${a5.calls.length} richieste invece di 0`);
 }
 console.log('ok');
