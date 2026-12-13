@@ -107,8 +107,9 @@ class GlassesCamera(private val session: GlassesSession, private val scope: Coro
     /**
      * Come [available], ma con il permesso mai letto (UNKNOWN: DAT non ancora pronto all'avvio,
      * lettura dell'ingresso non ancora tornata) lo rilegge prima, al più per [timeoutMs]. Blocca:
-     * va chiamata fuori dal thread principale (decide `video` dell'offer sul thread della WebSocket
-     * dell'orchestrator, al live_session_start; di solito la lettura dell'ingresso è già tornata).
+     * va chiamata fuori dal thread principale e da quello della WebSocket dell'orchestrator (decide
+     * `video` dell'offer sul thread dell'hub, dopo la connect; di solito la lettura dell'ingresso è
+     * già tornata).
      */
     fun availableNow(timeoutMs: Long = PERMISSION_READ_MS): Boolean {
         if (permission == CameraPermission.UNKNOWN && enabled() && GlassesSdk.registration.value == Registration.REGISTERED) {

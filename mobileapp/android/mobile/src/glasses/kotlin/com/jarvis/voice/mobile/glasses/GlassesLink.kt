@@ -250,7 +250,8 @@ object GlassesLink {
         val cam = camera
         c.snapshotProvider = { fresh -> cam.snapshot(fresh) }
         c.liveVideo = {
-            // Al live_session_start, prima dell'offer: il permesso mai letto si rilegge qui (al più 500 ms)
+            // Sul thread dell'hub subito prima dell'offer (non su quello della WebSocket
+            // dell'orchestrator): il permesso mai letto si rilegge qui, al più 500 ms
             val on = cam.availableNow()
             if (on) Log.i(TAG, "live con la fotocamera degli occhiali: video:true nell'offer")
             else Log.w(TAG, "live senza fotocamera (video non nell'offer): ${cam.unavailableReason() ?: "permesso non letto in tempo"}")
@@ -468,7 +469,9 @@ object GlassesLink {
             return
         }
         val c = controller
-        val action = GlassesControls.decide(input, c.liveHub.value, c.state.value, camera.available())
+        // In live il tasto di cattura scatta solo se l'hub di questa live usa la fotocamera
+        // (offer con video, accept che non l'ha rifiutata): altrimenti la foto non servirebbe
+        val action = GlassesControls.decide(input, c.liveHub.value, c.state.value, camera.available() && c.liveVideoActive)
         Log.i(TAG, "comando occhiali $input: $action")
         runAction(action)
     }
@@ -484,7 +487,11 @@ object GlassesLink {
         val c = controller
         when (action) {
             GlassesControls.Action.LOOK -> if (captureDebounced()) look()
-            GlassesControls.Action.NO_CAMERA -> if (captureDebounced()) showNotice(GlassesControls.NO_CAMERA_NOTICE)
+            GlassesControls.Action.NO_CAMERA -> if (captureDebounced()) {
+                val notice = GlassesControls.noCameraNotice(cameraReady = camera.available())
+                Log.i(TAG, "tasto di cattura in live senza fotocamera: $notice (${camera.unavailableReason() ?: "hub senza video"})")
+                showNotice(notice)
+            }
             GlassesControls.Action.START_LIVE -> if (captureDebounced()) {
                 if (!start(Mode.LIVE, askTapIfNoMic = true)) {
                     Log.w(TAG, "tasto di cattura: live non avviata (service assente o senza microfono)")
@@ -497,7 +504,8 @@ object GlassesLink {
             GlassesControls.Action.TAP -> {
                 autoOff.arm()
                 lensFrames.userInput()
-                c.onTap()
+                // Deciso su un turno in corso: se intanto è finito, a riposo non avvia nulla
+                c.tapIfActive()
             }
             GlassesControls.Action.MUTE_TOGGLE -> setAppMuted(!appMuted.value)
             GlassesControls.Action.CLOSE -> closeFromLens()

@@ -612,6 +612,31 @@ class JarvisControllerLiveTapTest {
         awaitState(HeadState.IDLE)
     }
 
+    @Test fun liveVideo_decidedOnHubThread_andLiveVideoActiveFollowsAccept() {
+        // Il permesso può essere riletto (fino a 500 ms): mai sul thread della WS dell'orchestrator
+        orch.liveOnWake = false
+        build()
+        c.liveDevice = HubLiveStart.DEVICE_GLASSES
+        var thread = ""
+        c.liveVideo = { thread = Thread.currentThread().name; true }
+        c.requestLive()
+        val req = orch.next("live_start").getString("req_id")
+        awaitCall("capture")
+        repeat(25) { c.feedMicFrame(voice()) }
+        orch.send(hubStart(req))
+        val hub = acceptHub()
+        assertTrue(hub.json().getBoolean("video"))
+        assertEquals("jarvis-hub-rx", thread)
+        assertTrue(c.liveVideoActive)   // prima dell'accept vale l'offer
+        hub.send("""{"type":"accept","call_id":"$CALL","video":true}""")
+        orch.next("live_session_active")
+        assertTrue(c.liveVideoActive)
+        c.endLiveSession()
+        orch.next("live_session_end")
+        awaitState(HeadState.IDLE)
+        assertFalse(c.liveVideoActive)
+    }
+
     @Test fun hubWithoutDeviceFrames_acceptWithoutVideo_noVideoMessages() {
         // Hub precedente a f7ae9f2: accept senza `video`, la fotocamera non c'è per lui
         orch.liveOnWake = false
@@ -627,6 +652,8 @@ class JarvisControllerLiveTapTest {
         assertTrue(hub.json().getBoolean("video"))
         hub.send("""{"type":"accept","call_id":"$CALL"}""")
         orch.next("live_session_active")
+        // il tasto di cattura degli occhiali non promette la foto
+        assertFalse(c.liveVideoActive)
         c.sendLiveVideoState(on = true, paused = true)
         // nessun `video` all'hub: il prossimo frame JSON è la risposta allo snapshot
         hub.send("""{"type":"snapshot","call_id":"$CALL","req_id":"n1","fresh":true}""")
@@ -648,6 +675,7 @@ class JarvisControllerLiveTapTest {
         hub.json()
         hub.send("""{"type":"accept","call_id":"$CALL","video":false}""")
         orch.next("live_session_active")
+        assertFalse(c.liveVideoActive)
         c.sendLiveVideoState(on = false, paused = true)
         hub.send("""{"type":"snapshot","call_id":"$CALL","req_id":"n1","fresh":true}""")
         assertEquals("frame", hub.nextJson()!!.getString("type"))
@@ -669,6 +697,30 @@ class JarvisControllerLiveTapTest {
         orch.send("""{"type":"tts_done"}""")
         awaitState(HeadState.IDLE)
         tapLive()
+    }
+
+    @Test fun tapIfActive_atRest_withLiveFlagOn_startsNothing() {
+        // Tocco degli occhiali deciso su un turno che intanto è finito: a riposo non apre la live
+        build()
+        learnFlag()
+        assertTrue(cfg.cachedLiveOnWake(cfg.deviceId))
+        awaitState(HeadState.IDLE)
+        c.tapIfActive()
+        orch.assertNone("live_start", 300)
+        orch.assertNone("audio_start", 100)
+        assertEquals(HeadState.IDLE, c.state.value)
+        assertNull(port.calls.poll())
+    }
+
+    @Test fun tapIfActive_duringTurn_actsLikeATap() {
+        build()
+        learnFlag()
+        c.ask()
+        orch.next("audio_start")
+        awaitState(HeadState.LISTENING)
+        c.tapIfActive()   // secondo tap: chiude l'ascolto come onTap
+        orch.next("audio_flush")
+        orch.assertNone("live_start", 300)
     }
 
     @Test fun ask_duringLiveRequest_cancelsLikeATap() {
