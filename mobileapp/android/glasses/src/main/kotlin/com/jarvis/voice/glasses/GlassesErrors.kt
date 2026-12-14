@@ -85,6 +85,25 @@ object GlassesErrors {
         else -> "Comandi degli occhiali non disponibili ($name)."
     }
 
+    /**
+     * Errori del canale delle invocazioni vocali ("Hey Meta, apri Jarvis", VoiceInvocationError
+     * dell'SDK 1.1.1, nove valori). Dopo uno qualunque il canale si chiude e si riapre (vedi
+     * [VoiceReopen]).
+     */
+    fun voice(name: String): String = when (name) {
+        "CHANNEL_NOT_CONNECTED" -> "Canale \"Hey Meta\" non collegato: occhiali spenti o lontani dal telefono."
+        "CHANNEL_ERROR" -> "Errore generico del canale \"Hey Meta\"."
+        "FAIL_TO_SEND_INIT_REQUEST" -> "Il canale \"Hey Meta\" non è riuscito a presentarsi agli occhiali."
+        "INIT_REQUEST_ERROR" ->
+            "Gli occhiali hanno rifiutato il canale \"Hey Meta\": controlla che la versione del canale Beta abbia Voice Invocation."
+        "FAIL_TO_SEND_MESSAGE" -> "La risposta a Meta AI non è partita."
+        "INVALID_ACTION_MESSAGE_PROTO" -> "Meta AI ha mandato un'invocazione malformata: ignorata."
+        "UNKNOWN_MESSAGE_TYPE" -> "Meta AI ha mandato un messaggio sconosciuto: forse il DAT va aggiornato."
+        "ACTION_FAILED" -> "L'invocazione vocale non è andata a buon fine."
+        "INVALID_SESSION_STATE" -> "Canale \"Hey Meta\" in uno stato non valido."
+        else -> "Errore del canale \"Hey Meta\" ($name)."
+    }
+
     fun permission(name: String): String = when (name) {
         "NO_DEVICE", "NO_DEVICE_WITH_CONNECTION" -> "Occhiali non collegati: accendili e riprova."
         "META_AI_NOT_INSTALLED" -> "L'app Meta AI non è installata sul telefono."

@@ -57,7 +57,8 @@ object RemoteIntents {
 
 /**
  * Finestra nera, senza contenuti, aperta da un comando del telecomando quando il foreground
- * service non c'è (TELECOMANDO.md, 11.5). Serve solo a rendere l'app visibile per un attimo:
+ * service non c'è (TELECOMANDO.md, 11.5), o da un "Hey Meta, apri Jarvis" arrivato solo sul
+ * canale con l'app in background ([voiceIntent]). Serve solo a rendere l'app visibile per un attimo:
  * da Android 14 il tipo `microphone` del foreground service si ottiene solo così (o dal tocco
  * di una notifica). L'avvio da background è permesso da "Mostra sopra altre app".
  *
@@ -72,14 +73,17 @@ class WakeActivity : ComponentActivity() {
     private val handler = Handler(Looper.getMainLooper())
     private var started = false
     private var parsed: RemoteIntents.Parsed? = null
+    /** Aperta per un "Hey Meta, apri Jarvis" (HeyMeta): solo il service col microfono, nessun comando. */
+    private var voice = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setShowWhenLocked(true)
         setTurnScreenOn(true)
         window.attributes = window.attributes.apply { screenBrightness = MIN_BRIGHTNESS }
-        parsed = RemoteIntents.parse(intent)
-        if (parsed == null || savedInstanceState != null) {
+        voice = intent.getBooleanExtra(EXTRA_VOICE, false)
+        parsed = if (voice) null else RemoteIntents.parse(intent)
+        if ((parsed == null && !voice) || savedInstanceState != null) {
             // Ricreata (rotazione, piega del Fold): il comando l'ha già avviato l'istanza di prima
             finishNow()
             return
@@ -90,12 +94,19 @@ class WakeActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        val p = parsed ?: return
+        val p = parsed
+        if (p == null && !voice) return
         if (started) return
         started = true
         try {
-            ContextCompat.startForegroundService(this, RemoteIntents.service(this, p.cmd, p.meta, tapped = false, fromWatch = p.fromWatch))
-            Log.i(TAG, "comando ${p.cmd.id} ${p.cmd.cmd.wire}: foreground service avviato dall'activity")
+            if (p != null) {
+                ContextCompat.startForegroundService(this, RemoteIntents.service(this, p.cmd, p.meta, tapped = false, fromWatch = p.fromWatch))
+                Log.i(TAG, "comando ${p.cmd.id} ${p.cmd.cmd.wire}: foreground service avviato dall'activity")
+            } else {
+                // Avvio a voce: un service vivo e disarmato si riarma in onStartCommand (app visibile)
+                JarvisForegroundService.start(this)
+                Log.i(TAG, "avvio a voce: foreground service avviato dall'activity")
+            }
         } catch (e: RuntimeException) {
             // ForegroundServiceStartNotAllowedException o SecurityException: ci pensa il ripiego
             Log.w(TAG, "foreground service non avviato: ${e.message}")
@@ -127,6 +138,14 @@ class WakeActivity : ComponentActivity() {
         const val MAX_SHOW_MS = 1_500L
         /** Luminosità della finestra (0 = retroilluminazione spenta, che non si vuole). */
         private const val MIN_BRIGHTNESS = 0.01f
+
+        private const val EXTRA_VOICE = "voice_launch"
+
+        /** Per [com.jarvis.voice.mobile.glasses.HeyMeta]: "Hey Meta" arrivato solo sul canale, app in background. */
+        fun voiceIntent(context: Context): Intent =
+            Intent(context, WakeActivity::class.java).addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
+            ).putExtra(EXTRA_VOICE, true)
 
         fun intent(context: Context, cmd: RemotePush.Cmd, meta: PushMeta?, fromWatch: Boolean = false): Intent =
             RemoteIntents.fill(
