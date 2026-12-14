@@ -69,17 +69,23 @@ object DatGlassesBridge : GlassesBridge {
             }
         })
         // Registrazione avviata da Meta AI o ritorno arrivato qui invece che in GlassesActivity;
-        // solo alla prima creazione, una ricreazione ripresenterebbe lo stesso intent
+        // solo alla prima creazione, una ricreazione ripresenterebbe lo stesso intent.
+        // "Hey Meta, apri Jarvis": Meta AI apre questa activity (quella del launcher) con l'extra
+        // source=meta-smart-glasses (HeyMeta, GlassesVoice).
+        var voice = false
         if (firstCreate) {
-            GlassesSdk.handleIntent(activity, intent)
+            voice = HeyMeta.onIntent(activity, intent)
+            if (!voice) GlassesSdk.handleIntent(activity, intent)
             consumeStart(intent)
         }
-        if (firstCreate && !GlassesLink.prefs.onboardingDone) {
+        // Un avvio a voce non apre la configurazione guidata sopra la schermata di blocco
+        if (firstCreate && !voice && !GlassesLink.prefs.onboardingDone) {
             activity.startActivity(GlassesActivity.intent(activity, wizard = true))
         }
     }
 
     override fun onNewIntent(activity: ComponentActivity, intent: Intent) {
+        if (HeyMeta.onIntent(activity, intent)) return
         GlassesSdk.handleIntent(activity, intent)
         consumeStart(intent)
     }

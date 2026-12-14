@@ -47,9 +47,11 @@ import com.jarvis.voice.glasses.CameraFrames
 import com.jarvis.voice.glasses.CameraPermission
 import com.jarvis.voice.glasses.GlassesSdk
 import com.jarvis.voice.glasses.GlassesSession
+import com.jarvis.voice.glasses.GlassesVoice
 import com.jarvis.voice.glasses.InputsStatus
 import com.jarvis.voice.glasses.LensAutoOff
 import com.jarvis.voice.glasses.Registration
+import com.jarvis.voice.glasses.VoiceChannelState
 import com.jarvis.voice.mobile.core.JarvisRuntime
 import com.jarvis.voice.mobile.glasses.remote.RemoteControl
 import com.jarvis.voice.mobile.glasses.remote.RemoteSettingsSection
@@ -77,6 +79,10 @@ fun GlassesSettingsScreen(resumeTick: Int, onWizard: () -> Unit, onClose: () -> 
     var glassesId by remember(resumeTick) { mutableStateOf(config.glassesDeviceId) }
     var idSaved by remember { mutableStateOf(false) }
     var tileMode by remember { mutableStateOf(prefs.tileMode) }
+    var voiceMode by remember { mutableStateOf(prefs.voiceLaunchMode) }
+    val voiceChannel by GlassesVoice.state.collectAsState()
+    val voiceError by GlassesVoice.lastError.collectAsState()
+    val voiceLast by HeyMeta.last.collectAsState()
     var hfp by remember { mutableStateOf(prefs.hfpRoute) }
     var afterTurnS by remember { mutableStateOf(prefs.lensAfterTurnS) }
     var quietS by remember { mutableStateOf(prefs.lensQuietS) }
@@ -150,6 +156,42 @@ fun GlassesSettingsScreen(resumeTick: Int, onWizard: () -> Unit, onClose: () -> 
                 onSelect = { tileMode = m; prefs.tileMode = m },
             )
         }
+
+        SectionTitle("Avvio con Hey Meta")
+        Hint(
+            "Cosa parte quando dici \"Hey Meta, apri Jarvis\" (in inglese \"Hey Meta, open Jarvis\"), anche a " +
+                "telefono bloccato. Con una live o un turno già in corso non cambia niente: Meta AI riceve " +
+                "\"già attivo\". Serve l'interruttore \"Launch with Hey Meta\" in Meta AI (Connessioni app, Jarvis) " +
+                "e la versione del canale Beta con Voice Invocation. Se Meta AI non porta Jarvis in primo piano, il " +
+                "microfono si prende con \"Mostra sopra altre app\" (sezione Telecomando) o con la notifica \"premi Live\"."
+        )
+        for (m in GlassesLink.Mode.values()) {
+            Choice(
+                selected = voiceMode == m,
+                title = if (m == GlassesLink.Mode.LIVE) "Live" else "Turno",
+                subtitle = if (m == GlassesLink.Mode.LIVE) {
+                    "come il comando \"Jarvis Live\" del telecomando, con la fotocamera pronta"
+                } else {
+                    "un turno classico, come il tap sul volto"
+                },
+                onSelect = { voiceMode = m; prefs.voiceLaunchMode = m },
+            )
+        }
+        Hint(
+            "Canale: " + when (voiceChannel) {
+                VoiceChannelState.OFF -> "spento (manca il permesso Bluetooth)"
+                VoiceChannelState.WAITING_REGISTRATION -> "aspetta la registrazione in Meta AI"
+                VoiceChannelState.STARTING -> "in apertura"
+                VoiceChannelState.LISTENING -> "in ascolto"
+                VoiceChannelState.NO_DEVICE -> "occhiali non collegati"
+                VoiceChannelState.REOPENING -> "in riapertura"
+            } + (voiceError?.let { "\nUltimo errore: $it" } ?: "") +
+                (voiceLast?.let {
+                    "\nUltimo avvio a voce: " +
+                        java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.ITALY).format(java.util.Date(it.at)) +
+                        ", " + it.text
+                } ?: "")
+        )
 
         SectionTitle("Comandi degli occhiali")
         Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {

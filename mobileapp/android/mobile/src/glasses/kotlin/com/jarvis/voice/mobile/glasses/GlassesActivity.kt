@@ -34,7 +34,9 @@ class GlassesActivity : ComponentActivity() {
         GlassesLink.init(this)
         // Solo alla prima creazione: dopo una ricreazione (piega del Fold, rotazione) l'intent è lo
         // stesso e una registrazione avviata da Meta AI verrebbe continuata due volte (come la lab).
-        if (savedInstanceState == null) GlassesSdk.handleIntent(this, intent)
+        // Un avvio a voce arriva a MainActivity (launcher); qui solo per sicurezza, se Meta AI
+        // riportasse in primo piano questa activity invece della radice del task
+        if (savedInstanceState == null && !HeyMeta.onIntent(this, intent, claimService = true)) GlassesSdk.handleIntent(this, intent)
         val wizard = intent.getBooleanExtra(EXTRA_WIZARD, false) || !GlassesLink.prefs.onboardingDone
         setContent {
             GlassesTheme {
@@ -63,6 +65,7 @@ class GlassesActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        if (HeyMeta.onIntent(this, intent, claimService = true)) return
         // Ritorno da Meta AI (registrazione o permesso): lo stato arriva dai flow del DAT
         GlassesSdk.handleIntent(this, intent)
     }

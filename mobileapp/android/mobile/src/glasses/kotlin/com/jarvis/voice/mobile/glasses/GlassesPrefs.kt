@@ -49,6 +49,16 @@ class GlassesPrefs(context: Context) {
         set(v) = prefs.edit().putString(KEY_TILE_MODE, v.name).apply()
 
     /**
+     * "Avvio con Hey Meta": cosa parte quando si dice "Hey Meta, apri Jarvis" (invocazione vocale
+     * del DAT, vedi [HeyMeta]). Live (default, come il comando "Jarvis Live" del telecomando, con
+     * la fotocamera pronta) o turno classico.
+     */
+    var voiceLaunchMode: GlassesLink.Mode
+        get() = runCatching { GlassesLink.Mode.valueOf(prefs.getString(KEY_VOICE_LAUNCH_MODE, null) ?: "") }
+            .getOrDefault(GlassesLink.Mode.LIVE)
+        set(v) = prefs.edit().putString(KEY_VOICE_LAUNCH_MODE, v.name).apply()
+
+    /**
      * Voce e microfono della live sugli occhiali (Bluetooth SCO, LiveAudioRouting.Route.BLUETOOTH_SCO),
      * con ripiego sul vivavoce del telefono se lo SCO non c'è. Acceso di default dalla fase 0
      * (seconda sessione: #210 non si riproduce, playback negli occhiali, banda wideband); spento =
@@ -174,6 +184,7 @@ class GlassesPrefs(context: Context) {
         private const val KEY_LENS_CONFIRMED = "lens_confirmed"
         private const val KEY_CHECK_PREFIX = "check_"
         private const val KEY_TILE_MODE = "tile_mode"
+        private const val KEY_VOICE_LAUNCH_MODE = "voice_launch_mode"
         private const val KEY_HFP_ROUTE = "hfp_route_sco"
         /** Hook HFP spento di default della 0.5/0.6, tolto all'avvio. */
         private const val KEY_HFP_ROUTE_OLD = "hfp_route"

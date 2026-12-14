@@ -326,6 +326,8 @@ object GlassesLink {
             JarvisRuntime.init(appCtx)
         }
         GlassesSdk.init(appCtx)
+        // Canale "Hey Meta, apri Jarvis": aperto appena il DAT è pronto e Jarvis registrata
+        HeyMeta.init(appCtx)
     }
 
     // ── foreground service ───────────────────────────────────────────────────
