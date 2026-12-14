@@ -4,7 +4,7 @@
   /api/pair/poll, /api/v1/cmd.
 - PHONE_PORT (5012), solo tailnet via `tailscale serve --tcp`: /phone/* in HTTP con
   `Authorization: Bearer <PHONE_TOKEN>` (registrazione FCM, ack, stato, abbinamento,
-  contenuti della lente).
+  contenuti della lente, diario dell'app).
 - SVC_PORT (5013), solo 127.0.0.1 e solo se c'è SHOW_TOKEN: `POST /svc/show` per
   l'orchestrator ("mostra sugli occhiali", show.py).
 
@@ -32,6 +32,7 @@ from . import auth
 from .auth import Alerts, IpGuard, MinInterval, NonceCache, OnceCache
 from .fcm import FcmSender
 from .pairing import Pairing
+from .diary import DIARY_MAX_BODY
 from .phone import PhoneHub
 from .show import ShowHub, build_svc_app
 from .store import PhoneStore, Store
@@ -39,7 +40,7 @@ from .store import PhoneStore, Store
 log = logging.getLogger("glasses_remote")
 
 MAX_BODY = 512
-PHONE_MAX_BODY = 2048
+PHONE_MAX_BODY = DIARY_MAX_BODY  # il limite per gli altri /phone/* (2048) lo tiene phone.py
 COMMANDS = ("ask", "live", "stop", "status")
 
 # Web App a un'icona per azione (GESTI-ATTIVAZIONE.md 1.3): una cartella per comando, con
