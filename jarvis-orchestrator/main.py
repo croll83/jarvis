@@ -617,6 +617,29 @@ async def _handle_approval_update(update: dict):
             # domain dal payload se c'è, altrimenti dal prefisso dell'entity risolta
             # (il router lo omette spesso → "None.press"); action normalizzata per dominio.
             _ap_dom = payload.get('domain')
+            # Le richieste di tools_api (_send_approval_request) salvano entity_id fuori da data
+            # e senza location: senza questa fusione l'approvazione chiamava il servizio senza
+            # bersaglio. La casa e' quella che ha l'entita'; se ce l'hanno tutte e due (per es.
+            # script.privacy_telecamere) non si tira a indovinare.
+            _ap_data = dict(payload.get('data') or {})
+            if not _ap_data.get('entity_id') and payload.get('entity_id'):
+                _ap_data['entity_id'] = payload['entity_id']
+            payload['data'] = _ap_data
+            if not payload.get('location') and _ap_data.get('entity_id'):
+                _ap_e = _ap_data['entity_id']
+                _ap_e = _ap_e[0] if isinstance(_ap_e, list) else _ap_e
+                _ap_case = []
+                for _l in get_all_locations(enabled_only=True):
+                    try:
+                        if await multi_ha.get_state(_l.id, _ap_e):
+                            _ap_case.append(_l.id)
+                    except Exception:
+                        pass
+                if len(_ap_case) != 1:
+                    await send_telegram(f"⚠️ Azione `{action_id}` non eseguita: casa non indicata e "
+                                        f"{'nessuna' if not _ap_case else 'più di una'} casa ha l'entità.")
+                    return
+                payload['location'] = location = _ap_case[0]
             _ap_eids = (payload.get('data') or {}).get('entity_id')
             _ap_first = (_ap_eids[0] if isinstance(_ap_eids, list) else _ap_eids) or ""
             if (not _ap_dom or str(_ap_dom).lower() in ("none", "null")) and "." in _ap_first:
@@ -6473,6 +6496,76 @@ def _risolvi_coreferenza(text: str, speaker_id: Optional[int], location: str) ->
             "interim_response": "", "_via": "coreferenza"}
 
 
+async def _scenario_sicurezza(scr: str, label: str, loc: str, text: str, context: dict) -> bool:
+    """Controllo di sicurezza di uno scenario deterministico, prima di eseguirlo.
+
+    True se il turno e' gia' chiuso qui (conferma chiesta, approvazione mandata, rifiuto),
+    False se lo scenario puo' partire. Stessi rami del comando diretto (HOME_CONTROL): un
+    canale con tetto L2 manda l'approvazione sul bot, un device voce chiede "confermi?",
+    voice_live riceve needs_confirmation; il si' vale solo per QUESTO script."""
+    source = context.get("source", "unknown")
+    speaker_id, speaker_name = context.get("speaker_id"), context.get("speaker_name", "Sconosciuto")
+    channel = "voice" if source in config.VOICE_SOURCES else source.lower()
+    allowed, reason, level, channel_max, _dom, l3_ids = _check_target_security(
+        [scr], "script", "turn_on", channel)
+    if not allowed:
+        if level == SecurityLevel.L3_PROTECTED and channel_max < SecurityLevel.L3_PROTECTED:
+            action_id = str(uuid.uuid4())[:8]
+            save_action(action_id, {"domain": "script", "action": "turn_on",
+                                    "data": {"entity_id": [scr]}, "location": loc}, speaker_id)
+            sent = await send_telegram_approval(f"Richiesta: scenario {label} ({loc}, {scr})", action_id)
+            log_event("APPROVAL", f"L3 scenario {action_id} proposto: {reason}", speaker_id, speaker_name)
+            msg = (f"Lo scenario {label} va approvato: ti ho mandato la richiesta sul bot."
+                   if sent else f"Lo scenario {label} va approvato, ma non riesco a mandare la richiesta.")
+            neg = "negative" if not sent else "neutral"
+        else:
+            log_event("SECURITY", f"BLOCKED: {reason}", speaker_id, speaker_name)
+            if context.get("_capture") is not None:
+                context["_capture"]["blocked"] = reason
+            msg, neg = f"Azione bloccata per sicurezza: lo scenario {label} non è consentito da {source}.", "negative"
+        save_chat_message("assistant", msg, "JARVIS", None, "Jarvis")
+        await deliver_final_response(msg, context, sound_type=neg)
+        return True
+    if level < SecurityLevel.L3_PROTECTED:
+        return False
+    want = context.get("_confirm_target") or {}
+    if (context.get("_confirmed") and want.get("action") == "turn_on"
+            and set(l3_ids) <= set(want.get("entity_ids") or [])):
+        log_event("APPROVAL", f"scenario {scr} confermato, eseguo", speaker_id, speaker_name)
+        return False
+    cap, ckey = context.get("_capture"), _l3_confirm_key(context)
+    if cap is None and not ckey:
+        if source in config.VOICE_SOURCES:
+            msg = "Per sicurezza questo comando va confermato da un dispositivo vocale configurato."
+            log_event("SECURITY", f"voce {source}: scenario L3 {scr} senza device, rifiutato",
+                      speaker_id, speaker_name)
+            save_chat_message("assistant", msg, "JARVIS", None, "Jarvis")
+            await deliver_final_response(msg, context, sound_type="negative")
+            return True
+        return False  # canale con tetto L3 e niente accessi (vedi CHANNELS_WITHOUT_CONFIRMATION)
+    needs = {"level": int(level), "domain": "script", "action": "turn_on",
+             "entity_ids": [scr], "l3_entity_ids": list(l3_ids),
+             "description": f"lo scenario {label}"}
+    if cap is not None:
+        cap["needs_confirmation"] = needs
+        log_event("APPROVAL", f"voice_command: scenario L3 {scr} in attesa di conferma vocale",
+                  speaker_id, speaker_name)
+        return True
+    _l3_confirm_pending[ckey] = {
+        "needs": needs, "text": context.get("_user_text") or text, "ts": time.time(),
+        "requested_by": speaker_id, "location": context.get("location"), "room": context.get("room"),
+        "who": {k: context.get(k) for k in ("speaker_id", "speaker_name", "speaker_identified",
+                                            "is_admin", "identification_method")},
+    }
+    _ai_agent_followup.pop(ckey, None)
+    log_event("APPROVAL", f"voce {source}: scenario L3 {scr} in attesa di conferma vocale",
+              speaker_id, speaker_name)
+    msg = _frase_conferma_l3("turn_on", needs["description"])
+    save_chat_message("assistant", msg, "JARVIS", None, "Jarvis")
+    await deliver_final_response(msg, {**context, "_expect_reply": True}, sound_type="neutral")
+    return True
+
+
 async def process_jarvis_logic(text: str, context: dict):
     """Main processing logic per tutti i comandi."""
     context["_user_text"] = text  # Per VirtualMic response tracking
@@ -6560,6 +6653,11 @@ async def process_jarvis_logic(text: str, context: dict):
             _msg = f"Lo scenario {_label} non c'è in {_casa}."
             save_chat_message("assistant", _msg, "JARVIS", None, "Jarvis")
             await deliver_final_response(_msg, context, sound_type="negative")
+            return
+        # Livelli e conferma come per un comando diretto: Rientro a casa di Wagmi preme
+        # l'apriporta del Carrabile ed e' L3 (decisione di Marco del 14/12/2026). Prima questo
+        # percorso eseguiva senza controllo su ogni canale, voice_live compreso.
+        if await _scenario_sicurezza(_scr, _label, _scen_loc, text, context):
             return
         _resp = {"buonanotte": "Buonanotte! Avvio lo scenario.",
                  "buongiorno": "Buongiorno! Avvio lo scenario."}.get(_scen, f"Avvio lo scenario {_label}.")
@@ -7262,8 +7360,15 @@ async def process_jarvis_logic(text: str, context: dict):
                     "data": {"entity_id": target["entity_ids"]},
                     "location": target_location
                 }, speaker_id)
-                await send_telegram_approval(f"Richiesta: {router_data.get('response', action)}", action_id)
+                _sent = await send_telegram_approval(f"Richiesta: {router_data.get('response', action)}", action_id)
                 log_event("APPROVAL", f"L3 azione {action_id} proposta: {sec_reason}", speaker_id, speaker_name)
+                # Chi ha chiesto lo deve sapere (dal 14/12 ci passano anche porte e antifurto
+                # chiesti dal bot diretto): prima il turno finiva senza risposta.
+                response = ("Per sicurezza va approvato: ti ho mandato la richiesta sul bot." if _sent
+                            else "Per sicurezza va approvato, ma non riesco a mandare la richiesta.")
+                save_chat_message("assistant", response, "JARVIS", None, "Jarvis")
+                await deliver_final_response(response, context,
+                                             sound_type="neutral" if _sent else "negative")
             else:
                 # L4 blocked or other denial
                 response = f"Azione bloccata per sicurezza: {sec_domain}.{action} non è consentito da {source}."

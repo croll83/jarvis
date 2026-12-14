@@ -22,6 +22,17 @@ ACCESSI = [
     ("automation", "trigger", "automation.rientro_a_casa"),
     ("script", "turn_on", "script.ventilazione_antifurto_sospendi"),
     ("script", "turn_on", "script.ventilazione_antifurto_ripristina"),
+    # dalla revisione del 14/12: bypass zone Ksenia di Albani, ventilazione di Wagmi (tutti gli
+    # script passano da antifurto_sospendi), privacy telecamere (Albani disinserisce Blink)
+    ("switch", "turn_on", "switch.bt_4200_16ip_blindata"),
+    ("switch", "turn_on", "switch.bt_4200_16ip_ir_sala"),
+    ("script", "turn_on", "script.ventilazione_apri"),
+    ("script", "turn_on", "script.ventilazione_chiudi"),
+    ("script", "turn_on", "script.ventilazione_test_antifurto"),
+    ("automation", "trigger", "automation.ventilazione_apertura_a_punto_di_rugiada"),
+    ("automation", "trigger", "automation.ventilazione_chiusura"),
+    ("automation", "trigger", "automation.ventilazione_chiusura_serale_di_sicurezza"),
+    ("script", "turn_on", "script.privacy_telecamere"),
     ("cover", "open_cover", "cover.cancello_carrabile"),
     ("cover", "open_cover", "cover.portone"),
     ("cover", "open_cover", "cover.garage"),
@@ -63,9 +74,51 @@ class AccessiL3(unittest.TestCase):
         for eid in ("light.luce_box",
                     "button.smart_garage_door_1909128599406790801148e1e9517e70_reload",
                     "switch.porta_box_buzzerenable",
-                    "script.esco"):
+                    "script.esco",
+                    "automation.ventilazione_gateway_cherubini_non_raggiungibile"):
             with self.subTest(eid=eid):
                 self.assertIsNone(sl.get_entity_level_override(eid))
+
+    def test_every_access_is_listed_as_physical_access(self):
+        for dom, _svc, eid in ACCESSI:
+            with self.subTest(eid=eid):
+                self.assertTrue(sl.is_physical_access(dom, eid))
+
+
+class ConfermaSuOgniCanale(unittest.TestCase):
+    """Canali con tetto L3 senza conferma propria: per gli accessi passano dall'approvazione."""
+
+    def test_accesses_need_approval_from_chat_channels(self):
+        for ch in sorted(sl.CHANNELS_WITHOUT_CONFIRMATION):
+            for dom, svc, eid in ACCESSI + [("lock", "unlock", "lock.qualsiasi"),
+                                            ("alarm_control_panel", "alarm_disarm", "alarm_control_panel.x")]:
+                with self.subTest(ch=ch, eid=eid):
+                    ok, reason, level, chmax = sl.check_security(dom, svc, ch, entity_id=eid)
+                    self.assertFalse(ok)
+                    self.assertTrue(reason.startswith("APPROVAL_REQUIRED"), reason)
+                    self.assertEqual((level, chmax), (L3, L2))
+
+    def test_voice_channels_keep_their_own_confirmation(self):
+        # allowed=True: la conferma la chiede il chiamante (voce: "confermi?", voice_live: card)
+        for ch in ("voice", "voice_live"):
+            ok, _, level, _ = sl.check_security(
+                "button", "press", ch, entity_id="button.bticino_hometouch_unlock_door_2")
+            self.assertTrue(ok)
+            self.assertEqual(level, L3)
+
+    def test_other_l3_things_from_chat_channels_are_unchanged(self):
+        # lame, tapparelle Cherubini e telecamere non sono accessi: decisione del 25/10 invariata
+        for dom, eid in (("cover", "cover.lame"), ("button", "button.tapparella_camera_livello_predefinito"),
+                         ("camera", "camera.wagmi_ne")):
+            with self.subTest(eid=eid):
+                self.assertFalse(sl.is_physical_access(dom, eid))
+                ok, _, level, chmax = sl.check_security(dom, "turn_on", "ai_agent_telegram", entity_id=eid)
+                self.assertTrue(ok)
+                self.assertEqual((level, chmax), (L3, L3))
+
+    def test_l1_from_chat_channels_is_unchanged(self):
+        ok, *_ = sl.check_security("light", "turn_on", "telegram", entity_id="light.luce_box")
+        self.assertTrue(ok)
 
 
 if __name__ == "__main__":
