@@ -117,4 +117,22 @@ class NavDestinationsTest {
         assertTrue(NavDestinations.parsePlaces("{}").isEmpty())
         assertTrue(NavDestinations.parsePlaces("").isEmpty())
     }
+
+    @Test
+    fun coordinateScritteAMano() {
+        val p = GeoPoint(45.46415, 9.1916)
+        for (t in listOf("45.46415, 9.1916", " 45.46415,9.1916 ", "45.46415 9.1916", "(45.46415, 9.1916)",
+            "45,46415; 9,1916", "45.46415;9.1916")) {
+            val got = NavDestinations.parseCoordinates(t)
+            assertTrue(t, got != null && Math.abs(got.lat - p.lat) < 1e-9 && Math.abs(got.lng - p.lng) < 1e-9)
+        }
+        assertEquals(-33.5, NavDestinations.parseCoordinates("-33.5, -70.25")!!.lat, 1e-9)
+    }
+
+    @Test
+    fun coordinateNonValide() {
+        for (t in listOf("", "Duomo", "45.4", "45,46415, 9,1916", "91, 9", "45, 181", "45.1, 9.1, 3", "NaN, 9")) {
+            assertNull(t, NavDestinations.parseCoordinates(t))
+        }
+    }
 }

@@ -8,6 +8,8 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -74,6 +76,7 @@ class JarvisForegroundService : LifecycleService() {
             stopSelf()
             return
         }
+        running = this
         // Occhiali Meta (build "glasses"): il loro controller usa il mic di questo service
         GlassesBridgeProvider.bridge.onServiceCreate(this)
     }
@@ -108,6 +111,7 @@ class JarvisForegroundService : LifecycleService() {
     }
 
     override fun onDestroy() {
+        if (running === this) running = null
         GlassesBridgeProvider.bridge.onServiceDestroy()
         mic.stop()
         // Senza service la sessione hub del telefono resterebbe sorda e muta fino al timeout
@@ -267,6 +271,25 @@ class JarvisForegroundService : LifecycleService() {
 
         fun stop(context: Context) {
             context.stopService(Intent(context, JarvisForegroundService::class.java))
+        }
+
+        /** Service in primo piano adesso (null = spento o in chiusura). */
+        @Volatile private var running: JarvisForegroundService? = null
+
+        /**
+         * Rifà la notifica del service (stesso id: Android aggiorna quella in primo piano) con
+         * azioni e testi del bridge di adesso. Build "glasses": inizio e fine della navigazione.
+         * No-op con il service spento.
+         */
+        fun refreshNotification() {
+            Handler(Looper.getMainLooper()).post {
+                val s = running ?: return@post
+                if (!s.started) return@post
+                runCatching {
+                    (s.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
+                        .notify(NOTIF_ID, s.buildNotification())
+                }.onFailure { Log.w(TAG, "notifica del service non aggiornata: ${it.message}") }
+            }
         }
     }
 }

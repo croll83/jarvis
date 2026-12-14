@@ -144,6 +144,11 @@
             android:label="Navigazione"
             android:theme="@style/Theme.JarvisVoice" />
 
+        <!-- Navigazione: azioni "Ferma", "Solo voce", "Riprendi lente" della notifica del service -->
+        <receiver
+            android:name=".glasses.NavNotificationReceiver"
+            android:exported="false" />
+
         <!-- Telecomando: approvazione dell'abbinamento (dalla notifica o dalle impostazioni) -->
         <activity
             android:name=".glasses.remote.PairApproveActivity"
