@@ -87,12 +87,16 @@ def test_every_web_file_is_listed():
     assert on_disk == {name for name, _ in STATIC_FILES.values()}
 
 
-async def test_each_web_app_is_small(remote):
+def check_web_app_size(remote):
     """Quello che scarica un'apertura: pagina, script, stile, manifest e icona."""
     for prefix in ["/", *(f"/{f}/" for f in ACTION_APPS)]:
         paths = [prefix, "/app.js", "/style.css", f"{prefix}icon.svg",
                  f"{prefix}.well-known/meta-wearables-manifest.json"]
         assert sum(len(remote.static[p][0]) for p in paths) < 18 * 1024, prefix
+
+
+async def test_each_web_app_is_small(remote):
+    check_web_app_size(remote)
 
 
 def _waf_get_paths(text):
@@ -251,3 +255,35 @@ async def test_script_version_same_on_every_page(pub):
     assert len(versions) == 1
     r = await pub.get(f"/app.js?v={versions.pop()}", headers={"Host": HOST})
     assert r.status == 200 and "javascript" in r.headers["Content-Type"]
+
+
+async def test_companion_link_only_on_home(tmp_path, aiohttp_client):
+    from glasses_remote.app import Config, Remote, build_public_app
+
+    env = {"PUBLIC_HOST": HOST, "PHONE_TOKEN": secrets.token_hex(32),
+           "DATA_DIR": str(tmp_path), "COMPANION_HOST": "display.example.org"}
+    remote = Remote(Config.from_env(env))
+    try:
+        check_web_app_size(remote)
+        client = await aiohttp_client(build_public_app(remote))
+        for path in ["/", *(f"/{folder}/" for folder in ACTION_APPS)]:
+            response = await client.get(path, headers={"Host": HOST})
+            html = await response.text()
+            if path == "/":
+                assert 'href="https://display.example.org/" rel="noreferrer">Companion</a>' in html
+            else:
+                assert "display.example.org" not in html
+    finally:
+        await remote.fcm.close()
+
+
+async def test_companion_link_optional(remote):
+    assert b'id="companion"' not in remote.static["/"][0]
+
+
+def test_companion_rejects_non_host():
+    from glasses_remote.app import Config
+
+    with pytest.raises(SystemExit, match="COMPANION_HOST"):
+        Config.from_env({"PUBLIC_HOST": HOST, "PHONE_TOKEN": secrets.token_hex(32),
+                         "COMPANION_HOST": 'display.example.org/" onclick="alert(1)'})
