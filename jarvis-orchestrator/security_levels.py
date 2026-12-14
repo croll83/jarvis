@@ -71,7 +71,8 @@ DEFAULT_DOMAIN_LEVELS: Dict[str, SecurityLevel] = {
 
 ENTITY_LEVEL_OVERRIDES: Dict[str, SecurityLevel] = {
     # Accessi fisici, decisione di Marco del 14/12/2026: tutto cio' che apre porte, cancelli,
-    # portoni e garage (e l'antifurto) e' L3 su ogni canale. Censimento fatto in sola lettura
+    # portoni e garage (e l'antifurto) e' L3 con conferma su ogni canale (vedi ACCESS_PREFIXES
+    # e CHANNELS_WITHOUT_CONFIRMATION piu' sotto). Censimento fatto in sola lettura
     # sulle due case il 14/12/2026; le serrature (`lock`) e le centrali sono gia' L3 per dominio.
     # Apriporta del videocitofono BTicino: Wagmi door_1 Pedonale, door_2 Carrabile;
     # Albani door_1 Via Albani, door_2 Via Madruzzo, door_3 Scala B.
@@ -95,11 +96,58 @@ ENTITY_LEVEL_OVERRIDES: Dict[str, SecurityLevel] = {
     "script.jarvis_antifurto": SecurityLevel.L3_PROTECTED,
     "button.tapparella_": SecurityLevel.L3_PROTECTED,  # "livello predefinito" Cherubini (Wagmi)
     # Esclusione zone dell'antifurto: nascoste dal router, ma escluderne una apre un buco.
-    "switch.impianti_antifurto_bticino_": SecurityLevel.L3_PROTECTED,
-    # Script della ventilazione di Wagmi che sospendono e ripristinano l'antifurto lavorando
-    # sull'esclusione delle zone: stesso effetto degli switch qui sopra, quindi L3.
-    "script.ventilazione_antifurto_": SecurityLevel.L3_PROTECTED,
+    "switch.impianti_antifurto_bticino_": SecurityLevel.L3_PROTECTED,  # Wagmi, 14 zone
+    # Albani: bypass delle zone della Ksenia (Blindata, Finestre, IR sala/cucina/camere).
+    "switch.bt_4200_16ip_": SecurityLevel.L3_PROTECTED,
+    # Ventilazione di Wagmi: TUTTI gli script chiamano ventilazione_antifurto_sospendi (che puo'
+    # disinserire la centrale) e poi _ripristina; apri preme anche i button.tapparella_* (L3).
+    # Letti con script/config il 14/12/2026: antifurto_sospendi, antifurto_ripristina, apri,
+    # chiudi, test_antifurto. Le automazioni di apertura e chiusura lanciano apri e chiudi
+    # (anche chiusura_serale_di_sicurezza). I prefissi non seguono le chiamate tra script:
+    # chi aggiunge uno script che ne chiama uno L3 deve aggiungerlo qui.
+    "script.ventilazione_": SecurityLevel.L3_PROTECTED,
+    "automation.ventilazione_apertura": SecurityLevel.L3_PROTECTED,
+    "automation.ventilazione_chiusura": SecurityLevel.L3_PROTECTED,
+    # Privacy telecamere: ad Albani disinserisce alarm_control_panel.blink_bridge, a Wagmi
+    # spegne il rilevamento delle camera.wagmi_* (dominio camera, L3). Stesso entity_id nelle
+    # due case, l'override vale per entrambe.
+    "script.privacy_telecamere": SecurityLevel.L3_PROTECTED,
 }
+
+# Accessi fisici e antifurto (decisione di Marco del 14/12/2026): conferma su OGNI canale.
+# Sottoinsieme degli override qui sopra, piu' i domini lock e alarm_control_panel. Le lame e
+# le tapparelle (L3 dal 12/11) non ne fanno parte: restano come decise il 25/10.
+ACCESS_PREFIXES: Tuple[str, ...] = (
+    "button.bticino_hometouch_unlock",
+    "cover.smart_garage_door_",
+    "cover.cancello",
+    "cover.portone",
+    "cover.garage",
+    "script.rientro_a_casa",
+    "automation.rientro_a_casa",
+    "script.jarvis_antifurto",
+    "switch.impianti_antifurto_bticino_",
+    "switch.bt_4200_16ip_",
+    "script.ventilazione_",
+    "automation.ventilazione_apertura",
+    "automation.ventilazione_chiusura",
+    "script.privacy_telecamere",
+)
+ACCESS_DOMAINS = frozenset({"lock", "alarm_control_panel"})
+
+# Canali con tetto L3 che non hanno una conferma propria: un'azione L3 li' partirebbe subito.
+# La voce chiede "confermi?", voice_live manda needs_confirmation alla lente o alla chiamata;
+# questi no. Per gli accessi fisici il loro tetto scende a L2, cosi' passano dall'approvazione
+# sul bot JARVIS (lo stesso ramo di api_tools e cron).
+CHANNELS_WITHOUT_CONFIRMATION = frozenset(
+    {"telegram", "ai_agent_telegram", "ai_agent_whatsapp", "ai_agent_app"})
+
+
+def is_physical_access(domain: Optional[str], entity_id: Optional[str]) -> bool:
+    """True per porte, cancelli, garage, serrature e antifurto (conferma su ogni canale)."""
+    if domain in ACCESS_DOMAINS:
+        return True
+    return bool(entity_id) and str(entity_id).startswith(ACCESS_PREFIXES)
 
 
 def get_entity_level_override(entity_id: Optional[str]) -> Optional[SecurityLevel]:
@@ -218,6 +266,11 @@ def check_security(
     if _entity_level is not None and _entity_level > domain_level:
         domain_level = _entity_level
     channel_max = get_channel_permission(source_channel, db_channel_overrides)
+    if (source_channel in CHANNELS_WITHOUT_CONFIRMATION
+            and channel_max >= SecurityLevel.L3_PROTECTED
+            and domain_level >= SecurityLevel.L3_PROTECTED
+            and is_physical_access(domain, entity_id)):
+        channel_max = SecurityLevel.L2_SENSITIVE
 
     entity_str = f" ({entity_id})" if entity_id else ""
 
@@ -322,9 +375,10 @@ def _channel_description(channel: str) -> str:
     """Human-readable channel descriptions."""
     descriptions = {
         "voice": "Comandi vocali (certificati da Resemblyzer) — completamente trusted",
-        "ai_agent_telegram": "Telegram via AI Agent — L1-L3 (canale timbrato dal plugin Hermes)",
-        "ai_agent_whatsapp": "WhatsApp via AI Agent — L1-L3 (canale timbrato dal plugin Hermes)",
-        "ai_agent_app": "App Mac/desktop AI Agent — configurabile come trusted",
+        "telegram": "Bot JARVIS diretto — L1-L3, porte e antifurto con approvazione sul bot",
+        "ai_agent_telegram": "Telegram via AI Agent — L1-L3, porte e antifurto con approvazione (canale timbrato dal plugin Hermes)",
+        "ai_agent_whatsapp": "WhatsApp via AI Agent — L1-L3, porte e antifurto con approvazione (canale timbrato dal plugin Hermes)",
+        "ai_agent_app": "App Mac/desktop AI Agent — L1-L3, porte e antifurto con approvazione",
         "voice_live": "Chiamate vocali live (voice-live-hub) — L3 solo dopo conferma vocale",
         "api_tools": "Chiamate API dirette da AI Agent — L1-L2",
         "cron": "Job pianificati dell'AI Agent — L1-L2",
