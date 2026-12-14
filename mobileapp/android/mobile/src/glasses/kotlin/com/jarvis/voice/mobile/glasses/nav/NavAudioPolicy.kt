@@ -201,7 +201,7 @@ class NavAudioPolicy(
         main.removeCallbacks(release)
         runCatching { am.unregisterAudioPlaybackCallback(playback) }
         LiveDuck.reset()
-        Log.i(TAG, "voce del navigatore: ${tracker.count} istruzioni in questa guida")
+        NavLog.i(TAG, "voce del navigatore: ${tracker.count} istruzioni in questa guida")
         tracker.reset()
         applied = null
     }
@@ -222,14 +222,17 @@ class NavAudioPolicy(
         val s = NavVoicePolicy.settingsFor(ctx)
         if (s == applied) return
         applied = s
-        Log.i(TAG, "voce del navigatore: voce=${s.voice} vibrazione=${s.vibration} bt=${s.bluetoothAudio} " +
+        NavLog.i(TAG, "voce del navigatore: voce=${s.voice} vibrazione=${s.vibration} bt=${s.bluetoothAudio} " +
             "(chiamata=${ctx.phoneCall} occhiali=${ctx.glassesAvailable} live=$live modo=$mode)")
         runCatching { apply(s) }.onFailure { Log.w(TAG, "impostazioni della voce non applicate: ${it.message}") }
     }
 
     private fun onPlayers(configs: List<AudioPlaybackConfiguration>) {
         if (!running) return
-        // Ad app pubbliche Android passa solo i player attivi (attributi visibili, identità no)
+        // Ad app pubbliche Android passa solo i player attivi (attributi visibili, identità no).
+        // Limite noto: la voce di un altro navigatore (Google Maps, Waze) ha lo stesso uso e qui
+        // conta come la nostra (abbassa Gemini, istruzioni in più). Il policy vive solo durante la
+        // nostra guida; "player" nel log dice quanti erano, più di uno = probabile altro navigatore.
         val guidance = configs.filter { it.audioAttributes.usage == AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE }
         val now = SystemClock.elapsedRealtime()
         when (val e = tracker.onSpeaking(guidance.isNotEmpty(), now)) {
@@ -237,10 +240,10 @@ class NavAudioPolicy(
                 // getAudioDeviceInfo dalla 31 (deprecato nella 36 ma ancora valido): solo per il log
                 @Suppress("DEPRECATION")
                 val out = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) guidance.firstOrNull()?.audioDeviceInfo?.type else null
-                Log.i(TAG, "istruzione ${e.index} iniziata: live=${liveOpen()} uscita=${LiveAudioRouting.deviceName(out)} " +
+                NavLog.i(TAG, "istruzione ${e.index} iniziata: player=${guidance.size} live=${liveOpen()} uscita=${LiveAudioRouting.deviceName(out)} " +
                     "mode=${LiveAudioRouting.modeName(am.mode)}")
             }
-            is NavVoiceTracker.Event.Ended -> Log.i(TAG, "istruzione ${e.index} finita dopo ${e.durationMs} ms")
+            is NavVoiceTracker.Event.Ended -> NavLog.i(TAG, "istruzione ${e.index} finita dopo ${e.durationMs} ms")
             null -> {}
         }
         updatePriority()

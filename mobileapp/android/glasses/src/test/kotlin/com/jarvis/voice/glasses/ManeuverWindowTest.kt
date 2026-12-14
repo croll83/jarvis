@@ -21,7 +21,8 @@ class ManeuverWindowTest {
         rerouted: Long? = null,
         rerouting: Boolean = false,
         arrived: Boolean = false,
-    ) = update(now, distance, time, speed, walking, start, rerouted, rerouting, arrived)
+        queued: Boolean = false,
+    ) = update(now, distance, time, speed, walking, start, rerouted, rerouting, arrived, queued)
 
     @Test fun walking_distanceAloneNotEnough_timeOpens() {
         val w = ManeuverWindow()
@@ -85,19 +86,47 @@ class ManeuverWindowTest {
         assertTrue(w.at(later + 1_000, null, null, arrived = true).open)
     }
 
-    @Test fun maxContinuousDuration_thenReleaseFor10s() {
+    @Test fun maxContinuousDuration_thenReleaseFor10s_onlyWithSomethingQueued() {
         val w = ManeuverWindow()
-        // Fermi al semaforo a 100 m dalla svolta: la FM resta aperta 60 s, poi si rilascia 10 s
+        // Fermi al semaforo a 100 m dalla svolta con un contenuto in coda: la FM resta aperta 60 s,
+        // poi si rilascia 10 s
         var t = later
         while (t < later + 60_000) {
-            assertTrue("t=${t - later}", w.at(t, 100, 90, speed = 0f).open)
+            assertTrue("t=${t - later}", w.at(t, 100, 90, speed = 0f, queued = true).open)
             t += 1_000
         }
-        val released = w.at(later + 60_000, 100, 90, speed = 0f)
+        val released = w.at(later + 60_000, 100, 90, speed = 0f, queued = true)
         assertFalse(released.open)
         assertTrue(released.released)
-        assertFalse(w.at(later + 69_000, 100, 90, speed = 0f).open)
-        assertTrue(w.at(later + 70_000, 100, 90, speed = 0f).open)
+        assertFalse(w.at(later + 69_000, 100, 90, speed = 0f, queued = true).open)
+        assertTrue(w.at(later + 70_000, 100, 90, speed = 0f, queued = true).open)
+    }
+
+    @Test fun nothingQueued_neverReleased() {
+        val w = ManeuverWindow()
+        // In coda al semaforo senza niente in attesa: la mappa resta, niente chiusura ogni minuto
+        for (i in 0..180) assertTrue("t=$i s", w.at(later + i * 1_000L, 100, 90, speed = 0f).open)
+        // Arriva un contenuto dopo 3 minuti: rilascio subito (non imminente)
+        assertTrue(w.at(later + 181_000, 100, 90, speed = 0f, queued = true).released)
+    }
+
+    @Test fun imminentManeuver_neverReleased() {
+        val w = ManeuverWindow()
+        var t = later
+        while (t < later + 60_000) {
+            w.at(t, 100, 90, speed = 0f, queued = true)
+            t += 1_000
+        }
+        // A 8 s dalla svolta il rilascio non scatta, anche con qualcosa in coda
+        assertTrue(w.at(later + 60_000, 50, 8, speed = 6f, queued = true).open)
+        // Rilascio in corso e la svolta diventa imminente: la FM torna aperta
+        val w2 = ManeuverWindow()
+        t = later
+        while (t <= later + 60_000) {
+            w2.at(t, 100, 90, speed = 0f, queued = true)
+            t += 1_000
+        }
+        assertTrue(w2.at(later + 62_000, 40, 6, speed = 6f, queued = true).open)
     }
 
     @Test fun arrivalIsNeverReleased() {

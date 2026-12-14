@@ -407,7 +407,7 @@ class GlassesSession(private val scope: CoroutineScope) {
                     // CAPABILITY_ALREADY_ADDED a ogni tentativo. show() non invia: lo stato non è READY.
                     if (navRecovery()) {
                         Log.w(tag, "lente $st mentre serviva, navigazione attiva: decide la ripresa della navigazione")
-                        checkNavLoss(s)
+                        checkNavLoss(s, displayOnly = d)
                     } else {
                         Log.w(tag, "lente $st mentre serviva: riaggancio")
                         scheduleReconnect()
@@ -553,7 +553,7 @@ class GlassesSession(private val scope: CoroutineScope) {
      * fine senza errore o SESSION_ENDED_BY_DEVICE con gli occhiali addosso = un'altra sessione
      * (Meta AI, navigatore Meta, Companion), altro errore = [LensLossCause.ERROR].
      */
-    private fun checkNavLoss(s: DeviceSession) {
+    private fun checkNavLoss(s: DeviceSession, displayOnly: Display? = null) {
         if (endCheckJob?.isActive == true) return
         reconnectJob?.cancel()
         reconnectJob = null
@@ -561,6 +561,28 @@ class GlassesSession(private val scope: CoroutineScope) {
         endCheckJob = scope.launch {
             delay(WEARER_CHECK_DELAY_MS)
             if (!wanted || session !== s) return@launch
+            // Solo la lente (Display STOPPED) e la sessione ancora avviata: si toglie il Display e
+            // basta. Smontare la sessione chiuderebbe anche la fotocamera pronta e i comandi della
+            // live per una lente che si riaggancia in 52 ms (T2).
+            if (displayOnly != null && s.state.value == DeviceSessionState.STARTED) {
+                val dropped = mutex.withLock {
+                    if (!wanted || session !== s || display !== displayOnly) return@withLock false
+                    display = null
+                    displayState = null
+                    displayJob?.cancel(); displayJob = null
+                    runCatching { s.removeDisplay() }.onFailure { Log.w(tag, "removeDisplay: ${it.message}") }
+                    displayWanted = false
+                    lastCard = null
+                    _error.value = null
+                    _status.value = Status.LENS_OFF
+                    true
+                }
+                if (dropped) {
+                    Log.w(tag, "lente spenta da fuori con la navigazione attiva: sessione tenuta, ripresa del solo Display")
+                    onLensLost?.invoke(LensLossCause.DISPLAY)
+                }
+                return@launch
+            }
             val g = GlassesSdk.firstGlasses()
             val err = lastSessionError
             val byWearer = wearerCloseEnabled() && GlassesControls.endedByWearer(err, g?.link, g?.hingeOpen, g?.worn)
@@ -570,7 +592,7 @@ class GlassesSession(private val scope: CoroutineScope) {
                 err == null || err == "SESSION_ENDED_BY_DEVICE" -> LensLossCause.OTHER_SESSION
                 else -> LensLossCause.ERROR
             }
-            Log.i(tag, "lente persa con la navigazione attiva: $cause (errore ${err ?: "-"}, link ${g?.link}, " +
+            Log.w(tag, "lente persa con la navigazione attiva: $cause (errore ${err ?: "-"}, link ${g?.link}, " +
                 "cerniera aperta ${g?.hingeOpen}, indossati ${g?.worn}), niente riaggancio automatico")
             val dropped = mutex.withLock {
                 if (!wanted || session !== s) return@withLock false
@@ -977,7 +999,9 @@ class GlassesSession(private val scope: CoroutineScope) {
      *  - [LensCard.Kind.NAV]: la mappa a tutto schermo. Con [navButton] sotto c'è "Nascondi" (il
      *    contenuto interattivo sicuro, T8); senza, la sola immagine in una flexBox con onClick, la
      *    prova P1: il tocco (senza Inputs) vale come il tasto dell'azione.
-     *  - [LensCard.Kind.NAV_STRIP]: la banda in alto, sotto testo e meta della live e i suoi tasti.
+     *  - [LensCard.Kind.NAV_STRIP]: la banda in alto, sotto titolo (stato), testo e meta della live e
+ *    i suoi tasti.
+ *  La mappa con il tasto arriva già alta 520 (NavFrameMode.FULL_BUTTON): immagine più tasto nei 600 px.
      */
     private fun ContentScope.renderNav(card: LensCard, frame: Bitmap) {
         val close = LensStatus.closeLabelOf(card)
@@ -999,6 +1023,8 @@ class GlassesSession(private val scope: CoroutineScope) {
         }
         flexBox(direction = Direction.COLUMN, gap = 12, padding = 0) {
             image(null, frame, ImageSize.FILL)
+            // Stato della live (in ascolto, microfono spento): come titolo piccolo sopra il testo
+            if (card.title.isNotEmpty()) text(card.title, style = TextStyle.META, color = TextColor.SECONDARY)
             if (card.body.isNotEmpty()) text(card.body, style = TextStyle.BODY)
             if (card.meta.isNotEmpty()) text(card.meta, style = TextStyle.META, color = TextColor.SECONDARY)
             buttonGroup {

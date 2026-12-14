@@ -156,8 +156,26 @@ object DatGlassesBridge : GlassesBridge {
     }
 
     override fun onForegroundType(context: Context, type: Int) {
+        fgsType = type
         PhoneGeo.onForegroundType(context, type)
         NavMetrics.onForegroundType(type)
+    }
+
+    /** Tipo con cui il servizio è in primo piano adesso (0 = sconosciuto). */
+    @Volatile private var fgsType = 0
+
+    /**
+     * Navigazione finita (GlassesLink, al ritorno del motore a Idle): se il tipo location c'era
+     * solo per lei ("Posizione del telefono per Jarvis" spenta), il servizio si riarma con i tipi
+     * di sempre, come vuole la regola del 14/12 (niente posizione fuori da quello che Marco ha
+     * acceso). Togliere un tipo è sempre permesso, anche da bloccato.
+     */
+    fun onNavigationEnded(context: Context) {
+        if (!GlassesLink.attached.value) return
+        if (fgsType and ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION == 0) return
+        if (PhoneGeo.wanted(context)) return
+        Log.i(TAG, "navigazione finita: servizio riarmato senza il tipo location")
+        JarvisForegroundService.rearm(context)
     }
 
     override fun locationUpgradeWanted(context: Context): Boolean =

@@ -51,6 +51,19 @@ class NavLensFramesTest {
         assertFalse(f.shouldAdopt(info(4, moving = false), t0 + 30_000))
     }
 
+    @Test fun fewerMissingTiles_adoptedEvenStandingStill() {
+        val f = NavLensFrames()
+        // Fermi al semaforo dopo un cambio di zoom: fotogramma mandato con 4 tile neri
+        f.onSent(info(1, moving = false).copy(tilesMissing = 4), t0)
+        assertFalse(f.shouldAdopt(info(2, moving = false).copy(tilesMissing = 4), t0 + 1_000))
+        // I tile arrivano: si rimanda anche senza spostamento né testo nuovo
+        assertTrue(f.shouldAdopt(info(3, moving = false).copy(tilesMissing = 1), t0 + 2_000))
+        f.onSent(info(3, moving = false).copy(tilesMissing = 1), t0 + 2_000)
+        assertTrue(f.shouldAdopt(info(4, moving = false).copy(tilesMissing = 0), t0 + 3_000))
+        // Più buchi di prima (zoom nuovo) non bastano da soli
+        assertFalse(f.shouldAdopt(info(5, moving = false).copy(tilesMissing = 3), t0 + 3_000))
+    }
+
     @Test fun modesAreIndependent() {
         val f = NavLensFrames()
         f.onSent(info(1), t0)

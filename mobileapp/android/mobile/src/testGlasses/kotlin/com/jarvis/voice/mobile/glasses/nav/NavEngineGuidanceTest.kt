@@ -163,4 +163,46 @@ class NavEngineGuidanceTest {
         // 0,001 gradi di latitudine sono circa 111 m
         assertEquals(111.3, NavGuidance.distanceM(GeoPoint(45.0, 9.0), GeoPoint(45.001, 9.0)), 0.5)
     }
+
+    @Test
+    fun andataERitorno_laRicercaInAvantiNonSaltaSulRitorno() {
+        // Andata verso nord di 500 m e ritorno 8 m più a est: i due tratti sono vicinissimi
+        val out = listOf(GeoPoint(45.0, 9.0), GeoPoint(45.0025, 9.0), GeoPoint(45.0045, 9.0))
+        val back = listOf(GeoPoint(45.0045, 9.0001), GeoPoint(45.0025, 9.0001), GeoPoint(45.0, 9.0001))
+        val pts = out + back
+        // Posizione sull'andata, a metà fra i due tratti (4 m da ciascuno, poco più verso il ritorno)
+        val here = GeoPoint(45.001, 9.000052)
+        val global = NavGuidance.remainingFrom(pts, here)
+        // La ricerca su tutto aggancia il ritorno: resta solo un pezzo del ritorno
+        assertTrue(global.size <= 3)
+        // In avanti con la direzione verso nord: resta l'andata, l'inversione e il ritorno intero
+        val (ahead, seg) = NavGuidance.remainingAhead(pts, here, 0, bearingDeg = 2f)
+        assertEquals(0, seg)
+        assertEquals(pts.size, ahead.size)
+        assertEquals(pts.last(), ahead.last())
+        // Dopo l'inversione, verso sud, nello stesso punto: il ritorno
+        val (back2, seg2) = NavGuidance.remainingAhead(pts, here, 3, bearingDeg = 181f)
+        assertEquals(4, seg2)
+        assertEquals(2, back2.size)
+    }
+
+    @Test
+    fun ricercaInAvanti_suggerimentoVecchioSiCorreggeSeLaPosizioneEAltrove() {
+        val pts = (0..40).map { GeoPoint(45.0 + it * 0.001, 9.0) }   // 4,4 km verso nord
+        // Suggerimento al tratto 0 ma posizione al tratto 30 (oltre la finestra di 1,5 km)
+        val (rest, seg) = NavGuidance.remainingAhead(pts, GeoPoint(45.0305, 9.0), 0)
+        assertEquals(30, seg)
+        assertEquals(pts.last(), rest.last())
+        assertEquals(pts.size - 30, rest.size)
+        // Suggerimento fuori misura: si normalizza
+        assertEquals(30, NavGuidance.remainingAhead(pts, GeoPoint(45.0305, 9.0), 999).second)
+        assertEquals(pts to 0, NavGuidance.remainingAhead(pts, null, 5))
+    }
+
+    @Test
+    fun guidaFermaDallSdk_chiusaDopoTreControlli() {
+        assertFalse(NavGuidance.guidanceLost(0))
+        assertFalse(NavGuidance.guidanceLost(NavGuidance.GUIDANCE_OFF_TICKS - 1))
+        assertTrue(NavGuidance.guidanceLost(NavGuidance.GUIDANCE_OFF_TICKS))
+    }
 }

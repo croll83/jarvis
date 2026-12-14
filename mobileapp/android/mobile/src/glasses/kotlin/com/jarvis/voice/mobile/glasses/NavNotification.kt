@@ -1,5 +1,7 @@
 package com.jarvis.voice.mobile.glasses
 
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -8,6 +10,8 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.jarvis.voice.mobile.R
 import com.jarvis.voice.mobile.glasses.nav.Nav
+import com.jarvis.voice.mobile.glasses.nav.NavDebugActivity
+import com.jarvis.voice.mobile.glasses.nav.NavLog
 
 /**
  * Navigazione nella notifica del foreground service (DESIGN-navigazione.md 1.8 e 2): a
@@ -53,8 +57,45 @@ object NavNotification {
             ),
         ).setAuthenticationRequired(false).build()
 
+    private const val CHANNEL_NAV = "jarvis_nav"
+    private const val INTERRUPTED_ID = 4711
+
+    /**
+     * "Navigazione interrotta, tocca per riprendere" (DESIGN 1.8 e 2f): il processo è morto a
+     * navigazione reale in corso (record di [com.jarvis.voice.mobile.glasses.nav.NavResume] ancora
+     * valido). Il tocco apre la schermata Navigazione che la riprende (app in primo piano: il
+     * servizio dell'SDK e la posizione partono senza i limiti del background). Testo senza la
+     * destinazione: la notifica si vede sulla schermata di blocco. Thread qualsiasi.
+     */
+    fun postInterrupted(context: Context) {
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        runCatching {
+            nm.createNotificationChannel(NotificationChannel(CHANNEL_NAV, "Navigazione", NotificationManager.IMPORTANCE_DEFAULT))
+            val open = PendingIntent.getActivity(
+                context, 14, NavDebugActivity.resumeIntent(context),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+            val n = NotificationCompat.Builder(context, CHANNEL_NAV)
+                .setSmallIcon(R.drawable.ic_glasses)
+                .setContentTitle("JARVIS: navigazione interrotta")
+                .setContentText("Tocca per riprendere")
+                .setContentIntent(open)
+                .addAction(NotificationCompat.Action.Builder(R.drawable.ic_glasses, "Riprendi", open).build())
+                .setAutoCancel(true)
+                .setTimeoutAfter(com.jarvis.voice.mobile.glasses.nav.NavResume.MAX_AGE_MS)
+                .build()
+            nm.notify(INTERRUPTED_ID, n)
+            NavLog.i(TAG, "navigazione interrotta dalla chiusura del processo: notifica per riprenderla")
+        }.onFailure { Log.w(TAG, "notifica della navigazione interrotta non mostrata: ${it.javaClass.simpleName}") }
+    }
+
+    /** Toglie "Navigazione interrotta" (ripresa, oppure una navigazione nuova). */
+    fun cancelInterrupted(context: Context) {
+        runCatching { (context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager)?.cancel(INTERRUPTED_ID) }
+    }
+
     internal fun handle(context: Context, action: String?) {
-        Log.i(TAG, "azione della notifica: $action")
+        NavLog.i(TAG, "azione della notifica: $action")
         when (action) {
             ACTION_STOP -> runCatching { Nav.engine(context).stop() }
                 .onFailure { Log.w(TAG, "navigazione non fermata: ${it.javaClass.simpleName}") }

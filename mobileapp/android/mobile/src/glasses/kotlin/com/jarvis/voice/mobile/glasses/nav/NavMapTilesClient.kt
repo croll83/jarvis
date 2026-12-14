@@ -242,16 +242,18 @@ class MapTilesClient(
         /**
          * Stile per il display additivo (nero = trasparente): tutto spento, poi accesi solo il
          * fondo nero, l'acqua appena visibile e le strade in tre grigi (locali scure, principali
-         * medie, veloci chiare). Niente etichette (con la mappa ruotata sarebbero storte), niente
+         * medie, veloci chiare). Tutte sotto il percorso in luminosità (ciano circa 61%: veloci 45%,
+         * principali 35%, locali 25%), così anche con poca saturazione in pieno giorno il percorso
+         * resta la cosa più chiara della mappa, non le tangenziali (review lente del 14/12). Niente etichette (con la mappa ruotata sarebbero storte), niente
          * punti d'interesse, trasporti, confini. Base: `PROGETTO-maps-display.md` sezione E.
          */
         val STYLES: JSONArray = JSONArray().apply {
             put(style(null, null, "visibility" to "off"))
             put(style("landscape", "geometry", "visibility" to "on", "color" to "#000000"))
             put(style("water", "geometry", "visibility" to "on", "color" to "#101418"))
-            put(style("road.local", "geometry.fill", "visibility" to "on", "color" to "#505050"))
-            put(style("road.arterial", "geometry.fill", "visibility" to "on", "color" to "#7c7c7c"))
-            put(style("road.highway", "geometry.fill", "visibility" to "on", "color" to "#a8a8a8"))
+            put(style("road.local", "geometry.fill", "visibility" to "on", "color" to "#404040"))
+            put(style("road.arterial", "geometry.fill", "visibility" to "on", "color" to "#5a5a5a"))
+            put(style("road.highway", "geometry.fill", "visibility" to "on", "color" to "#737373"))
         }
 
         /** Corpo di `createSession`. */

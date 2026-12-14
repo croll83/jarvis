@@ -89,6 +89,19 @@ object NavGuidance {
         else -> NavFailure(NavError.SDK, "Percorso non calcolato ($name)")
     }
 
+    /**
+     * Calcolo del percorso senza esito (rete appesa senza `NETWORK_ERROR`, callback mai arrivata):
+     * dopo tanto la navigazione diventa [NavError.NETWORK] invece di restare "Calcolo il percorso"
+     * con il servizio acceso. Comprende i nuovi tentativi di `getNavigator` (2 + 5 + 10 s).
+     */
+    const val ROUTING_TIMEOUT_MS = 90_000L
+
+    /** Controlli di fila (uno ogni 5 s) con la guida dell'SDK ferma prima di chiudere la navigazione. */
+    const val GUIDANCE_OFF_TICKS = 3
+
+    /** La guida dell'SDK è ferma da [offTicks] controlli: la navigazione va chiusa. */
+    fun guidanceLost(offTicks: Int): Boolean = offTicks >= GUIDANCE_OFF_TICKS
+
     /** Navigazione in corso agli occhi della lente, del telecomando e del servizio. */
     fun isActive(state: NavState): Boolean =
         state is NavState.Routing || state is NavState.Guiding || state is NavState.Arrived
@@ -204,6 +217,90 @@ object NavGuidance {
         for (i in from until points.size) out.add(points[i])
         return out
     }
+
+    /**
+     * Come [remainingFrom], ma la proiezione si cerca prima IN AVANTI dal tratto [hint] (quello
+     * trovato la volta prima), entro [FORWARD_WINDOW_M] di percorso: su un andata e ritorno o
+     * dopo un'inversione i due tratti sono vicini e la ricerca su tutto il percorso può agganciare
+     * quello del ritorno, tagliando via il pezzo prima dell'inversione. Il più vicino in assoluto
+     * vince solo se è più vicino di [JUMP_M] (posizione davvero altrove, suggerimento vecchio).
+     * Con la direzione del fix ([bearingDeg]) un tratto percorso in senso opposto (oltre 90 gradi)
+     * paga [WRONG_WAY_M]: è quello che distingue andata e ritorno a pochi metri l'uno dall'altro.
+     * Restituisce il rimanente e il tratto trovato, da ripassare come [hint] la volta dopo.
+     */
+    fun remainingAhead(
+        points: List<GeoPoint>,
+        at: GeoPoint?,
+        hint: Int,
+        bearingDeg: Float? = null,
+    ): Pair<List<GeoPoint>, Int> {
+        if (at == null || points.size < 2) return points to 0
+        val segs = points.size - 1
+        val h = hint.coerceIn(0, segs - 1)
+        var end = h
+        var along = 0.0
+        while (end < segs - 1 && along < FORWARD_WINDOW_M) {
+            along += distanceM(points[end], points[end + 1])
+            end++
+        }
+        val ahead = nearest(points, at, maxOf(0, h - 1), end, bearingDeg)
+        val all = nearest(points, at, 0, segs - 1, bearingDeg)
+        val pick = if (all.third + JUMP_M < ahead.third) all else ahead
+        return cut(points, pick.first, pick.second) to pick.first
+    }
+
+    /** Tratto più vicino ad [at] fra [from] e [to] compresi: (indice, t sul tratto, distanza in m). */
+    private fun nearest(points: List<GeoPoint>, at: GeoPoint, from: Int, to: Int, bearingDeg: Float?): Triple<Int, Double, Double> {
+        val kx = METERS_PER_DEG * cos(Math.toRadians(at.lat))
+        val ky = METERS_PER_DEG
+        var best = from
+        var bestT = 0.0
+        var bestD = Double.MAX_VALUE
+        for (i in from..to) {
+            val a = points[i]
+            val b = points[i + 1]
+            val ax = (a.lng - at.lng) * kx
+            val ay = (a.lat - at.lat) * ky
+            val dx = (b.lng - a.lng) * kx
+            val dy = (b.lat - a.lat) * ky
+            val len2 = dx * dx + dy * dy
+            val t = if (len2 <= 0.0) 0.0 else (-(ax * dx + ay * dy) / len2).coerceIn(0.0, 1.0)
+            val px = ax + t * dx
+            val py = ay + t * dy
+            var d = sqrt(px * px + py * py)
+            if (bearingDeg != null && len2 > 0.0) {
+                // Direzione del tratto (0 = nord, in senso orario) contro quella del fix
+                val segBearing = Math.toDegrees(kotlin.math.atan2(dx, dy))
+                var diff = Math.abs(((segBearing - bearingDeg) % 360.0 + 360.0) % 360.0)
+                if (diff > 180.0) diff = 360.0 - diff
+                if (diff > 90.0) d += WRONG_WAY_M
+            }
+            if (d < bestD) {
+                bestD = d; best = i; bestT = t
+            }
+        }
+        return Triple(best, bestT, bestD)
+    }
+
+    private fun cut(points: List<GeoPoint>, best: Int, bestT: Double): List<GeoPoint> {
+        val a = points[best]
+        val b = points[best + 1]
+        val head = GeoPoint(a.lat + (b.lat - a.lat) * bestT, a.lng + (b.lng - a.lng) * bestT)
+        val out = ArrayList<GeoPoint>(points.size - best)
+        out.add(head)
+        val from = if (bestT >= 1.0) best + 2 else best + 1
+        for (i in from until points.size) out.add(points[i])
+        return out
+    }
+
+    /** Finestra della ricerca in avanti di [remainingAhead], in metri di percorso. */
+    const val FORWARD_WINDOW_M = 1_500.0
+
+    /** Di quanto il più vicino in assoluto deve battere quello in avanti per vincere. */
+    const val JUMP_M = 30.0
+
+    /** Penalità di un tratto percorso in senso opposto alla direzione del fix. */
+    const val WRONG_WAY_M = 50.0
 
     /** Distanza in metri tra due punti (stessa approssimazione di [remainingFrom]). */
     fun distanceM(a: GeoPoint, b: GeoPoint): Double {

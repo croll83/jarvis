@@ -10,7 +10,10 @@ package com.jarvis.voice.mobile.glasses.nav
  *  - è cambiato [NavFrameInfo.textKey] (passo, distanza arrotondata, via, uscita, "Ricalcolo",
  *    "GPS debole", ETA al minuto);
  *  - la mappa si è spostata di più di [SHIFT_PX] o ruotata di più di [ROTATION_DEG];
- *  - in movimento, sono passati [MOVING_REFRESH_MS].
+ *  - in movimento, sono passati [MOVING_REFRESH_MS];
+ *  - mancano meno tile di prima ([NavFrameInfo.tilesMissing]): un fotogramma mandato con dei buchi
+ *    (cache fredda dopo un cambio di livello, primo fotogramma) si rimanda appena i tile arrivano,
+ *    anche da fermi (semaforo rosso dopo lo zoom).
  * Il limite di un invio al secondo è del pilota della lente (`GlassesLink.MIN_SEND_INTERVAL_MS`,
  * contato dall'inizio dell'invio precedente). Durante una foto (`capturePhoto`) il pilota non manda
  * niente: il DAT terrebbe gli aggiornamenti e li applicherebbe a raffica dopo (known issues).
@@ -19,7 +22,7 @@ package com.jarvis.voice.mobile.glasses.nav
  */
 class NavLensFrames {
 
-    private class Sent(val textKey: String, val atMs: Long)
+    private class Sent(val textKey: String, val atMs: Long, val tilesMissing: Int)
 
     private val lastSent = HashMap<NavFrameMode, Sent>()
 
@@ -29,12 +32,13 @@ class NavLensFrames {
         if (info.textKey != last.textKey) return true
         if (info.shiftSincePx > SHIFT_PX) return true
         if (info.rotationSinceDeg > ROTATION_DEG) return true
+        if (info.tilesMissing < last.tilesMissing) return true
         return info.moving && nowMs - last.atMs >= MOVING_REFRESH_MS
     }
 
     /** Il fotogramma [info] è arrivato sulla lente (sendContent riuscito). */
     fun onSent(info: NavFrameInfo, nowMs: Long) {
-        lastSent[info.mode] = Sent(info.textKey, nowMs)
+        lastSent[info.mode] = Sent(info.textKey, nowMs, info.tilesMissing)
     }
 
     /** Dimentica tutto (nuova navigazione, lente riaperta). */

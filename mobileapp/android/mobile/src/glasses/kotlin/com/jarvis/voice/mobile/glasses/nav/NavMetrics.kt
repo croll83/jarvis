@@ -25,7 +25,11 @@ import kotlin.math.ceil
  * foreground service, istruzioni a voce. MAI coordinate: solo distanze, età, precisione.
  *
  * Le righe vanno in logcat (tag `JarvisNav`) e in un buffer in memoria ([lines]) che la schermata
- * di debug esporta con la condivisione di Android.
+ * di debug esporta con la condivisione di Android. Nello stesso buffer vanno gli eventi della
+ * navigazione ([event], via [NavLog]): istruzioni a voce, invii alla lente con il peso del JPEG,
+ * decisioni della ripresa, passi del motore. Passano da `Log.println`, che R8 non toglie: la
+ * release (l'unica build che la chiave Google accetta) perde `Log.v/d/i` per `proguard-rules.pro`,
+ * e senza questo le misure di N0 sparirebbero proprio lì.
  *
  * Chi alimenta: il motore ([onNavInfo]), il servizio ([onForegroundType]), la lente
  * ([recordLensSend], da GlassesLink dopo ogni `sendContent` di un fotogramma di navigazione).
@@ -34,7 +38,7 @@ object NavMetrics {
 
     private const val TAG = "JarvisNav"
     const val PERIOD_MS = 10_000L
-    private const val MAX_LINES = 720   // due ore di righe
+    private const val MAX_LINES = 3_000   // due ore di righe periodiche più gli eventi
 
     /** Contatori di una finestra di 10 s (logica pura, testata in JVM). */
     class Window {
@@ -197,9 +201,23 @@ object NavMetrics {
             append(" fgs=${fgsTypes(fgsType)}")
             voice?.let { append(" istruzioni=${it.instructions} ultima=${it.lastInstructionMs}ms") }
         }
-        Log.i(TAG, line)
+        Log.println(Log.INFO, TAG, line)
+        append(line)
+    }
+
+    /**
+     * Evento della navigazione da tenere anche in release: logcat (`Log.println`, non tolto da R8)
+     * e buffer esportabile, con il tag di chi scrive. MAI coordinate né nomi di luoghi o vie.
+     * Thread qualsiasi.
+     */
+    fun event(tag: String, message: String) {
+        Log.println(Log.INFO, tag, message)
+        append("$tag $message")
+    }
+
+    private fun append(text: String) {
         synchronized(lock) {
-            buffer.addLast("${stamp.format(Date())} $line")
+            buffer.addLast("${stamp.format(Date())} $text")
             while (buffer.size > MAX_LINES) buffer.removeFirst()
         }
     }
@@ -216,4 +234,12 @@ object NavMetrics {
         } else "-"
         "${if (pct >= 0) "$pct%" else "-"}/${if (temp != Int.MIN_VALUE) "%.1f".format(Locale.ROOT, temp / 10f) else "-"}C/t$thermal"
     }.getOrDefault("-")
+}
+
+/**
+ * Log informativi della navigazione: come `Log.i`, ma sopravvivono a R8 e finiscono anche nel log
+ * esportabile ([NavMetrics.event]). Per gli avvisi resta `Log.w` (R8 non lo toglie).
+ */
+object NavLog {
+    fun i(tag: String, message: String) = NavMetrics.event(tag, message)
 }

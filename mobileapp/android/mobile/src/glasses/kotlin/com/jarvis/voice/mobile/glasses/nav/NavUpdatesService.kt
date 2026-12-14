@@ -39,7 +39,7 @@ class NavUpdatesService : Service() {
         val t = HandlerThread("JarvisNavUpdates", Process.THREAD_PRIORITY_DEFAULT).also { it.start() }
         thread = t
         messenger = Messenger(Incoming(t.looper))
-        Log.i(TAG, "servizio degli aggiornamenti legato dal Navigation SDK")
+        NavLog.i(TAG, "servizio degli aggiornamenti legato dal Navigation SDK")
     }
 
     override fun onBind(intent: Intent?): IBinder? = messenger?.binder
@@ -48,7 +48,7 @@ class NavUpdatesService : Service() {
         thread?.quitSafely()
         thread = null
         messenger = null
-        Log.i(TAG, "servizio degli aggiornamenti slegato")
+        NavLog.i(TAG, "servizio degli aggiornamenti slegato")
         super.onDestroy()
     }
 

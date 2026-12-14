@@ -93,6 +93,11 @@ data class LensArbiterDecision(
     val contentDeferred: Boolean = false,
     /** Conferma in attesa della fine della manovra (al più 15 s). */
     val confirmDeferred: Boolean = false,
+    /**
+     * Avviso tenuto dietro la manovra: il chiamante ne ferma la scadenza (dura 8 s, la FM fino a
+     * un minuto), così compare dopo la svolta invece di sparire senza essere visto.
+     */
+    val alertDeferred: Boolean = false,
 )
 
 /**
