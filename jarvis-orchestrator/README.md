@@ -147,7 +147,7 @@ AI Agent ──▶ jarvis_home_control (L3 action)
 |---|----------|--------|-------------|
 | 1 | `/api/tools/home_control` | POST | Controlla entita HA con enforcement sicurezza L1-L4 |
 | 2 | `/api/tools/speaker_id` | POST | Identifica speaker da audio via Resemblyzer |
-| 3 | `/api/tools/user_context` | GET | Profilo utente, location attiva, preferenze |
+| 3 | `/api/tools/user_context` | GET | Profilo utente (`user_id` numerico o nome, 404 se sconosciuto), ultima casa nota con `source`/`updated_at` (non GPS), preferenze |
 | 4 | `/api/tools/security` | POST | Azioni sicurezza (privacy mode, allarme) |
 | 6 | `/api/tools/entity_resolve` | POST | Risolvi friendly name -> entity_id HA |
 | 7 | `/api/tools/entity_discover` | POST | Scopri entita per stanza, zona, piano, dominio |
