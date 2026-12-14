@@ -2,11 +2,13 @@ package com.jarvis.voice.mobile.glasses
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.ActivityManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.location.Location
 import android.location.LocationManager
+import android.os.Build
 import android.os.SystemClock
 import android.util.Log
 import androidx.core.location.LocationManagerCompat
@@ -53,7 +55,10 @@ object PhoneGeo {
 
     enum class Permission { PRECISE, APPROXIMATE, NONE }
 
-    /** Il foreground service ha il tipo location (vedi DatGlassesBridge.fgsTypeAttempts). */
+    /**
+     * Il foreground service ha il tipo location e con esso l'accesso alla posizione a telefono
+     * bloccato (vedi DatGlassesBridge.fgsTypeAttempts e [onForegroundType]).
+     */
     @Volatile var fgsHasLocation = false
         private set
 
@@ -84,9 +89,26 @@ object PhoneGeo {
         return LocationManagerCompat.isLocationEnabled(lm)
     }
 
-    fun onForegroundType(type: Int) {
-        fgsHasLocation = type and ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION != 0
+    /**
+     * Tipo accettato da startForeground. Su Android 11-13 il tipo location preso da background non
+     * lancia eccezioni ma non dà la posizione ("while-in-use"): vale solo se l'app era in primo
+     * piano. Da Android 14 un rifiuto è un'eccezione, quindi un tipo accettato vale; su Android 10
+     * il limite non c'è.
+     */
+    fun onForegroundType(context: Context, type: Int) {
+        val withType = type and ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION != 0
+        val sdk = Build.VERSION.SDK_INT
+        fgsHasLocation = withType && (sdk >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE ||
+            sdk < Build.VERSION_CODES.R || appInForeground())
+        if (withType) Log.i(TAG, "foreground service con il tipo location: posizione ${if (fgsHasLocation) "attiva" else "solo con l'app aperta"}")
     }
+
+    /** L'app ha un'activity in primo piano (importanza FOREGROUND, sotto il foreground service). */
+    private fun appInForeground(): Boolean = runCatching {
+        val info = ActivityManager.RunningAppProcessInfo()
+        ActivityManager.getMyMemoryState(info)
+        info.importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
+    }.getOrDefault(false)
 
     /** Il service gira senza il tipo location ma ora potrebbe averlo (permesso appena concesso). */
     fun fgsUpgradeWanted(context: Context): Boolean = wanted(context) && !fgsHasLocation

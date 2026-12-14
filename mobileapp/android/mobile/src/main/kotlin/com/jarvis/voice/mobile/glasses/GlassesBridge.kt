@@ -58,6 +58,12 @@ interface GlassesBridge {
     fun onForegroundType(context: Context, type: Int) {}
 
     /**
+     * Il service gira senza un accesso alla posizione che ora potrebbe avere (glasses: permesso
+     * concesso o opzione accesa dopo l'avvio): un riarmo con l'app visibile lo aggiunge. Standard: mai.
+     */
+    fun locationUpgradeWanted(context: Context): Boolean = false
+
+    /**
      * Esito di startForeground: [armed] = il service ha il tipo microphone (il microfono si può
      * usare anche a telefono bloccato). Chiamato a ogni avvio e a ogni riarmo, prima di
      * [onServiceCreate] al primo avvio.

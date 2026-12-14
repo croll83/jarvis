@@ -88,9 +88,11 @@ class JarvisForegroundService : LifecycleService() {
         firstStart = false
         // Contenuto per la lente (fase 4, da FCM a telefono bloccato): niente microfono da riprendere
         val lensShow = intent?.action == ACTION_LENS_SHOW
-        // Riarmo anche con il microfono già preso se manca il tipo location appena diventato
-        // possibile (glasses: permesso concesso dopo l'avvio); un rifiuto lì non ferma niente
-        val rearmWanted = !micArmed || lacksLocation()
+        // Riarmo anche con il microfono già preso se manca la posizione appena diventata possibile
+        // (glasses: permesso concesso dopo l'avvio), ma solo dal riarmo chiesto con l'app visibile
+        // (ACTION_REARM): da telecomando o FCM a telefono bloccato fallirebbe e basta, e il
+        // percorso del microfono (T6b) resta quello di prima. Un rifiuto lì non ferma niente.
+        val rearmWanted = !micArmed || (intent?.action == ACTION_REARM && lacksLocation())
         if (intent != null && !lensShow && rearmWanted && !rearm() && !micArmed && !fresh &&
             GlassesBridgeProvider.bridge.onRearmFailed(this, intent)
         ) {
@@ -225,14 +227,13 @@ class JarvisForegroundService : LifecycleService() {
     }
 
     /**
-     * Il primo tipo proposto dal bridge ha location e quello in uso no (solo glasses, con il
-     * permesso di posizione e l'opzione accesa): un riarmo con l'app visibile lo aggiunge.
+     * Il service non ha un accesso alla posizione che ora potrebbe avere (solo glasses, con il
+     * permesso e l'opzione accesa): un riarmo con l'app visibile lo aggiunge. Decide il bridge,
+     * che sa anche se il tipo location preso da background vale davvero (Android 11-13 no).
      */
     private fun lacksLocation(): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
-        val loc = ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
-        val first = GlassesBridgeProvider.bridge.fgsTypeAttempts(this).firstOrNull() ?: return false
-        return first and loc != 0 && fgsType and loc == 0
+        return GlassesBridgeProvider.bridge.locationUpgradeWanted(this)
     }
 
     companion object {

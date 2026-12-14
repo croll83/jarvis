@@ -61,6 +61,14 @@ class LiveGeoTest {
         assertFalse(log.contains("9.19"))
     }
 
+    @Test fun toString_neverCarriesTheCoordinates_evenInsideTheStart() {
+        for (text in listOf("$duomo", "${start(duomo)}")) {
+            assertTrue(text, text.contains("has_geo=true"))
+            assertFalse(text, text.contains("45.46"))
+            assertFalse(text, text.contains("9.19"))
+        }
+    }
+
     @Test fun of_validatesAsTheHubDoes() {
         assertNotNull(LiveGeo.of(45.0, 9.0, 20.0, 1_400))
         assertEquals(1L, LiveGeo.of(45.0, 9.0, 20.0, 1_400)!!.ageS)

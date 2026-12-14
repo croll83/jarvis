@@ -21,17 +21,33 @@ object ConfirmFocus {
     }
 
     /**
-     * Dopo l'arrivo della richiesta, per questo tempo un tocco singolo dei comandi degli occhiali
-     * non vale come risposta: la card non è ancora sulla lente (si ridisegna al più una volta al
-     * secondo) e un pinch fatto per la card di prima confermerebbe un comando mai letto.
+     * Dopo la comparsa della card sulla lente (non dall'arrivo della richiesta), per questo tempo un
+     * tocco singolo dei comandi degli occhiali non vale come risposta: un pinch fatto per la card di
+     * prima confermerebbe un comando mai letto. Prima della comparsa, o con un avviso davanti, il
+     * tocco singolo non vale affatto (lo decide chi sa cosa c'è sulla lente).
      */
     const val ARM_MS = 800L
+
+    /**
+     * Dopo una risposta data con un gesto, per questo tempo un tocco singolo è l'eco di quel gesto
+     * (pinch arrivato anche come onClick, secondo tocco di un doppio lento): si ignora invece di
+     * diventare il tocco normale della live (microfono muto).
+     */
+    const val ECHO_MS = 1_000L
 
     /** Tocco singolo (Select): true = "sì" (fuoco su Conferma). */
     fun onSelect(focus: Int): Boolean = focus == CONFIRM
 
-    /** Tocco singolo arrivato [sinceRequestMs] dopo la richiesta: troppo presto, si ignora. */
-    fun tooEarly(sinceRequestMs: Long): Boolean = sinceRequestMs in 0 until ARM_MS
+    /** Tocco singolo arrivato [sinceShownMs] dopo la comparsa della card: troppo presto, si ignora. */
+    fun tooEarly(sinceShownMs: Long): Boolean = sinceShownMs in 0 until ARM_MS
+
+    /**
+     * Il tocco singolo vale come risposta: la card è sulla lente adesso ([cardOnLens]: ultima card
+     * mandata, sessione pronta, nessun avviso davanti), è comparsa a [shownAtMs] (0 = mai) e da
+     * almeno [ARM_MS].
+     */
+    fun acceptsSingleTap(cardOnLens: Boolean, shownAtMs: Long, nowMs: Long): Boolean =
+        cardOnLens && shownAtMs > 0L && !tooEarly(nowMs - shownAtMs)
 
     /** Doppio tocco: sempre "no". */
     fun onDoubleTap(): Boolean = false
