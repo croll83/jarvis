@@ -52,6 +52,9 @@ jobs:
           gradle-version: "8.13"
           cache-disabled: true
       - name: Test and build without signing credentials
+        env:
+          COMPANION_DAT_ID: ${{ secrets.COMPANION_DAT_ID }}
+          COMPANION_DAT_CLIENT: ${{ secrets.COMPANION_DAT_CLIENT }}
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "${{ inputs.revision }}"
