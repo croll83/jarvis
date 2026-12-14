@@ -23,6 +23,21 @@
     <!-- Impostazioni degli occhiali, riga "Ottimizzazione batteria" (fase 4): richiesta di esclusione -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
+    <!-- Navigation SDK 7.9.1 (DESIGN-navigazione.md, 1.2): il suo manifest aggiunge da solo
+         ACCESS_BACKGROUND_LOCATION, WRITE_EXTERNAL_STORAGE, RECEIVE_BOOT_COMPLETED, READ_GSERVICES,
+         BLUETOOTH e BLUETOOTH_ADMIN (sdk-23), le <queries> per Google Maps, il suo
+         NavigationService (foregroundServiceType location) e android:largeHeap="true".
+         - WRITE_EXTERNAL_STORAGE: tolto. Con minSdk 29 e scoped storage non serve a nulla.
+         - ACCESS_BACKGROUND_LOCATION: resta dichiarato ma non si chiede mai da solo: lo propone
+           solo la schermata Navigazione, spiegando che serve durante una navigazione avviata a
+           telefono bloccato (misura M8). Dichiararlo non lo concede. Senza "Consenti sempre" la
+           regola del 14/12 resta: posizione solo mentre il service c'è.
+         - largeHeap: resta, lo chiede l'SDK (motore di guida nativo più cache dei tile nostra).
+         - gli altri: innocui, restano come li vuole l'SDK. -->
+    <uses-permission
+        android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        tools:node="remove" />
+
     <!-- Preferenze degli occhiali (token del telecomando) escluse da backup e trasferimento -->
     <application
         android:dataExtractionRules="@xml/glasses_data_extraction_rules"

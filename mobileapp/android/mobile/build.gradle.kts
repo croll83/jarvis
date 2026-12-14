@@ -1,4 +1,5 @@
 import java.io.FileInputStream
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import java.util.Properties
 
 plugins {
@@ -32,8 +33,8 @@ android {
         applicationId = "com.jarvis.voice"
         minSdk = 28
         targetSdk = 35
-        versionCode = 15
-        versionName = "0.6.7"
+        versionCode = 16
+        versionName = "0.7.0"
     }
 
     // Due build dalla stessa base di codice:
@@ -63,6 +64,20 @@ android {
             for (key in FCM_KEYS) {
                 resValue("string", "jarvis_$key", localProps.getProperty(key, "").trim())
             }
+            // Navigazione sulla lente (DESIGN-navigazione.md, 4.3): chiave Google Maps Platform
+            // (Navigation SDK, Map Tiles, Places New) da local.properties `maps_api_key`, in CI dal
+            // secret MAPS_API_KEY. Stringa di risorsa del solo flavor, letta da NavKeys e passata a
+            // NavigationApi.setApiKey(): niente API_KEY nel manifest, la standard non la contiene.
+            // Mancante = stringa vuota: la build riesce e la navigazione dice "chiave mancante".
+            resValue("string", "jarvis_maps_api_key", localProps.getProperty("maps_api_key", "").trim())
+            // Navigation SDK 7.x: l'app deve puntare ad Android 16 (set-up-project). Solo qui: la
+            // standard resta a 35.
+            targetSdk = 36
+            // L'AAR del Navigation SDK porta libgmm-jni.so per quattro ABI (circa 37 MB): il telefono
+            // degli occhiali è arm64, il resto è peso inutile nell'APK.
+            ndk {
+                abiFilters += "arm64-v8a"
+            }
         }
     }
 
@@ -84,9 +99,9 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
-    }
-    kotlinOptions {
-        jvmTarget = "17"
+        // Richiesto dal Navigation SDK (flavor "glasses"); vale per tutto il modulo perché
+        // compileOptions non si imposta per flavor. Alla standard aggiunge solo la libreria desugar.
+        isCoreLibraryDesugaringEnabled = true
     }
     testOptions {
         // android.util.Log nei test JVM del controller: no-op invece di "Method not mocked"
@@ -105,6 +120,13 @@ android {
                 signingConfig = signingConfigs.getByName("release")
             }
         }
+    }
+}
+
+// Kotlin 2.3: compilerOptions al posto di android { kotlinOptions }, deprecato
+kotlin {
+    compilerOptions {
+        jvmTarget = JvmTarget.JVM_17
     }
 }
 
@@ -127,6 +149,9 @@ dependencies {
     // Play services, che la build "glasses" richiede già (FCM, Wearable). Dà un fix a basso consumo
     // da Wi-Fi e celle in meno di un secondo dove LocationManager aspetterebbe il GPS.
     "glassesImplementation"(libs.play.services.location)
+    // Navigazione sulla lente: Navigation SDK senza mappa a schermo (headless), solo "glasses"
+    "glassesImplementation"(libs.google.navigation)
+    coreLibraryDesugaring(libs.desugar.jdk.libs.nio)
 
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)

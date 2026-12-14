@@ -36,6 +36,14 @@
 # spenta in Meta AI); senza, vale "0" e l'APK funziona solo in Developer Mode.
 # L'APK va sempre firmato con la stessa chiave (KEYSTORE_B64): il suo hash è la
 # "App signature" registrata nel progetto.
+#
+# Solo per la build "glasses", facoltativo: la chiave Google Maps Platform della
+# navigazione sulla lente (progetto jarvis-nav: Navigation SDK, Map Tiles API,
+# Places API New; ristretta a com.jarvis.voice più lo SHA-1 del certificato CI):
+#   MAPS_API_KEY → chiave API
+# Finisce nell'APK glasses pubblicato: le protezioni vere sono le restrizioni e
+# le quote della chiave. Senza, la glasses si builda lo stesso e la navigazione
+# dice "chiave mancante".
 
 name: mobile-release
 
@@ -151,6 +159,17 @@ jobs:
             echo "Credenziali DAT aggiunte: l'APK occhiali si registra dal canale Beta (Developer Mode spenta)."
           else
             echo "Secret MWDAT_* assenti: APK occhiali per la Developer Mode (APPLICATION_ID e CLIENT_TOKEN = 0)."
+          fi
+
+      - name: Chiave Google Maps per la navigazione sulla lente
+        env:
+          MAPS_API_KEY: ${{ secrets.MAPS_API_KEY }}
+        run: |
+          if [ -n "$MAPS_API_KEY" ]; then
+            echo "maps_api_key=$MAPS_API_KEY" >> local.properties
+            echo "Chiave Google Maps aggiunta a local.properties."
+          else
+            echo "::warning::Secret MAPS_API_KEY assente: APK occhiali con la navigazione spenta (chiave mancante)."
           fi
 
       - name: Build APK occhiali (flavor glasses)

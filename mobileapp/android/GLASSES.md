@@ -18,7 +18,7 @@ Le due build hanno lo **stesso `applicationId`** (`com.jarvis.voice`) e la stess
 ./gradlew :mobile:assembleStandardRelease :mobile:assembleGlassesRelease :wear:assembleRelease
 ```
 
-- Kotlin 2.2.21 per tutto il progetto: gli artefatti DAT hanno metadati Kotlin 2.2 e un compilatore 2.0 non li legge.
+- Kotlin 2.3.0 per tutto il progetto (dalla 0.7.0; prima 2.2.21, minimo per i metadati Kotlin 2.2 del DAT): il Navigation SDK 7.9.1 tira `kotlin-stdlib` 2.3.0. `jvmTarget` ora in `kotlin { compilerOptions }` in tutti i moduli.
 - Il flavor `glasses` ha `minSdk` 29 (minimo del DAT) e `versionName` con il suffisso `-glasses`; `versionCode` uguale.
 - `APPLICATION_ID` e `CLIENT_TOKEN` del DAT valgono `"0"` (Developer Mode). Valori veri, se un giorno servono (canale Beta, avvio a voce), solo in `local.properties` (`mwdat_application_id`, `mwdat_client_token`), mai nel repo: è pubblico.
 - Telemetria DAT spenta (`com.meta.wearable.mwdat.ANALYTICS_OPT_OUT`).
@@ -31,8 +31,13 @@ Le due build hanno lo **stesso `applicationId`** (`com.jarvis.voice`) e la stess
   ```
   `build.gradle.kts` li trasforma in stringhe di risorsa del solo flavor `glasses` (`jarvis_fcm_*`) e `FcmInitProvider` crea l'app Firebase con `FirebaseOptions` all'avvio del processo (il `FirebaseInitProvider` di Firebase è tolto dal manifest). Senza valori la build riesce lo stesso: Firebase resta spento e la sezione Telecomando dice "Firebase non configurato in questa build". In CI arrivano dai secret `FCM_PROJECT_ID`, `FCM_SENDER_ID`, `FCM_APPLICATION_ID`, `FCM_API_KEY`. La `standard` non ha né la dipendenza né i valori, e il suo manifest finale non cambia.
 - Rive e fbjni (dal DAT) portano due `libc++_shared.so` dello stesso NDK r27: `pickFirst` solo per le varianti `glasses`.
+- **Navigazione sulla lente** (solo `glasses`, dalla 0.7.0, progetto in `ai-glasses/DESIGN-navigazione.md`): Navigation SDK 7.9.1 (`com.google.android.libraries.navigation:navigation`), `targetSdk` 36 solo nel flavor (la `standard` resta a 35), `abiFilters` `arm64-v8a` solo nel flavor (l'AAR porta circa 37 MB di librerie native per quattro ABI), desugaring `desugar_jdk_libs_nio` 2.1.5 per tutto il modulo `mobile` (`compileOptions` non si imposta per flavor). Dal manifest dell'AAR: `WRITE_EXTERNAL_STORAGE` tolto, `ACCESS_BACKGROUND_LOCATION` dichiarato ma chiesto solo dalla schermata Navigazione, `largeHeap` tenuto (commento nel manifest del flavor). Chiave Google Maps Platform in `local.properties`:
+  ```
+  maps_api_key=<chiave del progetto jarvis-nav>
+  ```
+  diventa la stringa di risorsa `jarvis_maps_api_key` del solo flavor `glasses`, letta da `NavKeys` e passata a `NavigationApi.setApiKey()`; niente `API_KEY` nel manifest. Senza chiave la build riesce e la navigazione dice "chiave mancante". In CI dal secret `MAPS_API_KEY`. La chiave è ristretta a `com.jarvis.voice` più lo SHA-1 del certificato CI: le chiamate REST nostre (Map Tiles, Places) mandano `X-Android-Package` e `X-Android-Cert` con l'impronta letta a runtime dal certificato che ha firmato l'APK (`NavKeys.androidCertSha1`). Una build di debug locale è firmata con la chiave di debug: finché il suo SHA-1 non è aggiunto alla chiave in Google Cloud, Navigation SDK, tile e Places le rispondono 403.
 
-CI (`.github/workflows/mobile-release.yml`): pubblica come prima `jarvis-mobile-v<ver>.apk` (ora dal flavor `standard`) e `jarvis-wear-v<ver>.apk`, poi builda il flavor `glasses` e allega `jarvis-mobile-glasses-v<ver>.apk`. Un errore della build glasses non blocca le altre. Prima della build glasses i secret `FCM_*`, se ci sono tutti, finiscono in coda a `local.properties`; altrimenti un `::warning::` e APK con il telecomando spento.
+CI (`.github/workflows/mobile-release.yml`): pubblica come prima `jarvis-mobile-v<ver>.apk` (ora dal flavor `standard`) e `jarvis-wear-v<ver>.apk`, poi builda il flavor `glasses` e allega `jarvis-mobile-glasses-v<ver>.apk`. Un errore della build glasses non blocca le altre. Prima della build glasses i secret `FCM_*`, se ci sono tutti, finiscono in coda a `local.properties`; altrimenti un `::warning::` e APK con il telecomando spento. Lo stesso per `MAPS_API_KEY` (`maps_api_key`): senza, un `::warning::` e navigazione spenta.
 
 ## Struttura
 
