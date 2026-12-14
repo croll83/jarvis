@@ -46,15 +46,27 @@ object LensPolicy {
      * Anche una sessione in pausa (tap singolo a lente spenta) si chiude: la pausa tiene muto il
      * microfono della live solo finché la sessione resta aperta per altro (fotocamera), decisione
      * del 12/12 sul punto (a)9 di DAT-FASE0.md.
+     *
+     * [navActive] = navigazione attiva (DESIGN-navigazione.md 1.5): niente da mostrare vuol dire
+     * "solo vicino alle manovre" tra una manovra e l'altra, oppure lente nascosta, e la sessione si
+     * chiude come a riposo (gli occhiali tornano a Meta AI). Con la fotocamera calda la navigazione
+     * tiene la sessione come un turno (solo il Display tolto). Una sessione RECONNECTING non si
+     * tocca: con la navigazione è la verifica di chi l'ha chiusa (GlassesSession), che finisce in
+     * NavLensRecovery.
      */
     fun whenOff(
         status: GlassesSession.Status,
         busy: Boolean,
         keepSession: Boolean,
+        navActive: Boolean = false,
     ): OffAction = when (status) {
         GlassesSession.Status.CLOSED -> OffAction.NONE
         GlassesSession.Status.OPENING, GlassesSession.Status.WAITING_DEVICE -> OffAction.NONE
         GlassesSession.Status.FAILED -> OffAction.CLOSE
-        else -> if (busy && keepSession) OffAction.RELEASE_DISPLAY else OffAction.CLOSE
+        GlassesSession.Status.RECONNECTING -> if (navActive) OffAction.NONE else offAction(busy, keepSession)
+        else -> offAction(busy || navActive, keepSession)
     }
+
+    private fun offAction(busy: Boolean, keepSession: Boolean): OffAction =
+        if (busy && keepSession) OffAction.RELEASE_DISPLAY else OffAction.CLOSE
 }

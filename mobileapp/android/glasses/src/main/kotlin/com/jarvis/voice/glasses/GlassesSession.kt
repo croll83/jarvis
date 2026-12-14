@@ -81,6 +81,12 @@ import kotlinx.coroutines.withTimeoutOrNull
  *
  * La fotocamera ([GlassesCamera]) usa la stessa sessione: [withStartedSession] la apre se serve
  * (anche senza lente) e lo smontaggio la avvisa con [onSessionGone].
+ *
+ * Navigazione (DESIGN-navigazione.md 1.4 e 2): le card [LensCard.Kind.NAV] e [LensCard.Kind.NAV_STRIP]
+ * passano la bitmap del fotogramma al DAT così com'è (niente riquadro, padding né scala). Con
+ * [navRecovery] vero una sessione caduta NON si riaggancia da sola (niente finestra di
+ * [RECONNECT_WINDOW_MS] né attese crescenti): si smonta e [onLensLost] dice perché, e quando
+ * riaprire lo decide NavLensRecovery nel pilota della lente.
  */
 class GlassesSession(private val scope: CoroutineScope) {
 
@@ -149,6 +155,28 @@ class GlassesSession(private val scope: CoroutineScope) {
 
     /** Sessione chiusa da chi indossa gli occhiali (gesto di uscita della band, Meta AI, un'altra app). */
     @Volatile var onEndedByWearer: (() -> Unit)? = null
+
+    /**
+     * Navigazione attiva: una caduta (sessione STOPPED, lente spenta da fuori) non fa partire il
+     * riaggancio di [scheduleReconnect]; la sessione si smonta e [onLensLost] riceve la causa. La
+     * chiusura di chi indossa resta quella di [onEndedByWearer]. Letto a ogni caduta.
+     */
+    @Volatile var navRecovery: () -> Boolean = { false }
+
+    /** Lente persa con [navRecovery] vero, con la causa (per NavLensRecovery). Sessione già CLOSED. */
+    @Volatile var onLensLost: ((LensLossCause) -> Unit)? = null
+
+    /**
+     * Mappa piena ([LensCard.Kind.NAV]) con il tasto "Nascondi" sotto l'immagine (true) oppure con
+     * la sola immagine dentro una flexBox con onClick (false). Prima prova di N0: se la flexBox
+     * cliccabile conta come contenuto interattivo (Select e Capture arrivano, il tocco non mette in
+     * pausa), il tasto non serve e la mappa resta 600x600.
+     */
+    @Volatile var navButton: () -> Boolean = { true }
+
+    /** Durata dell'ultimo sendContent (riuscito o no), in ms. */
+    @Volatile var lastSendMs: Long = 0L
+        private set
 
     private val _inputs = MutableStateFlow(InputsStatus.OFF)
     /** Stato dei comandi degli occhiali sulla sessione aperta. */
@@ -374,11 +402,16 @@ class GlassesSession(private val scope: CoroutineScope) {
                 if (st == DisplayState.STARTED) started = true
                 // Lente spenta da fuori (un'altra app o una funzione di sistema) dopo essere partita
                 if (started && (st == DisplayState.STOPPED || st == DisplayState.CLOSED) && display === d && wanted) {
-                    Log.w(tag, "lente $st mentre serviva: riaggancio")
                     // display resta impostato: la lente ferma è ancora agganciata e ensureDisplay
                     // deve toglierla (removeDisplay) prima del nuovo addDisplay, altrimenti
                     // CAPABILITY_ALREADY_ADDED a ogni tentativo. show() non invia: lo stato non è READY.
-                    scheduleReconnect()
+                    if (navRecovery()) {
+                        Log.w(tag, "lente $st mentre serviva, navigazione attiva: decide la ripresa della navigazione")
+                        checkNavLoss(s)
+                    } else {
+                        Log.w(tag, "lente $st mentre serviva: riaggancio")
+                        scheduleReconnect()
+                    }
                 }
             }
         }
@@ -431,7 +464,11 @@ class GlassesSession(private val scope: CoroutineScope) {
             DeviceSessionState.STOPPED -> if (wanted && _status.value != Status.OPENING) {
                 // Occhiali piegati, scollegati, gesto di uscita della band, Meta AI, un'altra app:
                 // la sessione non riparte
-                if (wearerCloseEnabled()) checkWearerEnd(s) else scheduleReconnect()
+                when {
+                    navRecovery() -> checkNavLoss(s)
+                    wearerCloseEnabled() -> checkWearerEnd(s)
+                    else -> scheduleReconnect()
+                }
             } else if (!wanted) {
                 _status.value = if (_error.value != null) Status.FAILED else Status.CLOSED
             }
@@ -509,17 +546,64 @@ class GlassesSession(private val scope: CoroutineScope) {
     }
 
     /**
+     * Caduta con la navigazione attiva ([navRecovery]): come [checkWearerEnd] si guarda dopo
+     * [WEARER_CHECK_DELAY_MS] lo stato degli occhiali. Chiusa da chi indossa (con [wearerCloseEnabled])
+     * = [onEndedByWearer] come sempre; altrimenti la sessione si smonta senza riaggancio e
+     * [onLensLost] riceve la causa: occhiali piegati, tolti o scollegati = [LensLossCause.DEVICE],
+     * fine senza errore o SESSION_ENDED_BY_DEVICE con gli occhiali addosso = un'altra sessione
+     * (Meta AI, navigatore Meta, Companion), altro errore = [LensLossCause.ERROR].
+     */
+    private fun checkNavLoss(s: DeviceSession) {
+        if (endCheckJob?.isActive == true) return
+        reconnectJob?.cancel()
+        reconnectJob = null
+        _status.value = Status.RECONNECTING
+        endCheckJob = scope.launch {
+            delay(WEARER_CHECK_DELAY_MS)
+            if (!wanted || session !== s) return@launch
+            val g = GlassesSdk.firstGlasses()
+            val err = lastSessionError
+            val byWearer = wearerCloseEnabled() && GlassesControls.endedByWearer(err, g?.link, g?.hingeOpen, g?.worn)
+            val cause = when {
+                byWearer -> LensLossCause.WEARER
+                g == null || g.link != GlassesLinkState.CONNECTED || g.hingeOpen == false || g.worn == false -> LensLossCause.DEVICE
+                err == null || err == "SESSION_ENDED_BY_DEVICE" -> LensLossCause.OTHER_SESSION
+                else -> LensLossCause.ERROR
+            }
+            Log.i(tag, "lente persa con la navigazione attiva: $cause (errore ${err ?: "-"}, link ${g?.link}, " +
+                "cerniera aperta ${g?.hingeOpen}, indossati ${g?.worn}), niente riaggancio automatico")
+            val dropped = mutex.withLock {
+                if (!wanted || session !== s) return@withLock false
+                wanted = false
+                displayWanted = false
+                lastCard = null
+                reconnectJob?.cancel()
+                reconnectJob = null
+                teardown()
+                _error.value = null
+                _status.value = Status.CLOSED
+                true
+            }
+            if (!dropped) return@launch
+            if (byWearer) onEndedByWearer?.invoke() else onLensLost?.invoke(cause)
+        }
+    }
+
+    /**
      * Riaggancio dopo una caduta: aspetta occhiali collegati e non piegati (riaprirli richiede
-     * ~15 s, misura MyPOV), poi riapre con attesa crescente e rimanda l'ultima card.
+     * ~15 s, misura MyPOV), poi riapre con attesa crescente e rimanda l'ultima card. Con la
+     * navigazione attiva ([navRecovery], caso raro: un riaggancio partito prima della navigazione)
+     * la finestra di [RECONNECT_WINDOW_MS] non vale.
      */
     private fun scheduleReconnect() {
         if (reconnectJob?.isActive == true) return
         _status.value = Status.RECONNECTING
         reconnectJob = scope.launch {
             val deadline = SystemClock.elapsedRealtime() + RECONNECT_WINDOW_MS
+            fun left(): Long = if (navRecovery()) Long.MAX_VALUE else deadline - SystemClock.elapsedRealtime()
             var backoff = RECONNECT_FIRST_DELAY_MS
-            while (wanted && SystemClock.elapsedRealtime() < deadline) {
-                withTimeoutOrNull(deadline - SystemClock.elapsedRealtime()) {
+            while (wanted && left() > 0) {
+                withTimeoutOrNull(left()) {
                     GlassesSdk.devices.first { ConnectRetry.anyEligible(it.values) }
                 } ?: break
                 delay(backoff)
@@ -549,6 +633,7 @@ class GlassesSession(private val scope: CoroutineScope) {
         lastCard = card
         val d = display ?: return false
         if (_status.value != Status.READY) return false
+        val t0 = SystemClock.elapsedRealtime()
         val result = try {
             d.sendContent { render(card) }
         } catch (e: CancellationException) {
@@ -556,6 +641,8 @@ class GlassesSession(private val scope: CoroutineScope) {
         } catch (e: Exception) {
             Log.w(tag, "sendContent: ${e.javaClass.simpleName} ${e.message}")
             return false
+        } finally {
+            lastSendMs = SystemClock.elapsedRealtime() - t0
         }
         return result.fold(
             onSuccess = { it },
@@ -809,6 +896,11 @@ class GlassesSession(private val scope: CoroutineScope) {
      * lista con scelta e conferma come pulsanti, col fuoco su [LensCard.focus].
      */
     private fun ContentScope.render(card: LensCard) {
+        val frame = card.navFrame
+        if (card.isNav && frame != null) {
+            renderNav(card, frame)
+            return
+        }
         flexBox(direction = Direction.COLUMN, gap = 12) {
             val hasText = card.title.isNotEmpty() || card.body.isNotEmpty() || card.meta.isNotEmpty() ||
                 card.icon != LensIcon.NONE || card.iconKey.isNotEmpty()
@@ -872,6 +964,56 @@ class GlassesSession(private val scope: CoroutineScope) {
                         onClick = { onCloseTapped?.invoke(card) },
                         actionRole = ActionRole.PRIMARY,
                     )
+                }
+            }
+        }
+    }
+
+    /**
+     * Card di navigazione (DESIGN-navigazione.md 1.4): la bitmap del fotogramma (opaca, già 600x600
+     * o 600x150) va al DAT così com'è, senza [FlexBoxBackground.CARD], padding, scala a
+     * [IMAGE_MAX_SIDE] né [bitmapOf] (sarebbero una codifica e una decodifica a ogni secondo). Il
+     * DAT la comprime da sé (JPEG 85 se opaca).
+     *  - [LensCard.Kind.NAV]: la mappa a tutto schermo. Con [navButton] sotto c'è "Nascondi" (il
+     *    contenuto interattivo sicuro, T8); senza, la sola immagine in una flexBox con onClick, la
+     *    prova P1: il tocco (senza Inputs) vale come il tasto dell'azione.
+     *  - [LensCard.Kind.NAV_STRIP]: la banda in alto, sotto testo e meta della live e i suoi tasti.
+     */
+    private fun ContentScope.renderNav(card: LensCard, frame: Bitmap) {
+        val close = LensStatus.closeLabelOf(card)
+        if (card.kind == LensCard.Kind.NAV) {
+            if (navButton()) {
+                flexBox(direction = Direction.COLUMN, gap = 0, padding = 0) {
+                    image(null, frame, ImageSize.FILL)
+                    buttonGroup {
+                        button(close, style = ButtonStyle.SECONDARY, iconName = IconName.X,
+                            onClick = { onCloseTapped?.invoke(card) }, actionRole = ActionRole.PRIMARY)
+                    }
+                }
+            } else {
+                flexBox(direction = Direction.COLUMN, gap = 0, padding = 0, onClick = { onActionTapped?.invoke() }) {
+                    image(null, frame, ImageSize.FILL)
+                }
+            }
+            return
+        }
+        flexBox(direction = Direction.COLUMN, gap = 12, padding = 0) {
+            image(null, frame, ImageSize.FILL)
+            if (card.body.isNotEmpty()) text(card.body, style = TextStyle.BODY)
+            if (card.meta.isNotEmpty()) text(card.meta, style = TextStyle.META, color = TextColor.SECONDARY)
+            buttonGroup {
+                if (card.actionLabel.isNotEmpty()) {
+                    button(
+                        card.actionLabel,
+                        style = ButtonStyle.PRIMARY,
+                        iconName = card.actionIconName(),
+                        onClick = { onActionTapped?.invoke() },
+                        actionRole = ActionRole.PRIMARY,
+                    )
+                    button(close, style = ButtonStyle.SECONDARY, iconName = IconName.X, onClick = { onCloseTapped?.invoke(card) })
+                } else {
+                    button(close, style = ButtonStyle.SECONDARY, iconName = IconName.X,
+                        onClick = { onCloseTapped?.invoke(card) }, actionRole = ActionRole.PRIMARY)
                 }
             }
         }

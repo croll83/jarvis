@@ -59,4 +59,32 @@ class LensPolicyTest {
         assertEquals(OffAction.RELEASE_DISPLAY, LensPolicy.whenOff(Status.PAUSED, busy = true, keepSession = true))
         assertEquals(OffAction.CLOSE, LensPolicy.whenOff(Status.PAUSED, busy = false, keepSession = true))
     }
+
+    // ── navigazione (DESIGN-navigazione.md 1.5) ──
+
+    @Test fun off_nav_defaultIsUnchanged() {
+        for (st in Status.entries) for (busy in listOf(false, true)) for (keep in listOf(false, true)) {
+            assertEquals(st.name, LensPolicy.whenOff(st, busy, keep), LensPolicy.whenOff(st, busy, keep, navActive = false))
+        }
+    }
+
+    @Test fun off_nav_closesBetweenManeuvers_keepsForCamera() {
+        // "Solo manovre" tra una manovra e l'altra, o mappa nascosta: occhiali di nuovo a Meta AI
+        assertEquals(OffAction.CLOSE, LensPolicy.whenOff(Status.READY, busy = false, keepSession = false, navActive = true))
+        // Fotocamera calda: la navigazione tiene la sessione come un turno
+        assertEquals(OffAction.RELEASE_DISPLAY, LensPolicy.whenOff(Status.READY, busy = false, keepSession = true, navActive = true))
+        assertEquals(OffAction.RELEASE_DISPLAY, LensPolicy.whenOff(Status.LENS_OFF, busy = false, keepSession = true, navActive = true))
+    }
+
+    @Test fun off_nav_reconnectingLeftToTheLossCheck() {
+        for (busy in listOf(false, true)) for (keep in listOf(false, true)) {
+            assertEquals(OffAction.NONE, LensPolicy.whenOff(Status.RECONNECTING, busy, keep, navActive = true))
+        }
+    }
+
+    @Test fun off_nav_failedAndClosedAsBefore() {
+        assertEquals(OffAction.CLOSE, LensPolicy.whenOff(Status.FAILED, busy = false, keepSession = true, navActive = true))
+        assertEquals(OffAction.NONE, LensPolicy.whenOff(Status.CLOSED, busy = true, keepSession = true, navActive = true))
+        assertEquals(OffAction.NONE, LensPolicy.whenOff(Status.OPENING, busy = true, keepSession = true, navActive = true))
+    }
 }
