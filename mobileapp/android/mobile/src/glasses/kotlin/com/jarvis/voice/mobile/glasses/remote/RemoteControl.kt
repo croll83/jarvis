@@ -32,6 +32,7 @@ import com.jarvis.voice.mobile.glasses.GlassesLink
 import com.jarvis.voice.mobile.glasses.GlassesPrefs
 import com.jarvis.voice.mobile.service.JarvisForegroundService
 import com.jarvis.voice.shared.HeadState
+import com.jarvis.voice.shared.protocol.LiveWake
 import com.jarvis.voice.shared.wear.DataLayer
 import com.jarvis.voice.shared.wear.WatchGlasses
 import kotlinx.coroutines.CompletableDeferred
@@ -215,6 +216,7 @@ object RemoteControl {
     fun init(context: Context) {
         if (!::appCtx.isInitialized) {
             appCtx = context.applicationContext
+            RemoteDiary.init(appCtx)
             _enabled.value = prefs.remoteEnabled
             _fidSentAt.value = prefs.remoteFidSentAt
             (appCtx as? Application)?.registerActivityLifecycleCallbacks(ActivityCounter)
@@ -1039,8 +1041,11 @@ object RemoteControl {
             GlassesSdk.devices.value.values.map { it.link },
         )
         override fun busy() = GlassesLink.isBusy()
-        override fun start(cmd: RemoteCmd): Boolean =
-            GlassesLink.start(if (cmd == RemoteCmd.LIVE) GlassesLink.Mode.LIVE else GlassesLink.Mode.TURN)
+        override fun start(cmd: RemoteCmd, fromWebApp: Boolean): Boolean = GlassesLink.start(
+            if (cmd == RemoteCmd.LIVE) GlassesLink.Mode.LIVE else GlassesLink.Mode.TURN,
+            // Web App "Jarvis Live" (telecomando); il pulsante dell'orologio vale come un tocco
+            via = if (fromWebApp) LiveWake.VIA_WEBAPP else LiveWake.VIA_TAP,
+        )
         override fun stop() = GlassesLink.closeFromLens()
     }
 

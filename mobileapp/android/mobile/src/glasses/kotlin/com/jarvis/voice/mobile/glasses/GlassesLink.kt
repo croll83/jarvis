@@ -29,6 +29,7 @@ import com.jarvis.voice.glasses.LiveGlassesHealth
 import com.jarvis.voice.glasses.Registration
 import com.jarvis.voice.glasses.SelectClassifier
 import com.jarvis.voice.mobile.core.JarvisRuntime
+import com.jarvis.voice.mobile.glasses.remote.RemoteDiary
 import com.jarvis.voice.mobile.live.LocalLiveAudio
 import com.jarvis.voice.mobile.ws.JarvisController
 import com.jarvis.voice.shared.HeadState
@@ -39,6 +40,7 @@ import com.jarvis.voice.shared.hub.HubClient
 import com.jarvis.voice.shared.hub.GeoUpdates
 import com.jarvis.voice.shared.hub.HubLiveStart
 import com.jarvis.voice.shared.protocol.EndReason
+import com.jarvis.voice.shared.protocol.LiveWake
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
@@ -60,6 +62,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Occhiali Meta a livello di processo (build "glasses"), sul modello di WatchRelay:
@@ -341,6 +344,8 @@ object GlassesLink {
             appCtx = context.applicationContext
             JarvisRuntime.init(appCtx)
         }
+        // Diario remoto (versione dell'app, canale Hey Meta, rotta della live) prima di tutto
+        RemoteDiary.init(appCtx)
         GlassesSdk.init(appCtx)
         // Canale "Hey Meta, apri Jarvis": aperto appena il DAT è pronto e Jarvis registrata
         HeyMeta.init(appCtx)
@@ -361,6 +366,7 @@ object GlassesLink {
             service,
             route = { if (prefs.hfpRoute) LiveAudioRouting.Route.BLUETOOTH_SCO else LiveAudioRouting.Route.PHONE_SPEAKER },
             onRouteHealth = ::onRouteHealth,
+            onRouteEnter = RemoteDiary::liveAudio,
         ) { f -> c.feedMicFrame(f) }
         liveAudio = la
         c.liveAudio = la
@@ -471,9 +477,11 @@ object GlassesLink {
      * false = service non attivo, oppure service senza il tipo microphone: un turno o una live
      * nuovi non partono, perché a telefono bloccato Android silenzierebbe la registrazione e dopo
      * 6-12 s toglierebbe la rotta HFP (fase 0, T3). [askTapIfNoMic] = in quel caso mostra la
-     * notifica "tocca per avviare", il cui tocco dà il microfono anche da bloccato (T6b).
+     * notifica "tocca per avviare", il cui tocco dà il microfono anche da bloccato (T6b). [via] =
+     * da dove parte una live ([LiveWake.VIA_TAP], [LiveWake.VIA_HEY_META], [LiveWake.VIA_WEBAPP]):
+     * finisce nel live_start, nell'offer e nel diario.
      */
-    fun start(mode: Mode, askTapIfNoMic: Boolean = false): Boolean {
+    fun start(mode: Mode, askTapIfNoMic: Boolean = false, via: String = LiveWake.VIA_TAP): Boolean {
         // Il controller solo con il service attaccato (cioè con JarvisRuntime già pronto)
         val noMic = when {
             !_attached.value -> "service non attivo"
@@ -482,6 +490,7 @@ object GlassesLink {
         }
         if (noMic != null) {
             Log.w(TAG, "ingresso occhiali $mode non avviato: $noMic")
+            RemoteDiary.log("start", "mode" to mode, "via" to via, "started" to false, "why" to noMic)
             if (askTapIfNoMic && ::appCtx.isInitialized) GlassesActions.notifyTapToStart(appCtx, mode)
             return false
         }
@@ -503,10 +512,11 @@ object GlassesLink {
         if (idle) scope.launch { camera.refreshPermission() }
         // Posizione del telefono letta mentre l'orchestrator risponde: l'offer la trova pronta
         if (idle && mode == Mode.LIVE) PhoneGeo.prefetch(appCtx)
-        Log.i(TAG, "ingresso occhiali $mode (idle=$idle)")
+        Log.i(TAG, "ingresso occhiali $mode (idle=$idle, via $via)")
+        RemoteDiary.log("start", "mode" to mode, "via" to via, "started" to true, "idle" to idle)
         // Chiedi (telecomando, notifica, tile) = SEMPRE il turno classico, anche con live_on_wake
         // acceso per il device; la live solo da un ingresso Live esplicito
-        if (mode == Mode.LIVE) c.requestLive() else c.ask()
+        if (mode == Mode.LIVE) c.requestLive(via) else c.ask()
         return true
     }
 
@@ -799,12 +809,37 @@ object GlassesLink {
         return paged.copy(meta = n.first)
     }
 
+    /** Cambi della rotta audio: un avviso in attesa ([RouteGuard.alertDelayMs]) vale solo se è ancora l'ultimo. */
+    private val routeChanges = AtomicInteger()
+
     /**
-     * Stato della rotta audio della live ([LiveAudioRouting], thread principale o del controller).
-     * Un problema va nella home e, per [ALERT_MS], su una card della lente che si accende apposta:
-     * con il telefono in tasca è l'unico modo di saperlo. Il ritorno a posto toglie l'avviso.
+     * Cambio della rotta audio della live ([LiveAudioRouting], thread principale o del controller),
+     * con il motivo nel diario. Un [RouteGuard.Health.BLOCKED] da zeri digitali va avanti solo se
+     * dura [RouteGuard.BLOCKED_ALERT_DELAY_MS] (0.6.6: l'AEC dava falsi allarmi, DIAGNOSI-066.md
+     * sezione 4); quello detto da Android subito.
      */
-    private fun onRouteHealth(h: RouteGuard.Health) {
+    private fun onRouteHealth(ch: LiveAudioRouting.HealthChange) {
+        RemoteDiary.route(ch)
+        val n = routeChanges.incrementAndGet()
+        val wait = if (ch.health == RouteGuard.Health.BLOCKED) RouteGuard.alertDelayMs(ch.cause) else 0L
+        if (wait <= 0L) {
+            applyRouteHealth(ch.health)
+            return
+        }
+        Log.i(TAG, "audio della live: ${ch.health} (${ch.cause}, modello ${ch.modelPlaying}), avviso solo se dura $wait ms")
+        scope.launch {
+            delay(wait)
+            if (routeChanges.get() == n) applyRouteHealth(ch.health)
+            else Log.i(TAG, "audio della live: ${ch.health} (${ch.cause}) rientrato prima di $wait ms, nessun avviso")
+        }
+    }
+
+    /**
+     * Stato della rotta audio della live, dopo l'eventuale attesa di [onRouteHealth]. Un problema
+     * va nella home e, per [ALERT_MS], su una card della lente che si accende apposta: con il
+     * telefono in tasca è l'unico modo di saperlo. Il ritorno a posto toglie l'avviso.
+     */
+    private fun applyRouteHealth(h: RouteGuard.Health) {
         val text = when (h) {
             RouteGuard.Health.OK, RouteGuard.Health.REROUTING -> null
             RouteGuard.Health.BLOCKED -> "Microfono bloccato da Android"

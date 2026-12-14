@@ -12,12 +12,17 @@ class RemoteDispatcherTest {
         var glassesState = RemoteState.GLASSES_CONNECTED
         var isBusy = false
         var startOk = true
+        var lastFromWebApp: Boolean? = null
         val calls = mutableListOf<String>()
         override fun remoteOn() = on
         override fun micArmed() = armed
         override fun glasses() = glassesState
         override fun busy() = isBusy
-        override fun start(cmd: RemoteCmd): Boolean { calls += "start:${cmd.wire}"; return startOk }
+        override fun start(cmd: RemoteCmd, fromWebApp: Boolean): Boolean {
+            calls += "start:${cmd.wire}"
+            lastFromWebApp = fromWebApp
+            return startOk
+        }
         override fun stop() { calls += "stop" }
     }
 
@@ -72,6 +77,8 @@ class RemoteDispatcherTest {
         assertEquals("high", a.prio)
         assertEquals(300L, a.latMs)
         assertEquals(listOf("start:ask"), target.calls)
+        // Comando delle Web App: la live parte con via "webapp"
+        assertEquals(true, target.lastFromWebApp)
     }
 
     @Test fun `live avvia la live`() {
@@ -197,6 +204,8 @@ class RemoteDispatcherTest {
         )
         sinkDispatcher.dispatch(cmd(RemoteCmd.LIVE), null, requireRemoteOn = false)
         assertEquals(listOf("start:live"), target.calls)
+        // Pulsante dell'orologio: non è una Web App (via "tap")
+        assertEquals(false, target.lastFromWebApp)
         assertEquals(1, watch.size)
         assertTrue(watch[0].ok)
         assertEquals(RemoteAck.RESULT_STARTED, watch[0].result)

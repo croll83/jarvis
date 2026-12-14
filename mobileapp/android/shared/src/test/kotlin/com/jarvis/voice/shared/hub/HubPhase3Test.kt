@@ -68,6 +68,19 @@ class HubPhase3Test {
         assertFalse(offer.getBoolean("command"))
     }
 
+    @Test fun offer_viaFromPeer_inOfferExtra_originUntouched() {
+        // DIAGNOSI-066.md, 7: da dove è partita la live, senza toccare origin
+        val s = HubLiveStart.parse(tapStart("""{"origin":"tap","via":"tap"}""")) as HubLiveStart.Start
+        val offer = JSONObject(s.offerJson(command = false, via = "hey_meta"))
+        assertEquals("hey_meta", offer.getJSONObject("offer_extra").getString("via"))
+        assertEquals("hey_meta", offer.getString("via"))
+        assertEquals("tap", offer.getJSONObject("offer_extra").getString("origin"))
+        // senza via del peer resta quello dell'orchestrator, e senza nessuno non c'è
+        assertEquals("tap", JSONObject(s.offerJson(command = false)).getJSONObject("offer_extra").getString("via"))
+        val bare = HubLiveStart.parse(tapStart(extra = null)) as HubLiveStart.Start
+        assertFalse(JSONObject(bare.offerJson(command = false)).getJSONObject("offer_extra").has("via"))
+    }
+
     @Test fun offer_tapWithoutOfferExtra_stillCarriesOrigin() {
         val s = HubLiveStart.parse(tapStart(extra = null)) as HubLiveStart.Start
         val offer = JSONObject(s.offerJson(command = false))

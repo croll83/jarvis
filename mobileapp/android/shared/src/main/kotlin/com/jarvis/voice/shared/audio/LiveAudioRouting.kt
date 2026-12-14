@@ -29,13 +29,52 @@ import java.util.concurrent.Executor
  * microfono del telefono fino alla fine della live. Registrazione silenziata: [onHealth] avvisa,
  * niente da rifare. Con lo
  * SCO voluto, i frame registrati dal microfono del telefono diventano silenzio ([filter]).
+ * La voce del modello va segnalata con [notePlayback]: mentre suona gli zeri del microfono sono
+ * l'AEC, non un muto (DIAGNOSI-066.md sezione 4).
  */
 class LiveAudioRouting(
     context: Context,
     private val route: Route = Route.DEFAULT,
     /** Stato della rotta sorvegliata, a ogni cambio (thread principale o chi chiama [enter]/[exit]). */
-    private val onHealth: (RouteGuard.Health) -> Unit = {},
+    private val onHealth: (HealthChange) -> Unit = {},
+    /** Modo audio e dispositivo di comunicazione appena impostati da [enter] (chi chiama [enter]). */
+    private val onEnter: (EnterInfo) -> Unit = {},
 ) {
+
+    /** Cambio di stato della rotta sorvegliata, con il motivo: per l'avviso, il log e il diario. */
+    data class HealthChange(
+        val health: RouteGuard.Health,
+        val previous: RouteGuard.Health,
+        /** Solo con [RouteGuard.Health.BLOCKED]: silenziata da Android o zeri digitali. */
+        val cause: RouteGuard.Cause?,
+        /** Il modello suonava (o aveva appena smesso) alla decisione. */
+        val modelPlaying: Boolean,
+        /** Cosa ha fatto valutare la rotta ("controllo", "mode 0", "ingresso", "uscita"...). */
+        val why: String,
+        /** Nome del modo audio ([modeName]). */
+        val mode: String,
+        /** Tipo del dispositivo di comunicazione ([deviceName]). */
+        val comm: String,
+        /** Tipo dell'ingresso della registrazione ([deviceName]). */
+        val capture: String,
+        val forwardMic: Boolean,
+    )
+
+    /** Stato dell'audio all'ingresso della live. */
+    data class EnterInfo(
+        val route: Route,
+        /** Modo audio prima e dopo l'ingresso ([modeName]). */
+        val modeBefore: String,
+        val mode: String,
+        /** Dispositivo di comunicazione dopo l'ingresso ([deviceName]). */
+        val comm: String,
+        /** Rotta SCO impostata sugli occhiali. */
+        val onSco: Boolean,
+        /** Uno SCO era tra i dispositivi di comunicazione disponibili. */
+        val scoAvailable: Boolean,
+        /** Rotta sorvegliata da [RouteGuard]. */
+        val watched: Boolean,
+    )
 
     /** Destinazione preferita della voce in sessione live. */
     enum class Route {
@@ -90,9 +129,11 @@ class LiveAudioRouting(
         get() = route != Route.DEFAULT && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
 
     fun enter() {
+        val info: EnterInfo
         synchronized(lock) {
             if (prevMode != null) return
-            prevMode = am.mode
+            val before = am.mode
+            prevMode = before
             runCatching { am.mode = AudioManager.MODE_IN_COMMUNICATION }
                 .onFailure { Log.w(tag, "setMode: ${it.message}") }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -116,7 +157,33 @@ class LiveAudioRouting(
                     am.isSpeakerphoneOn = true
                 }
             }
+            info = enterInfo(before)
         }
+        Log.i(tag, "ingresso live: rotta $route, mode ${info.modeBefore} -> ${info.mode}, comm ${info.comm}, " +
+            "sco=${info.onSco} (disponibile ${info.scoAvailable}), sorvegliata=${info.watched}")
+        runCatching { onEnter(info) }.onFailure { Log.w(tag, "onEnter: ${it.message}") }
+    }
+
+    private fun enterInfo(before: Int): EnterInfo {
+        val modern = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+        val comm = if (modern) am.communicationDevice?.type else null
+        return EnterInfo(
+            route = route,
+            modeBefore = modeName(before),
+            mode = modeName(am.mode),
+            comm = deviceName(comm),
+            onSco = comm == AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+            scoAvailable = modern && scoOutput() != null,
+            watched = guard != null,
+        )
+    }
+
+    /**
+     * La voce del modello è appena passata all'AudioTrack (thread del player): gli zeri del
+     * microfono non contano per un po' ([RouteGuard.notePlayback]). No-op senza sorveglianza.
+     */
+    fun notePlayback() {
+        guard?.notePlayback()
     }
 
     /** [Route.BLUETOOTH_SCO]: true = communication device impostato sul primo SCO disponibile. */
@@ -175,7 +242,7 @@ class LiveAudioRouting(
      */
     fun filter(frame: ByteArray): ByteArray {
         val g = guard ?: return frame
-        return if (g.onFrame(RouteGuard.allZero(frame))) frame else ByteArray(frame.size)
+        return if (g.onFrame(RouteGuard.allZero(frame), g.playbackRecent())) frame else ByteArray(frame.size)
     }
 
     private fun startWatch(fallback: Boolean) {
@@ -191,7 +258,11 @@ class LiveAudioRouting(
         runCatching { am.addOnCommunicationDeviceChangedListener(mainExecutor, cl) }.onSuccess { commListener = cl }
             .onFailure { Log.w(tag, "listener del dispositivo: ${it.message}") }
         main.postDelayed(tick, WATCH_TICK_MS)
-        if (fallback) report(RouteGuard.Health.NO_TARGET)
+        if (fallback) {
+            val comm = am.communicationDevice?.type
+            report(HealthChange(RouteGuard.Health.NO_TARGET, RouteGuard.Health.OK, null, false, "ingresso",
+                modeName(am.mode), deviceName(comm), deviceName(null), forwardMic = true))
+        }
     }
 
     private fun stopWatch() {
@@ -208,7 +279,7 @@ class LiveAudioRouting(
     /** Legge lo stato, chiede al [RouteGuard] e rifà la rotta se serve. */
     private fun evaluate(why: String) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
-        val changed: RouteGuard.Health?
+        val changed: HealthChange?
         synchronized(lock) {
             val g = guard ?: return
             val wantSco = route == Route.BLUETOOTH_SCO
@@ -243,23 +314,30 @@ class LiveAudioRouting(
                 }
                 RouteGuard.Action.NONE -> {}
             }
-            changed = if (d.health != health) d.health.also { health = it } else null
+            changed = if (d.health == health) null else HealthChange(
+                health = d.health, previous = health, cause = d.cause, modelPlaying = d.modelPlaying, why = why,
+                mode = modeName(snap.mode), comm = deviceName(comm?.type), capture = deviceName(captureType),
+                forwardMic = d.forwardMic,
+            ).also { health = d.health }
             if (changed != null) {
-                Log.i(tag, "rotta: $changed ($why) mode=${snap.mode} comm=${comm?.type} rec=$captureType " +
-                    "silenziata=${snap.clientSilenced} zeri=${g.zerosBlocked} inoltro=${d.forwardMic}")
+                Log.i(tag, "rotta: ${changed.health} ($why) mode=${snap.mode} comm=${comm?.type} rec=$captureType " +
+                    "silenziata=${snap.clientSilenced} zeri=${g.zerosBlocked} causa=${d.cause} " +
+                    "modello=${d.modelPlaying} inoltro=${d.forwardMic}")
             }
         }
         changed?.let { report(it) }
     }
 
-    private fun report(h: RouteGuard.Health) {
+    private fun report(h: HealthChange) {
         runCatching { onHealth(h) }.onFailure { Log.w(tag, "onHealth: ${it.message}") }
     }
 
     fun exit() {
         val wasUnhealthy: Boolean
+        val before: RouteGuard.Health
         synchronized(lock) {
             val mode = prevMode ?: return
+            before = health
             wasUnhealthy = guard != null && health != RouteGuard.Health.OK
             stopWatch()
             health = RouteGuard.Health.OK
@@ -273,11 +351,42 @@ class LiveAudioRouting(
             runCatching { am.mode = mode }
             prevMode = null
         }
-        if (wasUnhealthy) report(RouteGuard.Health.OK)
+        if (wasUnhealthy) {
+            report(HealthChange(RouteGuard.Health.OK, before, null, false, "uscita",
+                modeName(am.mode), deviceName(null), deviceName(null), forwardMic = true))
+        }
     }
 
     companion object {
         /** Controllo periodico della rotta, oltre ai listener (il silenziamento non sempre li fa scattare). */
         const val WATCH_TICK_MS = 1_000L
+
+        /** Nome breve di un AudioManager.MODE_* (log e diario). */
+        fun modeName(mode: Int): String = when (mode) {
+            AudioManager.MODE_NORMAL -> "normal"
+            AudioManager.MODE_RINGTONE -> "ringtone"
+            AudioManager.MODE_IN_CALL -> "in_call"
+            AudioManager.MODE_IN_COMMUNICATION -> "in_communication"
+            4 -> "call_screening"
+            5 -> "call_redirect"
+            6 -> "communication_redirect"
+            else -> "mode_$mode"
+        }
+
+        /** Nome breve di un AudioDeviceInfo.TYPE_* (log e diario), "none" = nessun dispositivo. */
+        fun deviceName(type: Int?): String = when (type) {
+            null -> "none"
+            AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "bt_sco"
+            AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> "bt_a2dp"
+            AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "speaker"
+            AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> "earpiece"
+            AudioDeviceInfo.TYPE_BUILTIN_MIC -> "builtin_mic"
+            AudioDeviceInfo.TYPE_WIRED_HEADSET -> "wired_headset"
+            AudioDeviceInfo.TYPE_WIRED_HEADPHONES -> "wired_headphones"
+            AudioDeviceInfo.TYPE_USB_HEADSET -> "usb_headset"
+            26 -> "ble_headset"
+            27 -> "ble_speaker"
+            else -> "type_$type"
+        }
     }
 }

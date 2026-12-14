@@ -116,6 +116,54 @@ class RemoteApi(
     /** POST /phone/show/ack: esito del contenuto sulla lente (il servizio risponde sempre `{"ok":true}`). */
     fun ackShow(ack: ShowAck): Result<Unit> = post("/phone/show/ack", ack.toJson()) { }
 
+    /** Esito di [diary]. */
+    sealed interface DiaryPost {
+        data object Ok : DiaryPost
+        data object Unauthorized : DiaryPost
+        /** 429: troppi pacchetti o eventi, il pacchetto si tiene e si rimanda dopo [retryS] secondi. */
+        data class Later(val retryS: Int) : DiaryPost
+        /**
+         * 4xx diverso da 401/403/429: il servizio non lo vuole (400 = pacchetto non valido, da
+         * buttare; 404 = servizio senza diario; 413 = troppo grande).
+         */
+        data class Rejected(val code: Int) : DiaryPost
+        /** Rete, 5xx, token o indirizzo mancanti: si riprova più tardi. */
+        data class Failed(val why: String) : DiaryPost
+    }
+
+    /**
+     * POST /phone/diary (DIAGNOSI-066.md, sezione 7; glasses-remote `diary.py`): un pacchetto del
+     * diario remoto, già in JSON ([DiaryBuffer.batch]). 200 `{"ok":true,"n","last_seq"}`; 429
+     * `{"err":"rate","retry_s"}`; 400 `{"err":"bad_request","why"}`.
+     */
+    fun diary(json: String): DiaryPost {
+        val ep = endpoint() ?: return DiaryPost.Failed("token o indirizzo mancanti")
+        val req = try {
+            Request.Builder().url(ep.baseUrl.trimEnd('/') + "/phone/diary")
+                .header("Authorization", "Bearer ${ep.token}")
+                .post(json.toRequestBody(JSON))
+                .build()
+        } catch (e: IllegalArgumentException) {
+            return DiaryPost.Failed("indirizzo non valido")
+        }
+        return try {
+            client.newCall(req).execute().use { resp ->
+                when {
+                    resp.code == 401 || resp.code == 403 -> DiaryPost.Unauthorized
+                    resp.isSuccessful -> DiaryPost.Ok
+                    resp.code == 429 -> DiaryPost.Later(
+                        runCatching { JSONObject(resp.body?.string().orEmpty()).optInt("retry_s", 60) }.getOrDefault(60)
+                            .coerceIn(1, 3_600),
+                    )
+                    resp.code in 400..499 -> DiaryPost.Rejected(resp.code)
+                    else -> DiaryPost.Failed("HTTP ${resp.code}")
+                }
+            }
+        } catch (e: IOException) {
+            DiaryPost.Failed(e.javaClass.simpleName + (e.message?.let { ": $it" } ?: ""))
+        }
+    }
+
     // ── interno ─────────────────────────────────────────────────────────────
 
     private fun <T> post(path: String, body: JSONObject, parse: (JSONObject?) -> T): Result<T> =

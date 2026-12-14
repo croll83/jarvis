@@ -41,8 +41,11 @@ class RemoteDispatcher(
         fun glasses(): String
         /** Turno o live degli occhiali in corso. */
         fun busy(): Boolean
-        /** Avvia turno ([RemoteCmd.ASK]) o live ([RemoteCmd.LIVE]); false = service non attivo. */
-        fun start(cmd: RemoteCmd): Boolean
+        /**
+         * Avvia turno ([RemoteCmd.ASK]) o live ([RemoteCmd.LIVE]); false = service non attivo.
+         * [fromWebApp] = comando delle Web App (telecomando), false = pulsante dell'orologio.
+         */
+        fun start(cmd: RemoteCmd, fromWebApp: Boolean): Boolean
         /** Chiude turno o live e la lente (come "Chiudi" sulla card). */
         fun stop()
     }
@@ -107,7 +110,7 @@ class RemoteDispatcher(
             target.busy() -> RemoteReason.BUSY
             !target.micArmed() -> RemoteReason.MIC_DENIED
             checkGlasses && target.glasses() == RemoteState.GLASSES_DISCONNECTED -> RemoteReason.GLASSES_DISCONNECTED
-            !target.start(cmd.cmd) -> RemoteReason.MIC_DENIED
+            !target.start(cmd.cmd, fromWebApp = requireRemoteOn) -> RemoteReason.MIC_DENIED
             else -> null
         }
         return if (reason == null) {

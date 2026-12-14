@@ -25,7 +25,8 @@ enum class VoiceChannelState {
  * di Meta AI assente) non passano da soli: lì l'attesa sale fino a [INIT_CEILING_MS]. Un canale
  * arrivato in ascolto ([onListening]) riporta l'attesa al minimo, e un avvio a voce ricevuto come
  * intent ([kick]) taglia l'attesa in corso: Meta AI sta aspettando la risposta proprio su quel
- * canale.
+ * canale. Dalla 0.6.7 la tagliano anche gli occhiali ricollegati ([kickOnLink]) e l'app tornata
+ * in primo piano.
  *
  * Solo logica: testabile in JVM.
  */
@@ -62,7 +63,20 @@ class VoiceReopen(
     companion object {
         const val FLOOR_MS = 500L
         const val CEILING_MS = 30_000L
-        const val INIT_CEILING_MS = 300_000L
+        /**
+         * Tetto dopo gli errori di init: 60 s (era 300 s fino alla 0.6.6, DIAGNOSI-066.md sezione 7).
+         * Un "Hey Meta" detto durante l'attesa trova il canale chiuso; i [kick] la tagliano.
+         */
+        const val INIT_CEILING_MS = 60_000L
+
+        /**
+         * true = il collegamento degli occhiali appena cambiato ([wasConnected] prima, null = primo
+         * valore, [connected] adesso) deve tagliare l'attesa: occhiali appena ricollegati.
+         */
+        fun kickOnLink(wasConnected: Boolean?, connected: Boolean): Boolean = connected && wasConnected == false
+
+        /** true = un segnale adesso taglia davvero un'attesa: il canale sta aspettando di riaprire. */
+        fun cutsWait(state: VoiceChannelState): Boolean = state == VoiceChannelState.REOPENING
     }
 }
 
