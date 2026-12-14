@@ -158,9 +158,14 @@ curl -s -H "Authorization: Bearer $T" -d '{"open":true}' http://127.0.0.1:5012/p
 curl -s -H "Authorization: Bearer $T" http://127.0.0.1:5012/phone/pair/pending
 ```
 
-Per aggiungere il link Companion solo alla pagina principale, impostare
+Per aggiungere il pulsante Companion solo alla pagina principale, impostare
 `COMPANION_HOST` nel file `.env` con il solo nome host del telecomando HTTPS.
-Il collegamento si apre nella stessa finestra. Senza questa variabile rimane nascosto.
+Il tastierino resta nella pagina, senza navigazione esterna. Il dispositivo abbinato
+firma il comando tramite la stessa API di Jarvis. Il servizio inoltra solo il codice
+o il comando di apertura al telecomando Companion e non salva il token.
+Per annullare, usare la freccia con il codice vuoto. Senza la variabile il pulsante
+rimane nascosto. Il parametro companion della richiesta dello script attiva la
+variante della home. Incrementarlo a ogni modifica di companion.js per la cache.
 Le tre icone di azione non cambiano.
 
 ## Deploy su CT 100

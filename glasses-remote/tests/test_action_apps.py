@@ -92,7 +92,8 @@ def check_web_app_size(remote):
     for prefix in ["/", *(f"/{f}/" for f in ACTION_APPS)]:
         paths = [prefix, "/app.js", "/style.css", f"{prefix}icon.svg",
                  f"{prefix}.well-known/meta-wearables-manifest.json"]
-        assert sum(len(remote.static[p][0]) for p in paths) < 18 * 1024, prefix
+        assert sum(len(remote.companion_script if prefix == "/" and p == "/app.js"
+                       and remote.companion_script else remote.static[p][0]) for p in paths) < 18 * 1024, prefix
 
 
 async def test_each_web_app_is_small(remote):
@@ -270,9 +271,12 @@ async def test_companion_link_only_on_home(tmp_path, aiohttp_client):
             response = await client.get(path, headers={"Host": HOST})
             html = await response.text()
             if path == "/":
-                assert 'href="https://display.example.org/" rel="noreferrer">Companion</a>' in html
+                assert '<button id="companion">Companion</button>' in html
+                assert '/app.js?companion=1&v=' in html
+                js = await client.get("/app.js?companion=1", headers={"Host": HOST})
+                assert "companion.launch" in await js.text()
             else:
-                assert "display.example.org" not in html
+                assert "companion" not in html
     finally:
         await remote.fcm.close()
 
@@ -287,3 +291,47 @@ def test_companion_rejects_non_host():
     with pytest.raises(SystemExit, match="COMPANION_HOST"):
         Config.from_env({"PUBLIC_HOST": HOST, "PHONE_TOKEN": secrets.token_hex(32),
                          "COMPANION_HOST": 'display.example.org/" onclick="alert(1)'})
+
+
+async def test_companion_relay_requires_signature_and_limits_destination(pub, remote, monkeypatch):
+    from aiohttp import ClientSession
+
+    remote.cfg.companion_host = "display.example.org"
+    device, key = add_device(remote)
+    token = auth.b64u(secrets.token_bytes(32))
+    calls = []
+
+    class Reply:
+        status = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            pass
+
+        async def text(self):
+            return token
+
+    def fake_post(self, url, *, data, headers, allow_redirects):
+        assert not allow_redirects
+        calls.append((url, data, headers))
+        reply = Reply()
+        if url.endswith("/open"):
+            reply.status = 401
+        return reply
+
+    monkeypatch.setattr(ClientSession, "post", fake_post)
+    pair = {"pair": "12345678"}
+    assert (await send_cmd(pub, device, secrets.token_bytes(32), pair)).status == 401
+    for cmd in ({"pair": "bad"}, {"open": "bad"}, {"open": token, "path": "/other"}):
+        assert (await send_cmd(pub, device, key, cmd)).status == 400
+    assert not calls
+    res = await send_cmd(pub, device, key, pair)
+    assert (await res.json()) == {"status": 200, "token": token}
+    assert res.headers["Cache-Control"] == "no-store"
+    res = await send_cmd(pub, device, key, {"open": token})
+    assert res.status == 200 and (await res.json()) == {"status": 401}
+    origin = "https://display.example.org"
+    assert calls == [(origin + "/pair", pair["pair"], {"Origin": origin}),
+                     (origin + "/open", "", {"Origin": origin, "Authorization": "Bearer " + token})]
