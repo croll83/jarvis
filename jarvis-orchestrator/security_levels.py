@@ -70,7 +70,23 @@ DEFAULT_DOMAIN_LEVELS: Dict[str, SecurityLevel] = {
 # così da hermes/agent (L2) serve l'approvazione sul bot, come per i lock.
 
 ENTITY_LEVEL_OVERRIDES: Dict[str, SecurityLevel] = {
-    "button.bticino_hometouch_unlock": SecurityLevel.L3_PROTECTED,  # Pedonale/Carrabile
+    # Accessi fisici, decisione di Marco del 14/12/2026: tutto cio' che apre porte, cancelli,
+    # portoni e garage (e l'antifurto) e' L3 su ogni canale. Censimento fatto in sola lettura
+    # sulle due case il 14/12/2026; le serrature (`lock`) e le centrali sono gia' L3 per dominio.
+    # Apriporta del videocitofono BTicino: Wagmi door_1 Pedonale, door_2 Carrabile;
+    # Albani door_1 Via Albani, door_2 Via Madruzzo, door_3 Scala B.
+    "button.bticino_hometouch_unlock": SecurityLevel.L3_PROTECTED,
+    # Porta Box di Albani (Meross MSG100, cover con device_class garage): il dominio cover e' L2.
+    "cover.smart_garage_door_": SecurityLevel.L3_PROTECTED,
+    # Nomi con cui nascerebbe un nuovo cancello, portone o garage motorizzato. Non toccano le
+    # tapparelle: `cover.tapparella_porta_cucina` non comincia per `cover.porta`.
+    "cover.cancello": SecurityLevel.L3_PROTECTED,
+    "cover.portone": SecurityLevel.L3_PROTECTED,
+    "cover.garage": SecurityLevel.L3_PROTECTED,
+    # Scenario Rientro a casa di Wagmi: lo script fa automation.trigger sull'automazione omonima,
+    # che come ultima azione preme l'apriporta del Carrabile (bticino_hometouch_unlock_door_2).
+    "script.rientro_a_casa": SecurityLevel.L3_PROTECTED,
+    "automation.rientro_a_casa": SecurityLevel.L3_PROTECTED,
     # Decisi da Marco il 12/11/2026: muovere per errore una tapparella o aprire le lame
     # mentre piove fa danni, quindi conferma anche se il dominio cover/button e' piu' basso.
     "cover.lame": SecurityLevel.L3_PROTECTED,  # lame Veranda e Pergotenda (cover.lame, lame_destro/sinistro)
@@ -80,6 +96,9 @@ ENTITY_LEVEL_OVERRIDES: Dict[str, SecurityLevel] = {
     "button.tapparella_": SecurityLevel.L3_PROTECTED,  # "livello predefinito" Cherubini (Wagmi)
     # Esclusione zone dell'antifurto: nascoste dal router, ma escluderne una apre un buco.
     "switch.impianti_antifurto_bticino_": SecurityLevel.L3_PROTECTED,
+    # Script della ventilazione di Wagmi che sospendono e ripristinano l'antifurto lavorando
+    # sull'esclusione delle zone: stesso effetto degli switch qui sopra, quindi L3.
+    "script.ventilazione_antifurto_": SecurityLevel.L3_PROTECTED,
 }
 
 
