@@ -124,6 +124,18 @@ class UserContextEndpoint(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(404, r.status_code, ref)
             self.assertIn("Utente sconosciuto", r.json()["detail"], ref)
 
+    async def test_odd_digits_are_404_not_500(self):
+        # "²".isdigit() e' vero ma int() solleva: era un 500
+        for ref in ("²", "１"):
+            r = await self.get(ref)
+            self.assertEqual(404, r.status_code, ref)
+
+    async def test_db_error_is_503(self):
+        from unittest import mock
+        with mock.patch.object(database, "get_user_by_name", side_effect=RuntimeError("db locked")):
+            r = await self.get("marco")
+        self.assertEqual(503, r.status_code, r.text)
+
     async def test_token_still_required(self):
         r = await self.client.get("/api/tools/user_context", params={"user_id": "marco"})
         self.assertEqual(401, r.status_code)
