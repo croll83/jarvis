@@ -374,7 +374,8 @@ pulsante, poi l'esito dell'ack o il motivo.
 ### Canale del telefono (`/phone/*`, porta 5012)
 
 HTTP semplice dentro Tailscale, sempre con `Authorization: Bearer <PHONE_TOKEN>`
-(senza: 401 `{"err":"auth"}`), corpi JSON di al massimo 2 KB.
+(senza: 401 `{"err":"auth"}`), corpi JSON di al massimo 2 KB (16 KB solo per
+`/phone/diary`).
 
 | Metodo e percorso | Corpo | Risposta |
 |:-|:-|:-|
@@ -391,10 +392,46 @@ HTTP semplice dentro Tailscale, sempre con `Authorization: Bearer <PHONE_TOKEN>`
 | `GET /phone/show/<id>` | | `{"id","content":LensContent}` oppure 404 `{"err":"gone"}` (scaduto, già confermato o sconosciuto) |
 | `POST /phone/show/ack` | `{"id","ok":true,"result":"shown","lat_ms","prio"}` o `{"id","ok":false,"reason"}` | sempre `{"ok":true}`, anche in ritardo |
 | `POST /phone/test` | `{}` | `{"ok":true}` se Google ha accettato il messaggio `test`, altrimenti `{"ok":false,"err":"no_phone\|push_failed"}` |
+| `POST /phone/diary` | `{"v":1,"app","events":[{"t","seq","k","d"}]}` (vedi sotto) | `{"ok":true,"n","last_seq"}`, 400 `{"err":"bad_request","why"}`, 413 `too_large`, 429 `{"err":"rate","retry_s"}` |
 
 `remote_on` (interruttore "Telecomando attivo" dell'app) e la registrazione stanno in
 `data/phone.json` e sopravvivono ai riavvii del servizio. Con `remote_on` falso i
 comandi rispondono `disabled` senza chiamare Google.
+
+### Diario dell'app (`POST /phone/diary`)
+
+Eventi brevi dell'app (canale delle invocazioni, `LaunchApp`, `sendSuccess`/`sendFailure`,
+`RouteGuard`, rotta audio della live) per incrociare l'ora di una prova con quello che
+l'app ha visto, senza adb (DIAGNOSI-066.md, sezione 7). Il servizio scrive solo una riga
+di log per evento (logger `glasses_remote.diario`) e non tiene stato:
+
+```
+diario seq=7 k=voice_channel t=2026-12-14T17:30:29.772Z rit_s=5 app=0.6.7-glasses state="open" n=3 ok=true
+```
+
+`rit_s` sono i secondi fra l'evento e l'arrivo. Regole (`glasses_remote/diary.py`):
+
+- corpo al massimo 16 KB, con esattamente `v` (1), `app` (`[A-Za-z0-9._+-]{1,40}`) ed
+  `events` (da 1 a 50); ogni evento con `t` (epoch in ms, intero), `seq` (intero >= 0),
+  `k` (`[a-z_]{1,24}`) e facoltativo `d`, piatto, al massimo 16 campi con chiavi
+  `[a-z_]{1,24}` e valori stringa, numero o booleano (niente `null`, liste, oggetti);
+- stringhe senza caratteri di controllo, tagliate a 120 caratteri; decimali a 3 cifre;
+  coppie di decimali che sembrano coordinate e sequenze lunghe di lettere e cifre (token,
+  FID) diventano `[redatto]`;
+- chiavi di coordinate, segreti o trascrizioni (`lat`, `lon`, `lng`, `location`, `gps`,
+  `token`, `secret`, `auth`, `fid`, `transcript`, `utterance`, `stt`, ... anche come parte
+  separata da `_`) rifiutano il lotto; `lat_ms` (latenza) è ammesso;
+- qualunque altra forma: 400 con `why` (`bad_shape`, `bad_version`, `bad_app`,
+  `bad_events`, `too_many_events`, `bad_event`, `bad_time`, `bad_seq`, `bad_kind`,
+  `bad_fields`, `bad_key`, `forbidden_key`, `bad_value`) e nessuna riga scritta. Il
+  telefono scarta il lotto, ripeterlo non serve;
+- al massimo 12 richieste al minuto e 600 eventi in 10 minuti: oltre, 429 con `retry_s` e
+  il telefono tiene il lotto. Rifiuti e 429 lasciano al più un avviso al minuto.
+
+L'app non deve mai mandare coordinate, token o testi detti dall'utente: i filtri del
+servizio sono una seconda difesa, non la regola.
+
+Leggere il diario: `docker logs glasses_remote 2>&1 | grep ' diario '`.
 
 ### Messaggi FCM (servizio -> telefono)
 

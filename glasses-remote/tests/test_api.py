@@ -207,7 +207,8 @@ PHONE_PATHS = [("post", "/phone/fcm-token"), ("post", "/phone/ack"), ("post", "/
                ("post", "/phone/config"), ("post", "/phone/pair/window"),
                ("get", "/phone/pair/pending"), ("post", "/phone/pair/approve"),
                ("post", "/phone/pair/deny"), ("get", "/phone/devices"),
-               ("post", "/phone/devices/revoke"), ("post", "/phone/test")]
+               ("post", "/phone/devices/revoke"), ("post", "/phone/test"),
+               ("post", "/phone/diary")]
 
 
 async def test_phone_requires_token(phone_client):

@@ -29,6 +29,7 @@ from aiohttp import web
 
 from . import fcm
 from .auth import Alerts, b64u, tokens_equal
+from .diary import DIARY_MAX_BODY, Diary
 from .fcm import FcmSender
 from .pairing import Pairing
 from .show import clean_show_ack
@@ -46,6 +47,7 @@ TEST_TTL_S = 10
 # lo stato mandato dal telefono vale solo mentre il suo FGS è acceso: oltre, `idle`
 STATE_FRESH_S = 30.0
 MAX_BODY = 2048
+DIARY_PATH = "/phone/diary"  # unico endpoint con corpo fino a DIARY_MAX_BODY (diary.py)
 TEST_IDS_MAX = 16
 
 STATE_FIELDS: dict[str, tuple[str, ...]] = {
@@ -106,6 +108,8 @@ class PhoneHub:
         self._bg: set[asyncio.Task[Any]] = set()
         # "mostra sugli occhiali" (show.py): lo imposta Remote, None nei test che non lo usano
         self.shows: Any = None
+        # diario remoto dell'app: solo righe di log (diary.py)
+        self.diary = Diary(lambda: self.clock(), lambda: self.wall_ms())
 
     # ---- stato -------------------------------------------------------------
     @property
@@ -267,7 +271,8 @@ class PhoneHub:
         if not self._authorized(request):
             log.warning("telefono: token non valido da %s", request.remote)
             return web.json_response({"err": "auth"}, status=401)
-        if request.content_length is not None and request.content_length > MAX_BODY:
+        limit = DIARY_MAX_BODY if request.path == DIARY_PATH else MAX_BODY
+        if request.content_length is not None and request.content_length > limit:
             return web.json_response({"err": "too_large"}, status=413)
         self._seen()
         return await handler(request)
@@ -277,9 +282,13 @@ class PhoneHub:
         try:
             body = await request.read()
         except web.HTTPRequestEntityTooLarge:
+            body = None
+        # il server accetta fino a DIARY_MAX_BODY per il diario: qui vale ancora MAX_BODY,
+        # anche per i corpi senza Content-Length
+        if body is None or len(body) > MAX_BODY:
             raise web.HTTPRequestEntityTooLarge(max_size=MAX_BODY, actual_size=MAX_BODY + 1,
                                                 text='{"err":"too_large"}',
-                                                content_type="application/json") from None
+                                                content_type="application/json")
         try:
             data = json.loads(body) if body else {}
         except ValueError:
@@ -443,3 +452,4 @@ class PhoneHub:
         r.add_get("/phone/devices", self.h_devices, allow_head=False)
         r.add_post("/phone/devices/revoke", self.h_revoke)
         r.add_post("/phone/test", self.h_test)
+        r.add_post(DIARY_PATH, self.diary.handle)
