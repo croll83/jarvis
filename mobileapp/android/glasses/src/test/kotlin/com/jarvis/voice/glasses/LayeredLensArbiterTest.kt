@@ -1,0 +1,258 @@
+package com.jarvis.voice.glasses
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * Tabella dell'arbitro della lente (DESIGN-navigazione.md 1.5). Le card di navigazione hanno
+ * navFrame null (Bitmap non si costruisce nei test JVM): conta il kind e il navSeq.
+ */
+class LayeredLensArbiterTest {
+
+    private val t0 = 5_000_000L
+    private val full = LensCard("", kind = LensCard.Kind.NAV, navSeq = 7, closeLabel = LensStatus.NAV_HIDE, tag = "nav")
+    private val strip = LensCard("", kind = LensCard.Kind.NAV_STRIP, navSeq = 8, tag = "nav")
+    private val alert = LensCard("Microfono bloccato da Android", "Sblocca", icon = LensIcon.ERROR)
+    private val confirm = LensStatus.confirm("c1", "Apro il cancello?")
+    private val content = LensCard("Meteo", "Sole", kind = LensCard.Kind.CARD, tag = "req1")
+    private val live = LensCard("Jarvis live", "Domani piove a Milano", "Rispondo", LensIcon.LIVE, actionLabel = LensStatus.ACTION_MUTE, tag = "turn:3")
+
+    /** Navigazione lontana dalla manovra (2 km, 3 minuti) e partita da un pezzo. */
+    private fun far(mode: LensNavMode = LensNavMode.ALWAYS, hidden: Boolean = false) = NavLensInput(
+        full = full, strip = strip, distanceToStepM = 2_000, timeToStepS = 180, speedMps = 8f, walking = false,
+        startedAtMs = t0 - 120_000, reroutedAtMs = null, rerouting = false, arrived = false, mode = mode,
+        hiddenUntilWindow = hidden, navLine = "Tra 2 km a destra",
+    )
+
+    /** Navigazione a 150 m dalla svolta: finestra di manovra aperta. */
+    private fun near(mode: LensNavMode = LensNavMode.ALWAYS, hidden: Boolean = false) =
+        far(mode, hidden).copy(distanceToStepM = 150, timeToStepS = 18, navLine = "Tra 150 m a destra")
+
+    private fun input(
+        now: Long = t0,
+        nav: NavLensInput? = null,
+        alert: LensCard? = null,
+        confirm: LensCard? = null,
+        content: LensCard? = null,
+        choose: Boolean = false,
+        live: LensCard? = null,
+        liveActive: Boolean = live != null,
+    ) = LensArbiterInput(now, nav, alert, confirm, 0, content, choose, live, liveActive)
+
+    // ── senza navigazione: l'ordine di oggi ──
+
+    @Test fun noNav_todaysOrder() {
+        val a = LayeredLensArbiter()
+        assertEquals(alert, a.decide(input(alert = alert, confirm = confirm, content = content, live = live)).card)
+        assertEquals(confirm, a.decide(input(confirm = confirm, content = content, live = live)).card)
+        assertEquals(content, a.decide(input(content = content, live = live)).card)
+        assertEquals(live, a.decide(input(live = live)).card)
+        val none = a.decide(input())
+        assertNull(none.card)
+        assertEquals(LensLayer.NONE, none.layer)
+        assertFalse(none.maneuverWindow)
+    }
+
+    @Test fun noNav_contentNeverExpiresInArbiter() {
+        val a = LayeredLensArbiter()
+        for (i in 0..60) assertEquals(content, a.decide(input(now = t0 + i * 1_000L, content = content)).card)
+    }
+
+    @Test fun noNav_finalAnswerIsStatusLayer() {
+        val answer = LensCard("Jarvis", "Fatto", icon = LensIcon.CHECK)
+        assertEquals(LensLayer.STATUS, LayeredLensArbiter().decide(input(live = answer, liveActive = false)).layer)
+    }
+
+    // ── livello 6: navigazione da sola ──
+
+    @Test fun nav_always_fullMapOutsideWindow() {
+        val d = LayeredLensArbiter().decide(input(nav = far()))
+        assertEquals(full, d.card)
+        assertEquals(LensLayer.NAV, d.layer)
+        assertFalse(d.maneuverWindow)
+    }
+
+    @Test fun nav_maneuversOnly_nothingOutsideWindow_fullInside() {
+        val a = LayeredLensArbiter()
+        val out = a.decide(input(nav = far(LensNavMode.MANEUVERS_ONLY)))
+        assertNull(out.card)
+        assertEquals(LensLayer.NONE, out.layer)
+        val inside = a.decide(input(now = t0 + 1_000, nav = near(LensNavMode.MANEUVERS_ONLY)))
+        assertEquals(full, inside.card)
+        assertEquals(LensLayer.MANEUVER, inside.layer)
+        assertTrue(inside.maneuverWindow)
+    }
+
+    @Test fun nav_firstTenSecondsOpenWindowEvenInManeuversOnly() {
+        val nav = far(LensNavMode.MANEUVERS_ONLY).copy(startedAtMs = t0 - 3_000)
+        assertEquals(full, LayeredLensArbiter().decide(input(nav = nav)).card)
+    }
+
+    @Test fun nav_noFrameYet_windowDoesNotCover() {
+        val d = LayeredLensArbiter().decide(input(nav = near().copy(full = null, strip = null), live = live))
+        assertEquals(live, d.card)
+        assertTrue(d.maneuverWindow)
+    }
+
+    // ── livello 5: live o turno ──
+
+    @Test fun live_outsideWindow_stripWithLiveText() {
+        val d = LayeredLensArbiter().decide(input(nav = far(), live = live))
+        val c = d.card!!
+        assertEquals(LensLayer.LIVE, d.layer)
+        assertEquals(LensCard.Kind.NAV_STRIP, c.kind)
+        assertEquals(strip.navSeq, c.navSeq)
+        assertEquals(live.body, c.body)
+        assertEquals(live.actionLabel, c.actionLabel)
+        assertEquals(live.meta, c.meta)
+    }
+
+    @Test fun live_stripBodyClippedToTwoLines() {
+        val long = live.copy(body = "parola ".repeat(40).trim())
+        val c = LayeredLensArbiter().decide(input(nav = far(), live = long)).card!!
+        assertTrue(c.body.length <= LensStatus.NAV_STRIP_BODY_CHARS)
+        assertTrue(c.body.endsWith("..."))
+    }
+
+    @Test fun live_sameStripAndText_isSameCard() {
+        val a = LayeredLensArbiter()
+        assertEquals(a.decide(input(nav = far(), live = live)).card, a.decide(input(now = t0 + 1_000, nav = far(), live = live)).card)
+    }
+
+    @Test fun live_insideWindow_fullMap() {
+        val d = LayeredLensArbiter().decide(input(nav = near(), live = live))
+        assertEquals(full, d.card)
+        assertEquals(LensLayer.MANEUVER, d.layer)
+    }
+
+    @Test fun live_silence_backToFullMap() {
+        val d = LayeredLensArbiter().decide(input(nav = far(), live = null, liveActive = true))
+        assertEquals(full, d.card)
+        assertEquals(LensLayer.NAV, d.layer)
+    }
+
+    @Test fun live_withoutStripFrame_plainLiveCard() {
+        assertEquals(live, LayeredLensArbiter().decide(input(nav = far().copy(strip = null), live = live)).card)
+    }
+
+    // ── livello 2: conferma ──
+
+    @Test fun confirm_outsideWindow_withNavLineInMeta() {
+        val d = LayeredLensArbiter().decide(input(nav = far(), confirm = confirm, live = live))
+        val c = d.card!!
+        assertEquals(LensLayer.CONFIRM, d.layer)
+        assertEquals(LensCard.Kind.CONFIRM, c.kind)
+        assertEquals(confirm.tag, c.tag)
+        assertTrue(c.meta.startsWith("Tra 2 km a destra"))
+        assertTrue(c.meta.endsWith(confirm.meta))
+    }
+
+    @Test fun confirm_insideWindow_waitsAtMost15s() {
+        val a = LayeredLensArbiter()
+        val first = a.decide(input(nav = near(), confirm = confirm))
+        assertEquals(full, first.card)
+        assertTrue(first.confirmDeferred)
+        val stillWaiting = a.decide(input(now = t0 + 14_000, nav = near(), confirm = confirm))
+        assertEquals(full, stillWaiting.card)
+        val shown = a.decide(input(now = t0 + 15_000, nav = near(), confirm = confirm))
+        assertEquals(confirm, shown.card)
+        assertEquals(LensLayer.CONFIRM, shown.layer)
+        assertFalse(shown.confirmDeferred)
+    }
+
+    @Test fun confirm_maneuverPassed_showsAtOnce() {
+        val a = LayeredLensArbiter()
+        assertTrue(a.decide(input(nav = near(), confirm = confirm)).confirmDeferred)
+        val after = a.decide(input(now = t0 + 5_000, nav = far(), confirm = confirm))
+        assertEquals(LensLayer.CONFIRM, after.layer)
+    }
+
+    @Test fun confirm_newConfirmWaitsAgain() {
+        val a = LayeredLensArbiter()
+        a.decide(input(nav = near(), confirm = confirm))
+        a.decide(input(now = t0 + 15_000, nav = near(), confirm = confirm))
+        val other = LensStatus.confirm("c2", "Spengo le luci?")
+        assertTrue(a.decide(input(now = t0 + 16_000, nav = near(), confirm = other)).confirmDeferred)
+    }
+
+    // ── livello 4: contenuto ──
+
+    @Test fun content_outsideWindow_atMost10sThenMapAndRetired() {
+        val a = LayeredLensArbiter()
+        for (i in 0..9) {
+            val d = a.decide(input(now = t0 + i * 1_000L, nav = far(), content = content))
+            assertEquals("t=$i", content, d.card)
+            assertEquals(LensLayer.CONTENT, d.layer)
+        }
+        val back = a.decide(input(now = t0 + 10_000, nav = far(), content = content))
+        assertEquals(full, back.card)
+        assertTrue(a.isContentRetired(content.tag))
+        // Ancora passato dal chiamante (ttl non scaduto): resta fuori
+        assertEquals(full, a.decide(input(now = t0 + 11_000, nav = far(), content = content)).card)
+    }
+
+    @Test fun content_insideWindow_deferredAndTimeNotCounted() {
+        val a = LayeredLensArbiter()
+        val d = a.decide(input(nav = near(), content = content, live = live))
+        assertEquals(full, d.card)
+        assertTrue(d.contentDeferred)
+        // 30 s in coda dentro la FM non consumano i suoi 10 s
+        a.decide(input(now = t0 + 30_000, nav = near(), content = content))
+        for (i in 0..9) assertEquals(content, a.decide(input(now = t0 + 40_000 + i * 1_000L, nav = far(), content = content)).card)
+        assertFalse(a.isContentRetired(content.tag))
+    }
+
+    @Test fun content_choiceListDoesNotExpire() {
+        val a = LayeredLensArbiter()
+        val list = LensCard("Scegli", kind = LensCard.Kind.LIST, items = listOf("a", "b"), selectable = true, tag = "req2")
+        for (i in 0..30) assertEquals(list, a.decide(input(now = t0 + i * 1_000L, nav = far(), content = list, choose = true)).card)
+    }
+
+    @Test fun content_overLiveStrip() {
+        assertEquals(content, LayeredLensArbiter().decide(input(nav = far(), content = content, live = live)).card)
+    }
+
+    // ── livello 1: avviso ──
+
+    @Test fun alert_outsideWindowShown_insideWindowMapWins() {
+        val a = LayeredLensArbiter()
+        assertEquals(alert, a.decide(input(nav = far(), alert = alert, live = live)).card)
+        val d = a.decide(input(now = t0 + 1_000, nav = near(), alert = alert, live = live))
+        assertEquals(full, d.card)
+        assertEquals(LensLayer.MANEUVER, d.layer)
+    }
+
+    // ── lente nascosta ──
+
+    @Test fun hidden_noNavAnywhere_otherLayersAsUsual() {
+        val a = LayeredLensArbiter()
+        assertNull(a.decide(input(nav = far(hidden = true))).card)
+        assertNull(a.decide(input(now = t0 + 1_000, nav = near(hidden = true))).card)
+        assertEquals(live, a.decide(input(now = t0 + 2_000, nav = far(hidden = true), live = live)).card)
+        assertEquals(live, a.decide(input(now = t0 + 3_000, nav = near(hidden = true), live = live)).card)
+    }
+
+    @Test fun hidden_windowStillReported() {
+        assertTrue(LayeredLensArbiter().decide(input(nav = near(hidden = true))).maneuverWindow)
+    }
+
+    // ── arrivo e reset ──
+
+    @Test fun arrival_fullMapOverEverything() {
+        val nav = far(LensNavMode.MANEUVERS_ONLY).copy(arrived = true, distanceToStepM = null, timeToStepS = null)
+        val d = LayeredLensArbiter().decide(input(nav = nav, content = content, live = live))
+        assertEquals(full, d.card)
+        assertTrue(d.contentDeferred)
+    }
+
+    @Test fun navEnded_backToTodaysOrderAndStateForgotten() {
+        val a = LayeredLensArbiter()
+        for (i in 0..10) a.decide(input(now = t0 + i * 1_000L, nav = far(), content = content))
+        assertTrue(a.isContentRetired(content.tag))
+        assertEquals(content, a.decide(input(now = t0 + 12_000, content = content)).card)
+        assertFalse(a.isContentRetired(content.tag))
+    }
+}
