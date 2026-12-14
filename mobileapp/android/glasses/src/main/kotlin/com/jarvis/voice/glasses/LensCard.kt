@@ -231,11 +231,42 @@ object LensStatus {
         return out
     }
 
-    /** Taglia a [MAX_BODY_CHARS] su un confine di parola, con i puntini. */
-    fun clip(text: String): String {
-        if (text.length <= MAX_BODY_CHARS) return text
-        val cut = text.take(MAX_BODY_CHARS - 3)
+    /** Taglia a [max] caratteri (di solito [MAX_BODY_CHARS]) su un confine di parola, con i puntini. */
+    fun clip(text: String, max: Int = MAX_BODY_CHARS): String {
+        if (text.length <= max) return text
+        val cut = text.take(max - 3)
         val space = cut.lastIndexOf(' ')
-        return (if (space > MAX_BODY_CHARS / 2) cut.take(space) else cut).trimEnd() + "..."
+        return (if (space > max / 2) cut.take(space) else cut).trimEnd() + "..."
     }
+
+    // ── navigazione (DESIGN-navigazione.md 1.4 e 1.5) ──
+
+    /** Testo della live sotto la banda della navigazione ([LensCard.Kind.NAV_STRIP]): circa due righe. */
+    const val NAV_STRIP_BODY_CHARS = 100
+
+    /** Tasto della mappa piena: nasconde la lente fino alla prossima finestra di manovra. */
+    const val NAV_HIDE = "Nascondi"
+
+    /**
+     * Banda della navigazione [strip] (fotogramma 600x150) con sotto il testo e i tasti della card
+     * della live o del turno [live]. Stessa bitmap e stesso [LensCard.navSeq] della banda: due
+     * composizioni uguali sono la stessa card e il pilota non le rimanda.
+     */
+    fun navStrip(strip: LensCard, live: LensCard): LensCard = strip.copy(
+        kind = LensCard.Kind.NAV_STRIP,
+        title = live.title,
+        body = clip(live.body, NAV_STRIP_BODY_CHARS),
+        meta = live.meta,
+        icon = live.icon,
+        actionLabel = live.actionLabel,
+        closeLabel = live.closeLabel,
+        full = "",
+        tag = live.tag,
+        iconKey = live.iconKey,
+        imageJpeg = null,
+    )
+
+    /** Conferma fuori dalla finestra di manovra: la riga della navigazione ("Tra 300 m a destra") nel meta. */
+    fun withNavLine(confirm: LensCard, navLine: String): LensCard =
+        if (navLine.isBlank()) confirm else confirm.copy(meta = if (confirm.meta.isEmpty()) navLine else "$navLine · ${confirm.meta}")
 }
