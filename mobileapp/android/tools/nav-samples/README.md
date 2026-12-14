@@ -1,0 +1,27 @@
+# Anteprime della mappa sulla lente
+
+Disegna sul PC, senza telefono, i fotogrammi che la navigazione manda agli occhiali: lo stesso
+`NavMapComposer` del flavor `glasses` (file puri in `mobile/src/glasses/.../nav/`), su Graphics2D
+invece che sul Canvas di Android. Serve a guardare a occhio frecce, bande e mappa prima delle prove
+sugli occhiali. I caratteri sono quelli del PC, la disposizione è quella della lente.
+
+Da `mobileapp/android/`:
+
+```
+./gradlew -p tools/nav-samples run --args="--out /percorso/cartella"
+```
+
+Con i tile veri di Map Tiles (chiave `maps_api_key` da `local.properties`, poche decine di tile per
+giro; serve lo SHA-1 del certificato registrato nella chiave, che Google controlla nell'intestazione
+`X-Android-Cert`):
+
+```
+./gradlew -p tools/nav-samples run --args="--out /percorso/cartella --real-tiles --cert <SHA-1>"
+```
+
+Esce un PNG per scena (pieno 600x600 e striscia 600x150), `frecce-66-manovre.png` con tutte le
+frecce e le corsie, e `pesi.txt` con il peso stimato di ogni fotogramma come lo manda il DAT (JPEG
+qualità 85 in Base64, encoder Java: quello di Android dà numeri vicini ma non uguali).
+
+Il percorso delle scene è approssimato a mano fra luoghi pubblici del centro di Milano
+(`NavSampleScenes.kt`, nei test del flavor); nessuna coordinata personale.
