@@ -141,7 +141,9 @@ object GlassesLink {
             it.onConfirmTapped = { card, yes -> scope.launch { onConfirmTapped(card, yes) } }
             it.onSessionError = { name -> if (controller.liveHub.value) runHealth(LiveGlassesHealth.Event.SessionError(name)) }
             it.inputsWanted = { prefs.glassesControls }
-            it.wearerCloseEnabled = { prefs.glassesControls }
+            // Subito dopo un "Hey Meta" la sessione chiusa dagli occhiali è Meta AI che prende la
+            // lente, non il gesto di uscita: si riaggancia invece di chiudere la live (HeyMeta)
+            it.wearerCloseEnabled = { prefs.glassesControls && !HeyMeta.inVoiceGrace() }
             it.onEndedByWearer = ::onEndedByWearer
             // Sul collector del DAT: solo accodare (il buffer degli eventi del DAT è di 64)
             it.onInput = { input -> if (_attached.value) inputQueue.trySend(Cmd.Input(input)) }
