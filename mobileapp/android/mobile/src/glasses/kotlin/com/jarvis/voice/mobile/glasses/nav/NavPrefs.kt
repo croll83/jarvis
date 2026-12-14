@@ -30,10 +30,59 @@ class NavPrefs(context: Context) {
         get() = prefs.getBoolean(KEY_BT_AUDIO, true)
         set(v) = prefs.edit().putBoolean(KEY_BT_AUDIO, v).apply()
 
+    /**
+     * Microfono verso l'hub muto durante le istruzioni del navigatore, nella live (DESIGN 1.6).
+     * Spento di default: in N0 si misura prima senza (prova I5) e si accende solo se Gemini
+     * risponde al navigatore. L'abbassamento di Gemini invece è sempre acceso.
+     */
+    var muteMicDuringGuidance: Boolean
+        get() = prefs.getBoolean(KEY_MUTE_MIC, false)
+        set(v) = prefs.edit().putBoolean(KEY_MUTE_MIC, v).apply()
+
+    /** "Istruzioni durante le chiamate": spenta = solo vibrazione e lente (DESIGN 1.6). */
+    var voiceDuringCalls: Boolean
+        get() = prefs.getBoolean(KEY_VOICE_CALLS, false)
+        set(v) = prefs.edit().putBoolean(KEY_VOICE_CALLS, v).apply()
+
+    /**
+     * "Voce sul telefono senza occhiali" (piegati o scollegati): null = automatica (accesa in
+     * auto, spenta a piedi e in bici, col telefono in tasca), altrimenti la scelta di Marco.
+     */
+    var phoneVoiceWithoutGlasses: Boolean?
+        get() = when (prefs.getString(KEY_PHONE_VOICE, null)) {
+            "on" -> true
+            "off" -> false
+            else -> null
+        }
+        set(v) = prefs.edit().putString(KEY_PHONE_VOICE, v?.let { if (it) "on" else "off" }).apply()
+
+    /** Ultimo modo scelto nella schermata Navigazione. */
+    var travelMode: NavTravelMode
+        get() = prefs.getString(KEY_TRAVEL_MODE, null)
+            ?.let { v -> NavTravelMode.entries.firstOrNull { it.name == v } }
+            ?: NavTravelMode.DRIVING
+        set(v) = prefs.edit().putString(KEY_TRAVEL_MODE, v.name).apply()
+
+    /** Velocità del simulatore (moltiplicatore), schermata di debug. */
+    var simulationSpeed: Float
+        get() = prefs.getFloat(KEY_SIM_SPEED, 1f)
+        set(v) = prefs.edit().putFloat(KEY_SIM_SPEED, v).apply()
+
+    /** Preferiti (nome, sinonimi, coordinate) in JSON: MAI nei log ([NavDestinations]). */
+    var favoritesJson: String
+        get() = prefs.getString(KEY_FAVORITES, "") ?: ""
+        set(v) = prefs.edit().putString(KEY_FAVORITES, v).apply()
+
     companion object {
         /** Nome del file delle preferenze, escluso dal backup. */
         const val FILE = "jarvis_nav"
         private const val KEY_LENS_MODE = "lens_mode"
         private const val KEY_BT_AUDIO = "bluetooth_audio"
+        private const val KEY_MUTE_MIC = "mute_mic_during_guidance"
+        private const val KEY_VOICE_CALLS = "voice_during_calls"
+        private const val KEY_PHONE_VOICE = "phone_voice_without_glasses"
+        private const val KEY_TRAVEL_MODE = "travel_mode"
+        private const val KEY_SIM_SPEED = "simulation_speed"
+        private const val KEY_FAVORITES = "favorites"
     }
 }

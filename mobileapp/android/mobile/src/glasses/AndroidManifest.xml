@@ -129,6 +129,21 @@
             android:foregroundServiceType="microphone|connectedDevice|location"
             tools:replace="android:foregroundServiceType" />
 
+        <!-- Navigazione (DESIGN-navigazione.md, compito 4): riceve i NavInfo turn-by-turn dal
+             Navigation SDK, che lo lega con registerServiceForNavUpdates (stesso processo, nessun
+             altro lo deve poter legare). Non è in primo piano e non ha notifiche: in primo piano ci
+             sono già il NavigationService dell'SDK e il nostro JarvisForegroundService. -->
+        <service
+            android:name=".glasses.nav.NavUpdatesService"
+            android:exported="false" />
+
+        <!-- Navigazione: schermata di prova di N0 (dalle impostazioni degli occhiali) -->
+        <activity
+            android:name=".glasses.nav.NavDebugActivity"
+            android:exported="false"
+            android:label="Navigazione"
+            android:theme="@style/Theme.JarvisVoice" />
+
         <!-- Telecomando: approvazione dell'abbinamento (dalla notifica o dalle impostazioni) -->
         <activity
             android:name=".glasses.remote.PairApproveActivity"

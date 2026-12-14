@@ -8,6 +8,7 @@ import android.util.Log
 import androidx.core.content.ContextCompat
 import com.jarvis.voice.shared.audio.LiveAudio
 import com.jarvis.voice.shared.audio.LiveAudioRouting
+import com.jarvis.voice.shared.audio.LiveDuck
 import com.jarvis.voice.shared.audio.MicRecorder
 import com.jarvis.voice.shared.audio.PlaybackPump
 import com.jarvis.voice.shared.audio.TtsPlayer
@@ -73,8 +74,9 @@ class LocalLiveAudio(
         val r = routing ?: newRouting().also { it.enter() }
         val p = TtsPlayer(LiveAudio.MODEL_SAMPLE_RATE, live = true).also { it.start() }
         // Ogni pezzo scritto sull'AudioTrack dice alla rotta che il modello suona: gli zeri del
-        // microfono intanto sono l'AEC, non un muto di Android (DIAGNOSI-066.md sezione 4)
-        val q = PlaybackPump(LiveAudio.MODEL_SAMPLE_RATE, sink = { p.write(it); r.notePlayback() }, onLevel = onPlaybackLevel)
+        // microfono intanto sono l'AEC, non un muto di Android (DIAGNOSI-066.md sezione 4).
+        // LiveDuck: Gemini abbassato mentre parla il navigatore (build glasses; altrove no-op)
+        val q = PlaybackPump(LiveAudio.MODEL_SAMPLE_RATE, sink = { p.write(LiveDuck.apply(it)); r.notePlayback() }, onLevel = onPlaybackLevel)
             .also { it.start() }
         val m = captured ?: MicRecorder(live = true)
         if (captured == null && !startMic(r, m)) {

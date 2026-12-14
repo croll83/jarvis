@@ -39,6 +39,9 @@ import com.jarvis.voice.glasses.GlassesSdk
 import com.jarvis.voice.glasses.GlassesSession
 import com.jarvis.voice.glasses.Registration
 import com.jarvis.voice.mobile.core.JarvisRuntime
+import com.jarvis.voice.mobile.glasses.nav.Nav
+import com.jarvis.voice.mobile.glasses.nav.NavGuidance
+import com.jarvis.voice.mobile.glasses.nav.NavMetrics
 import com.jarvis.voice.mobile.glasses.remote.RemoteControl
 import com.jarvis.voice.mobile.service.JarvisForegroundService
 import com.jarvis.voice.mobile.ui.JarvisColors
@@ -138,18 +141,53 @@ object DatGlassesBridge : GlassesBridge {
      * tocco di una notifica), e da lì la posizione si legge anche a telefono bloccato e negli avvii
      * con "Hey Meta". Se Android lo rifiuta si ripiega sui tipi di sempre (posizione solo con lo
      * schermo acceso, o nessuna).
+     *
+     * Navigazione attiva (DESIGN-navigazione.md 1.2, compito 12): location anche con l'opzione
+     * "Posizione del telefono per Jarvis" spenta, purché il permesso ci sia. Un rifiuto di Android
+     * ripiega sui tipi di sempre come sopra: la navigazione continua comunque con il servizio
+     * dell'SDK.
      */
     override fun fgsTypeAttempts(context: Context): IntArray {
         val mic = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
         val dev = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
         val base = intArrayOf(mic or dev, mic, dev)
-        if (!PhoneGeo.wanted(context)) return base
+        if (!PhoneGeo.wanted(context) && !navLocationWanted(context)) return base
         return intArrayOf(mic or dev or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION) + base
     }
 
-    override fun onForegroundType(context: Context, type: Int) = PhoneGeo.onForegroundType(context, type)
+    override fun onForegroundType(context: Context, type: Int) {
+        PhoneGeo.onForegroundType(context, type)
+        NavMetrics.onForegroundType(type)
+    }
 
-    override fun locationUpgradeWanted(context: Context): Boolean = PhoneGeo.fgsUpgradeWanted(context)
+    override fun locationUpgradeWanted(context: Context): Boolean =
+        PhoneGeo.fgsUpgradeWanted(context) || (navLocationWanted(context) && !PhoneGeo.fgsHasLocation)
+
+    /** Navigazione in corso (percorso in calcolo, guida, card d'arrivo). */
+    fun navigationActive(context: Context): Boolean =
+        runCatching { NavGuidance.isActive(Nav.engine(context).state.value) }.getOrDefault(false)
+
+    /** Navigazione attiva e un permesso di posizione concesso: il servizio vuole il tipo location. */
+    private fun navLocationWanted(context: Context): Boolean =
+        navigationActive(context) && PhoneGeo.permission(context) != PhoneGeo.Permission.NONE
+
+    /**
+     * Il motore sta per chiedere un percorso (stato già Routing, thread principale). Servizio vivo:
+     * riarmo per prendere il tipo location se manca (riesce con l'app visibile; da bloccato Android
+     * rifiuta e il servizio resta com'è, nessuna eccezione esce da rearm). Servizio spento: lo si
+     * avvia come fa l'app in primo piano, così la sessione con gli occhiali c'è per la lente; da
+     * background Android può rifiutare (ForegroundServiceStartNotAllowedException): la navigazione
+     * va avanti lo stesso, solo voce.
+     */
+    fun onNavigationStarting(context: Context) {
+        if (GlassesLink.attached.value) {
+            if (locationUpgradeWanted(context)) JarvisForegroundService.rearm(context)
+            return
+        }
+        if (!GlassesChecks.granted(context, android.Manifest.permission.RECORD_AUDIO)) return
+        runCatching { JarvisForegroundService.start(context) }
+            .onFailure { Log.w(TAG, "servizio non avviato per la navigazione: ${it.javaClass.simpleName}") }
+    }
 
     override fun onLensShow(service: LifecycleService, intent: Intent) = RemoteControl.onLensShowIntent(service, intent)
 
@@ -170,7 +208,8 @@ object DatGlassesBridge : GlassesBridge {
     override fun onRearmFailed(context: Context, intent: Intent): Boolean {
         val mode = GlassesActions.modeOf(intent) ?: return false
         val phone = JarvisRuntime.controller
-        if (GlassesLink.isBusy() || phone.liveHub.value || phone.state.value != HeadState.IDLE) return false
+        // Navigazione attiva: il servizio serve alla lente, non si ferma (compito 12)
+        if (GlassesLink.isBusy() || navigationActive(context) || phone.liveHub.value || phone.state.value != HeadState.IDLE) return false
         Log.w(TAG, "ingresso $mode dalla notifica: riarmo rifiutato, service da ricreare")
         GlassesActions.notifyTapToStart(context, mode, again = true)
         return true
@@ -194,7 +233,7 @@ object DatGlassesBridge : GlassesBridge {
      */
     fun rearmIfNeeded(context: Context) {
         if (!GlassesLink.attached.value) return
-        if (!GlassesLink.micArmed.value || PhoneGeo.fgsUpgradeWanted(context)) JarvisForegroundService.rearm(context)
+        if (!GlassesLink.micArmed.value || locationUpgradeWanted(context)) JarvisForegroundService.rearm(context)
     }
 
     override fun beforePhoneTurn() = GlassesLink.stopForPhone()

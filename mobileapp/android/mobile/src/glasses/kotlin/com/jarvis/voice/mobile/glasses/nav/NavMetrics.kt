@@ -1,0 +1,219 @@
+package com.jarvis.voice.mobile.glasses.nav
+
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.ServiceInfo
+import android.os.BatteryManager
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
+import android.os.SystemClock
+import android.util.Log
+import com.jarvis.voice.glasses.GlassesSdk
+import java.text.SimpleDateFormat
+import java.util.ArrayDeque
+import java.util.Date
+import java.util.Locale
+import kotlin.math.ceil
+
+/**
+ * Una riga `JarvisNav` ogni 10 s durante la navigazione (DESIGN-navigazione.md, compito 11 e misure
+ * M1-M5): stato e passo, età del NavInfo e buco massimo, età e precisione del fix, tile, invii
+ * alla lente con tempi p50/p95, batteria e temperatura degli occhiali e del telefono, tipi del
+ * foreground service, istruzioni a voce. MAI coordinate: solo distanze, età, precisione.
+ *
+ * Le righe vanno in logcat (tag `JarvisNav`) e in un buffer in memoria ([lines]) che la schermata
+ * di debug esporta con la condivisione di Android.
+ *
+ * Chi alimenta: il motore ([onNavInfo]), il servizio ([onForegroundType]), la lente
+ * ([recordLensSend], da GlassesLink dopo ogni `sendContent` di un fotogramma di navigazione).
+ */
+object NavMetrics {
+
+    private const val TAG = "JarvisNav"
+    const val PERIOD_MS = 10_000L
+    private const val MAX_LINES = 720   // due ore di righe
+
+    /** Contatori di una finestra di 10 s (logica pura, testata in JVM). */
+    class Window {
+        var navInfos = 0
+        var maxGapMs = 0L
+        var lastNavInfoMs = 0L
+        val sendMs = ArrayList<Long>()
+        var sendFailed = 0
+
+        fun navInfo(nowMs: Long) {
+            if (lastNavInfoMs > 0) maxGapMs = maxOf(maxGapMs, nowMs - lastNavInfoMs)
+            lastNavInfoMs = nowMs
+            navInfos++
+        }
+
+        fun send(ms: Long, ok: Boolean) {
+            if (ok) sendMs.add(ms) else sendFailed++
+        }
+
+        /** Nuova finestra: i contatori ripartono, l'ultimo NavInfo resta (età e buchi a cavallo). */
+        fun roll() {
+            navInfos = 0
+            maxGapMs = 0L
+            sendMs.clear()
+            sendFailed = 0
+        }
+    }
+
+    /** Percentile "nearest rank" (p in 0..100), null se vuoto. */
+    fun percentile(values: List<Long>, p: Int): Long? {
+        if (values.isEmpty()) return null
+        val sorted = values.sorted()
+        val rank = ceil(p / 100.0 * sorted.size).toInt().coerceIn(1, sorted.size)
+        return sorted[rank - 1]
+    }
+
+    /** Parte della riga che dipende solo dallo stato di navigazione (pura, testata). */
+    fun stateFields(state: NavState, fix: NavFix?, nowMs: Long): String = buildString {
+        when (state) {
+            is NavState.Idle -> append("stato=idle")
+            is NavState.Routing -> append("stato=routing modo=${state.travelMode.name.lowercase()} sim=${state.simulated.b()}")
+            is NavState.Arrived -> append("stato=arrivato da=${(nowMs - state.atMs) / 1000}s")
+            is NavState.Error -> append("stato=errore errore=${state.error.name.lowercase()}")
+            is NavState.Guiding -> {
+                append("stato=${if (state.rerouting) "ricalcolo" else "guida"}")
+                append(" modo=${state.travelMode.name.lowercase()} sim=${state.simulated.b()}")
+                append(" passo=${state.step?.stepNumber ?: "-"} manovra=${state.step?.maneuver?.name ?: "-"}")
+                append(" alla_manovra=${state.distanceToStepM ?: "-"}m/${state.timeToStepS ?: "-"}s")
+                append(" rimasti=${state.remainingDistanceM ?: "-"}m/${state.remainingTimeS ?: "-"}s")
+                append(" navinfo_eta=${(nowMs - state.updatedAtMs) / 100 / 10.0}s")
+                append(" percorso_v=${state.route?.version ?: "-"} punti=${state.route?.remaining?.size ?: 0}")
+                append(" da_avvio=${(nowMs - state.startedAtMs) / 1000}s")
+                state.reroutedAtMs?.let { append(" da_ricalcolo=${(nowMs - it) / 1000}s") }
+            }
+        }
+        if (fix == null) {
+            append(" fix=-")
+        } else {
+            append(" fix_eta=${(nowMs - fix.atMs) / 100 / 10.0}s")
+            append(" prec=${fix.accuracyM?.let { "%.0f".format(Locale.ROOT, it) } ?: "-"}m")
+            append(" vel=${fix.speedMps?.let { "%.1f".format(Locale.ROOT, it) } ?: "-"}m/s")
+            append(" agganciato=${fix.snapped.b()}")
+        }
+    }
+
+    /** Parte della riga della finestra: NavInfo e invii alla lente (pura, testata). */
+    fun windowFields(w: Window): String = buildString {
+        append("navinfo=${w.navInfos} buco_max=${w.maxGapMs / 100 / 10.0}s")
+        append(" lente=${w.sendMs.size}/${w.sendFailed}ko")
+        append(" p50=${percentile(w.sendMs, 50) ?: "-"}ms p95=${percentile(w.sendMs, 95) ?: "-"}ms")
+    }
+
+    /** Tipi del foreground service in breve: mic, dev, loc. */
+    fun fgsTypes(type: Int): String {
+        if (type == 0) return "-"
+        val out = ArrayList<String>()
+        if (type and ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE != 0) out.add("mic")
+        if (type and ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE != 0) out.add("dev")
+        if (type and ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION != 0) out.add("loc")
+        return out.joinToString("+").ifEmpty { "t$type" }
+    }
+
+    private fun Boolean.b() = if (this) 1 else 0
+
+    // ── runtime ───────────────────────────────────────────────────────────
+
+    private val main = Handler(Looper.getMainLooper())
+    private val lock = Any()
+    private val window = Window()
+    private val buffer = ArrayDeque<String>()
+    @Volatile private var fgsType = 0
+    @Volatile private var ctx: Context? = null
+    @Volatile private var voice: NavAudioPolicy? = null
+    private var running = false
+    private val stamp = SimpleDateFormat("HH:mm:ss", Locale.ITALY)
+
+    private val tick = object : Runnable {
+        override fun run() {
+            if (!running) return
+            emit()
+            main.postDelayed(this, PERIOD_MS)
+        }
+    }
+
+    /** Inizio della guida (motore, thread principale). */
+    fun start(context: Context, voicePolicy: NavAudioPolicy?) {
+        ctx = context.applicationContext
+        voice = voicePolicy
+        if (running) return
+        running = true
+        synchronized(lock) {
+            window.roll()
+            window.lastNavInfoMs = 0L
+        }
+        main.postDelayed(tick, PERIOD_MS)
+    }
+
+    /** Fine della navigazione: un'ultima riga e stop. */
+    fun stop() {
+        if (!running) return
+        emit()
+        running = false
+        main.removeCallbacks(tick)
+        voice = null
+    }
+
+    /** Un NavInfo arrivato (thread principale). */
+    fun onNavInfo(nowMs: Long = SystemClock.elapsedRealtime()) = synchronized(lock) { window.navInfo(nowMs) }
+
+    /**
+     * Un `sendContent` di un fotogramma di navigazione finito (GlassesLink, dopo l'invio): durata
+     * dall'inizio dell'invio e riuscita. Thread qualsiasi.
+     */
+    fun recordLensSend(ms: Long, ok: Boolean) = synchronized(lock) { window.send(ms, ok) }
+
+    /** Tipo accettato dal foreground service (DatGlassesBridge.onForegroundType). */
+    fun onForegroundType(type: Int) {
+        fgsType = type
+    }
+
+    /** Righe registrate finora (le più vecchie oltre due ore sono scartate), per l'esportazione. */
+    fun lines(): List<String> = synchronized(lock) { buffer.toList() }
+
+    private fun emit() {
+        val c = ctx ?: return
+        val engine = Nav.engine(c)
+        val now = SystemClock.elapsedRealtime()
+        val line = buildString {
+            append(stateFields(engine.state.value, engine.location.value, now))
+            append(' ')
+            synchronized(lock) {
+                append(windowFields(window))
+                window.roll()
+            }
+            val t = runCatching { Nav.tiles(c).stats() }.getOrNull()
+            if (t != null) append(" tile=${t.requests}r/${t.cacheHits}h/${t.downloaded}d/${t.failed}f/${t.bytes / 1024}KB/${t.sessions}s")
+            val g = GlassesSdk.firstGlasses()
+            append(" occhiali=${g?.let { "${it.batteryPct}%${if (it.charging) "+" else ""}/${it.thermal.ifEmpty { "-" }}" } ?: "-"}")
+            append(" telefono=${phoneBattery(c)}")
+            append(" fgs=${fgsTypes(fgsType)}")
+            voice?.let { append(" istruzioni=${it.instructions} ultima=${it.lastInstructionMs}ms") }
+        }
+        Log.i(TAG, line)
+        synchronized(lock) {
+            buffer.addLast("${stamp.format(Date())} $line")
+            while (buffer.size > MAX_LINES) buffer.removeFirst()
+        }
+    }
+
+    /** Batteria, temperatura e stato termico del telefono (M3). */
+    private fun phoneBattery(c: Context): String = runCatching {
+        val b = c.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val level = b?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+        val scale = b?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
+        val temp = b?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE) ?: Int.MIN_VALUE
+        val pct = if (level >= 0 && scale > 0) level * 100 / scale else -1
+        val thermal = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            (c.getSystemService(Context.POWER_SERVICE) as PowerManager).currentThermalStatus.toString()
+        } else "-"
+        "${if (pct >= 0) "$pct%" else "-"}/${if (temp != Int.MIN_VALUE) "%.1f".format(Locale.ROOT, temp / 10f) else "-"}C/t$thermal"
+    }.getOrDefault("-")
+}
