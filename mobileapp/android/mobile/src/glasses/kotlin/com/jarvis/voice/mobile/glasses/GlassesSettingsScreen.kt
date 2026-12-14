@@ -295,6 +295,9 @@ fun GlassesSettingsScreen(resumeTick: Int, onWizard: () -> Unit, onClose: () -> 
             )
         }
 
+        SectionTitle("Posizione del telefono")
+        PhoneLocationCard(resumeTick, withSwitch = true)
+
         BatteryOptimizationCard(resumeTick)
 
         RemoteSettingsSection(resumeTick)

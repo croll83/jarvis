@@ -145,11 +145,14 @@ object LensStatus {
     fun blank(card: LensCard): LensCard =
         card.copy(title = "", body = "", meta = "", icon = LensIcon.NONE, full = "", iconKey = "", imageJpeg = null)
 
-    /** Card di conferma (4.3): Annulla col fuoco iniziale, Conferma dopo uno swipe. */
+    /**
+     * Card di conferma (4.3): Conferma col fuoco iniziale, un pinch o un tocco conferma; Annulla
+     * col doppio tocco o dopo uno swipe.
+     */
     fun confirm(id: String, text: String, focus: Int = ConfirmFocus.INITIAL, controls: Boolean = true): LensCard = LensCard(
         title = "Confermi?",
         body = clip(text.trim().ifEmpty { "Comando da confermare" }),
-        meta = if (controls) "Scorri su Conferma e tocca, oppure di' sì" else "Tocca Conferma, oppure di' sì",
+        meta = if (controls) "Tocca o di' sì per confermare, doppio tocco annulla" else "Tocca Conferma, oppure di' sì",
         icon = LensIcon.ERROR,
         kind = LensCard.Kind.CONFIRM,
         focus = focus,

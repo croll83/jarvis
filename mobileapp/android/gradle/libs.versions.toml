@@ -20,6 +20,8 @@ orgJson = "20240303"
 mwdat = "1.1.1"
 # Firebase Cloud Messaging, solo build "glasses" (telecomando degli occhiali)
 firebaseBom = "35.3.0"
+# Posizione del telefono per Jarvis (fused location), solo build "glasses"
+playLocation = "21.3.0"
 
 [libraries]
 androidx-core-ktx = { module = "androidx.core:core-ktx", version.ref = "coreKtx" }
@@ -38,6 +40,7 @@ okhttp = { module = "com.squareup.okhttp3:okhttp", version.ref = "okhttp" }
 kotlinx-coroutines-android = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-android", version.ref = "coroutines" }
 kotlinx-coroutines-play-services = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-play-services", version.ref = "coroutines" }
 play-services-wearable = { module = "com.google.android.gms:play-services-wearable", version.ref = "playWearable" }
+play-services-location = { module = "com.google.android.gms:play-services-location", version.ref = "playLocation" }
 wear-compose-material = { module = "androidx.wear.compose:compose-material", version.ref = "wearCompose" }
 wear-compose-foundation = { module = "androidx.wear.compose:compose-foundation", version.ref = "wearCompose" }
 wear-tiles = { module = "androidx.wear.tiles:tiles", version.ref = "wearTiles" }

@@ -123,6 +123,10 @@ dependencies {
     // Firebase Cloud Messaging: risveglio del telefono dal telecomando degli occhiali, solo "glasses"
     "glassesImplementation"(platform(libs.firebase.bom))
     "glassesImplementation"(libs.firebase.messaging)
+    // Posizione del telefono per Jarvis (offer `geo` della live), solo "glasses": fused location di
+    // Play services, che la build "glasses" richiede già (FCM, Wearable). Dà un fix a basso consumo
+    // da Wi-Fi e celle in meno di un secondo dove LocationManager aspetterebbe il GPS.
+    "glassesImplementation"(libs.play.services.location)
 
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)

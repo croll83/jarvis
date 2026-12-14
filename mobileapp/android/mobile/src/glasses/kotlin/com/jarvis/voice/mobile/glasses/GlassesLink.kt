@@ -36,6 +36,7 @@ import com.jarvis.voice.shared.audio.LiveAudioRouting
 import com.jarvis.voice.shared.audio.MicRecorder
 import com.jarvis.voice.shared.audio.RouteGuard
 import com.jarvis.voice.shared.hub.HubClient
+import com.jarvis.voice.shared.hub.GeoUpdates
 import com.jarvis.voice.shared.hub.HubLiveStart
 import com.jarvis.voice.shared.protocol.EndReason
 import kotlinx.coroutines.CompletableDeferred
@@ -51,6 +52,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
@@ -187,8 +189,11 @@ object GlassesLink {
     /** Un contenuto (strumento dell'hub o Hermes) è sulla lente: il foreground service non va fermato. */
     val lensContentActive: StateFlow<Boolean> = _lensContentActive.asStateFlow()
 
-    /** Conferma a tocco in corso (C3): id del Pending dell'hub, testo, scadenza, fuoco. */
-    private class Confirm(val id: String, val text: String, val until: Long) {
+    /**
+     * Conferma a tocco in corso (C3): id del Pending dell'hub, testo, scadenza, fuoco (iniziale su
+     * Conferma: un pinch conferma), arrivo della richiesta ([ConfirmFocus.tooEarly]).
+     */
+    private class Confirm(val id: String, val text: String, val until: Long, val at: Long) {
         @Volatile var focus = ConfirmFocus.INITIAL
     }
     @Volatile private var confirm: Confirm? = null
@@ -365,6 +370,9 @@ object GlassesLink {
             on
         }
         scope.launch { cam.refreshPermission() }
+        // Posizione del telefono nell'offer (`geo`), sul thread dell'hub: al più 1,5 s dall'inizio
+        // della lettura, che di solito è partita già all'ingresso Live ([PhoneGeo.prefetch])
+        c.liveGeo = { PhoneGeo.forOffer(appCtx) }
         // Comandi arrivati prima (o rimasti da un service precedente) non valgono più
         while (inputQueue.tryReceive().isSuccess) Unit
         taps.reset()
@@ -416,6 +424,7 @@ object GlassesLink {
         c.onLocalMicStop = null
         c.snapshotProvider = null
         c.liveVideo = null
+        c.liveGeo = null
         c.toolHandler = null
         c.confirmHandler = null
         confirm = null
@@ -482,6 +491,8 @@ object GlassesLink {
         lensFrames.userInput()
         // Permesso fotocamera riletto prima dell'offer (che arriva dopo la risposta dell'orchestrator)
         if (idle) scope.launch { camera.refreshPermission() }
+        // Posizione del telefono letta mentre l'orchestrator risponde: l'offer la trova pronta
+        if (idle && mode == Mode.LIVE) PhoneGeo.prefetch(appCtx)
         Log.i(TAG, "ingresso occhiali $mode (idle=$idle)")
         // Chiedi (telecomando, notifica, tile) = SEMPRE il turno classico, anche con live_on_wake
         // acceso per il device; la live solo da un ingresso Live esplicito
@@ -920,6 +931,8 @@ object GlassesLink {
                     cameraKick.trySend(Unit)
                 }
             },
+            // Posizione del telefono durante la live accettata: `geo` all'hub dopo 300 m o 5 minuti
+            scope.launch { c.liveAccepted.collectLatest { accepted -> if (accepted) geoDuringLive(c) } },
             // Fotocamera pronta (2.1): ricalcolo a ogni cambio che conta e ogni tanto nella live
             scope.launch { for (k in cameraKick) evaluateCamera() },
             scope.launch {
@@ -947,6 +960,27 @@ object GlassesLink {
                 }
             },
         )
+    }
+
+    // ── posizione del telefono nella live ──────────────────────────────────────
+
+    /**
+     * Finché la live resta accettata: ogni [PhoneGeo.LIVE_CHECK_MS] una lettura a consumo
+     * bilanciato, e `geo` all'hub se [GeoUpdates] lo chiede (primo fix se l'offer non l'aveva,
+     * spostamento oltre 300 m, 5 minuti). La prima lettura parte subito: se l'offer è partita
+     * senza fix, il fix arriva appena c'è. Cancellata dalla fine della live.
+     */
+    private suspend fun geoDuringLive(c: JarvisController) {
+        val updates = GeoUpdates()
+        c.liveOfferGeo?.let { updates.noteSent(it, SystemClock.elapsedRealtime()) }
+        while (true) {
+            if (PhoneGeo.wanted(appCtx)) {
+                val fix = PhoneGeo.current(appCtx, allowLast = updates.lastSent == null)
+                val now = SystemClock.elapsedRealtime()
+                if (fix != null && updates.shouldSend(fix, now) && c.sendLiveGeo(fix)) updates.noteSent(fix, now)
+            }
+            delay(PhoneGeo.LIVE_CHECK_MS)
+        }
     }
 
     // ── A: fotocamera pronta nella live ───────────────────────────────────────
@@ -1150,8 +1184,9 @@ object GlassesLink {
     /** Dall'hub (thread di lettura): solo stato e sveglia della lente. */
     private val confirmHooks = object : JarvisController.ConfirmHandler {
         override fun onRequest(id: String, text: String, ttlS: Int) {
-            val until = SystemClock.elapsedRealtime() + ttlS * 1_000L
-            confirm = Confirm(id, text, until)
+            val now = SystemClock.elapsedRealtime()
+            val until = now + ttlS * 1_000L
+            confirm = Confirm(id, text, until, now)
             Log.i(TAG, "conferma $id sulla lente per $ttlS s")
             lensKick.trySend(Unit)
             scope.launch {
@@ -1233,6 +1268,12 @@ object GlassesLink {
         val now = SystemClock.elapsedRealtime()
         confirm?.let { c ->
             if (now < c.until) {
+                // Un solo gesto conferma: un tocco singolo arrivato prima che la card sia sulla
+                // lente era per quella di prima, non vale (il doppio tocco, cioè "no", vale sempre)
+                if (tap != GlassesControls.Tap.DOUBLE && ConfirmFocus.tooEarly(now - c.at)) {
+                    Log.i(TAG, "$what sulla conferma ${c.id} troppo presto (${now - c.at} ms), ignorato")
+                    return true
+                }
                 val yes = if (tap == GlassesControls.Tap.DOUBLE) ConfirmFocus.onDoubleTap() else ConfirmFocus.onSelect(c.focus)
                 Log.i(TAG, "$what sulla conferma ${c.id}")
                 replyConfirm(yes, source)

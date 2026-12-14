@@ -12,6 +12,14 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <uses-permission android:name="android.permission.USE_BIOMETRIC" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <!-- "Posizione del telefono per Jarvis" (14/12): `geo` nell'offer della live e durante la live.
+         Si chiede la precisa, basta l'approssimativa. Il foreground service prende anche il tipo
+         location (solo con il permesso concesso e l'opzione accesa, vedi
+         DatGlassesBridge.fgsTypeAttempts), così la posizione si legge anche a telefono bloccato e
+         negli avvii con "Hey Meta". Niente posizione in background: solo mentre il service c'è. -->
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
     <!-- Impostazioni degli occhiali, riga "Ottimizzazione batteria" (fase 4): richiesta di esclusione -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
@@ -95,7 +103,7 @@
                 android:value="false" />
         </service>
 
-        <!-- Foreground service: in questa build anche connectedDevice (vedi
+        <!-- Foreground service: in questa build anche connectedDevice e location (vedi
              DatGlassesBridge.fgsTypeAttempts). Il manifest della standard resta solo microphone.
              Lo avvia anche il telecomando, solo per un turno o una live più la finestra calda, e lo
              avviano le azioni "Occhiali: parla" e "Occhiali: live" della notifica
@@ -103,7 +111,7 @@
              blocco, fase 0 T6b; vedi GlassesActions). -->
         <service
             android:name="com.jarvis.voice.mobile.service.JarvisForegroundService"
-            android:foregroundServiceType="microphone|connectedDevice"
+            android:foregroundServiceType="microphone|connectedDevice|location"
             tools:replace="android:foregroundServiceType" />
 
         <!-- Telecomando: approvazione dell'abbinamento (dalla notifica o dalle impostazioni) -->

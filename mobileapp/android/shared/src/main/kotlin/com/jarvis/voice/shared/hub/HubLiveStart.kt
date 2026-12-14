@@ -57,6 +57,11 @@ sealed class HubLiveStart {
         val peerTools: List<String> = emptyList(),
         /** Fasi 3 e 4: capacità del peer (`caps`: captions_phrase, confirm_tap, look). Vuoto = non mandato. */
         val caps: List<String> = emptyList(),
+        /**
+         * Campo `geo` dell'offer: posizione del telefono ({lat, lon, acc_m, age_s}), decisa dal peer
+         * (opzione degli occhiali, permesso di posizione). null = non mandato, come prima.
+         */
+        val geo: LiveGeo? = null,
     ) : HubLiveStart() {
         /** Sessione nata da live_start (tap): accept tardivo dell'hub e ripiego classico in locale. */
         val fromRequest: Boolean get() = LiveWake.isRequestOrigin(origin)
@@ -81,6 +86,7 @@ sealed class HubLiveStart {
             if (video) o.put("video", true)
             if (peerTools.isNotEmpty()) o.put("peer_tools", JSONArray(peerTools))
             if (caps.isNotEmpty()) o.put("caps", JSONArray(caps))
+            geo?.let { o.put("geo", it.toJson()) }
             var extra = offerExtra?.let { runCatching { JSONObject(it) }.getOrNull() }
             if (extra == null && (command != null || fromRequest)) extra = JSONObject()
             if (extra != null) {
@@ -90,6 +96,8 @@ sealed class HubLiveStart {
                 // (service.py _device_keys), quindi una copia arrivata dall'orchestrator va tolta
                 if (device.isNotEmpty()) extra.remove("device")
                 if (video) extra.remove("video")
+                // geo è del peer come device e video: una copia in offer_extra farebbe ignorare la sua
+                if (geo != null) extra.remove("geo")
                 // peer_tools e caps sono sempre e solo del peer: mai da offer_extra (DESIGN-fase3-4.md 7.1)
                 extra.remove("peer_tools")
                 extra.remove("caps")

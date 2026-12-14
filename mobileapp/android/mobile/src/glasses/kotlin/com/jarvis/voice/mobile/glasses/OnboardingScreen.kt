@@ -423,6 +423,9 @@ private fun PermissionsStep(resumeTick: Int) {
         }
     }
 
+    // Posizione del telefono per Jarvis (14/12): accesa di default, il permesso si chiede qui
+    PhoneLocationCard(resumeTick, withSwitch = false)
+
     // Fotocamera degli occhiali: si concede dentro Meta AI, dopo la registrazione
     val registration by GlassesSdk.registration.collectAsState()
     val registered = registration == Registration.REGISTERED

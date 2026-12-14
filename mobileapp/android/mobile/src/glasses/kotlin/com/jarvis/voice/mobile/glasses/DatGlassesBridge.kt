@@ -130,12 +130,22 @@ object DatGlassesBridge : GlassesBridge {
      * da background) resta connectedDevice: il service è "disarmato", il telecomando risponde
      * mic_denied e propone la notifica "tocca per parlare". Solo microphone se BLUETOOTH_CONNECT
      * non c'è ancora (onboarding).
+     *
+     * Con "Posizione del telefono per Jarvis" accesa e il permesso di posizione concesso, per primo
+     * lo stesso con location: Android lo dà alle stesse condizioni del microfono (app visibile,
+     * tocco di una notifica), e da lì la posizione si legge anche a telefono bloccato e negli avvii
+     * con "Hey Meta". Se Android lo rifiuta si ripiega sui tipi di sempre (posizione solo con lo
+     * schermo acceso, o nessuna).
      */
-    override fun fgsTypeAttempts(): IntArray = intArrayOf(
-        ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
-        ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
-        ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
-    )
+    override fun fgsTypeAttempts(context: Context): IntArray {
+        val mic = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        val dev = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+        val base = intArrayOf(mic or dev, mic, dev)
+        if (!PhoneGeo.wanted(context)) return base
+        return intArrayOf(mic or dev or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION) + base
+    }
+
+    override fun onForegroundType(context: Context, type: Int) = PhoneGeo.onForegroundType(type)
 
     override fun onLensShow(service: LifecycleService, intent: Intent) = RemoteControl.onLensShowIntent(service, intent)
 
@@ -174,9 +184,13 @@ object DatGlassesBridge : GlassesBridge {
         runCatching { JarvisForegroundService.start(context) }
     }
 
-    /** Solo con il service vivo e disarmato: altrimenti non c'è niente da riarmare. */
+    /**
+     * Solo con il service vivo e disarmato, o senza il tipo location ora possibile (permesso di
+     * posizione appena concesso): altrimenti non c'è niente da riarmare.
+     */
     fun rearmIfNeeded(context: Context) {
-        if (GlassesLink.attached.value && !GlassesLink.micArmed.value) JarvisForegroundService.rearm(context)
+        if (!GlassesLink.attached.value) return
+        if (!GlassesLink.micArmed.value || PhoneGeo.fgsUpgradeWanted(context)) JarvisForegroundService.rearm(context)
     }
 
     override fun beforePhoneTurn() = GlassesLink.stopForPhone()
