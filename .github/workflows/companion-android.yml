@@ -1,0 +1,103 @@
+name: Companion Android
+run-name: Companion Android ${{ inputs.revision }}
+on:
+  pull_request:
+    paths: ['.github/workflows/companion-android.yml']
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: Reviewed Companion commit SHA
+        required: true
+      recipient:
+        description: One-time public X.509 certificate in base64 DER format
+        required: true
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate workflow
+        run: |
+          set -euo pipefail
+          curl -fsSL https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz -o lint.tgz
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  lint.tgz" | sha256sum -c -
+          tar xzf lint.tgz actionlint
+          ./actionlint .github/workflows/companion-android.yml
+  build:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate source revision
+        env:
+          REVISION: ${{ inputs.revision }}
+        run: '[[ "$REVISION" =~ ^[0-9a-f]{40}$ ]]'
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/companion
+          ref: ${{ inputs.revision }}
+          persist-credentials: false
+          sparse-checkout: web/android
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.13"
+          cache-disabled: true
+      - name: Test and build without signing credentials
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ inputs.revision }}"
+          gradle -p web/android testDebugUnitTest lintDebug assembleRelease
+          cp web/android/build/outputs/apk/release/Companion-release-unsigned.apk unsigned.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unsigned
+          path: unsigned.apk
+          retention-days: 1
+          if-no-files-found: error
+
+  sign:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: unsigned
+      - name: Check application and prepare encryption
+        env:
+          RECIPIENT: ${{ inputs.recipient }}
+        run: |
+          set -euo pipefail
+          tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+          echo "TOOLS=$tools" >> "$GITHUB_ENV"
+          test "$("$tools/aapt" dump badging unsigned.apk | sed -n "s/^package: name='\([^']*\)'.*/\1/p")" = app.companion.mobile
+          printf '%s' "$RECIPIENT" | base64 -d | openssl x509 -inform DER -out recipient.pem
+      - name: Sign on a clean runner and encrypt the APK
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          ks=$(mktemp)
+          trap 'rm -f "$ks" signed.apk signed.apk.idsig' EXIT
+          printf '%s' "$KEYSTORE_B64" | base64 -d > "$ks"
+          unset KEYSTORE_B64
+          "$TOOLS/apksigner" sign --ks "$ks" --ks-key-alias jarvis --ks-pass env:KEYSTORE_PASSWORD --key-pass env:KEYSTORE_PASSWORD --out signed.apk unsigned.apk
+          unset KEYSTORE_PASSWORD
+          "$TOOLS/apksigner" verify signed.apk
+          openssl cms -encrypt -binary -aes-256-cbc -in signed.apk -out signed.cms -outform DER recipient.pem
+      - uses: actions/upload-artifact@v4
+        with:
+          name: signed
+          path: signed.cms
+          retention-days: 1
+          if-no-files-found: error
