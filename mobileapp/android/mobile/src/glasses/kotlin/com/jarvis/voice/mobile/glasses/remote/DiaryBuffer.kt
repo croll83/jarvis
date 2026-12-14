@@ -39,6 +39,13 @@ class DiaryBuffer(
     private val queue = ArrayDeque<Event>()
     private var seq = 0L
     private var dropped = 0
+    /** Ultimo `seq` dell'ultimo pacchetto uscito da [batch] e non ancora confermato (0 = nessuno). */
+    private var inFlight = 0L
+    /**
+     * Eventi del pacchetto in volo tolti per coda piena: persi solo se il pacchetto non arriva
+     * (al prossimo [batch]), consegnati con [confirm].
+     */
+    private var evictedInFlight = 0
 
     val size: Int @Synchronized get() = queue.size
 
@@ -54,8 +61,7 @@ class DiaryBuffer(
         val o = JSONObject().put("t", clock()).put("seq", n).put("k", cleanName(ev)).put("d", d)
         queue.addLast(Event(n, o))
         while (queue.size > maxEvents) {
-            queue.removeFirst()
-            dropped++
+            if (queue.removeFirst().seq <= inFlight) evictedInFlight++ else dropped++
         }
         return n
     }
@@ -67,6 +73,10 @@ class DiaryBuffer(
      */
     @Synchronized
     fun batch(maxBytes: Int, app: String): Batch? {
+        // Il pacchetto di prima non è stato confermato: i suoi eventi tolti dalla coda sono persi
+        dropped += evictedInFlight
+        evictedInFlight = 0
+        inFlight = 0
         while (queue.isNotEmpty()) {
             val lost = dropped
             val events = JSONArray()
@@ -87,7 +97,10 @@ class DiaryBuffer(
                 last = e.seq
                 count++
             }
-            if (count > 0) return Batch(wrap(app, events), count, last, lost)
+            if (count > 0) {
+                inFlight = last
+                return Batch(wrap(app, events), count, last, lost)
+            }
             // Il primo evento da solo supera il limite: non partirà mai
             queue.removeFirst()
             dropped++
@@ -100,12 +113,18 @@ class DiaryBuffer(
     fun confirm(b: Batch) {
         while (queue.isNotEmpty() && queue.first().seq <= b.lastSeq) queue.removeFirst()
         dropped = (dropped - b.dropped).coerceAtLeast(0)
+        if (b.lastSeq == inFlight) {
+            evictedInFlight = 0
+            inFlight = 0
+        }
     }
 
     /** Butta tutto (token rifiutato): gli eventi persi si contano nel prossimo pacchetto. */
     @Synchronized
     fun clear() {
-        dropped += queue.size
+        dropped += queue.size + evictedInFlight
+        evictedInFlight = 0
+        inFlight = 0
         queue.clear()
     }
 
