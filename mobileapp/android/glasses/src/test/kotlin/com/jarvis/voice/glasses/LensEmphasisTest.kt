@@ -16,6 +16,17 @@ class LensEmphasisTest {
         assertTrue(LensEmphasis.needsFlash(a, b, novelty = true, userScroll = false))
     }
 
+    @Test fun noFlash_forNavigationCards() {
+        // NAV_STRIP con la frase nuova della live sotto: a 1 Hz il lampeggio sarebbe uno sfarfallio
+        val stripA = LensStatus.navStrip(LensCard("", kind = LensCard.Kind.NAV_STRIP, navSeq = 1), a)
+        val stripB = LensStatus.navStrip(LensCard("", kind = LensCard.Kind.NAV_STRIP, navSeq = 1), b)
+        assertFalse(LensEmphasis.needsFlash(stripA, stripB, novelty = true, userScroll = false))
+        // Dalla mappa a una card della live e viceversa
+        val map = LensCard("", kind = LensCard.Kind.NAV, navSeq = 2)
+        assertFalse(LensEmphasis.needsFlash(map, b, novelty = true, userScroll = false))
+        assertFalse(LensEmphasis.needsFlash(a, map, novelty = true, userScroll = false))
+    }
+
     @Test fun noFlash_whenTitleOrIconChange_orNothingNew() {
         // Lente appena accesa: si nota da sola
         assertFalse(LensEmphasis.needsFlash(null, b, novelty = true, userScroll = false))

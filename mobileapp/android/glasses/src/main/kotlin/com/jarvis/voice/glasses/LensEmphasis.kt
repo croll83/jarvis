@@ -6,7 +6,7 @@ package com.jarvis.voice.glasses
  * a lato del campo visivo (Marco, fase 0). Prima di una card così si manda per [FLASH_MS] la stessa
  * card senza testo né icona ([LensStatus.blank]): il lampeggio richiama l'occhio. Se cambiano
  * titolo o icona (ascolto, penso, microfono spento, errore) il cambio si vede già e il lampeggio
- * non serve. Solo la decisione: testabile in JVM.
+ * non serve. Mai per le card di navigazione ([LensCard.isNav]). Solo la decisione: testabile in JVM.
  */
 object LensEmphasis {
 
@@ -22,6 +22,8 @@ object LensEmphasis {
      */
     fun needsFlash(shown: LensCard?, next: LensCard, novelty: Boolean, userScroll: Boolean, continuation: Boolean = false): Boolean {
         if (shown == null || !novelty || userScroll || continuation) return false
+        // Navigazione: un fotogramma al secondo, il lampeggio sarebbe uno sfarfallio (DESIGN-navigazione.md 1.4)
+        if (next.isNav || shown.isNav) return false
         if (next.title != shown.title || next.icon != shown.icon) return false
         return next.body != shown.body
     }
