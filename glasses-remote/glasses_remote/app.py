@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from aiohttp import web
+from aiohttp import ClientError, ClientSession, ClientTimeout, web
 
 from . import auth
 from .auth import Alerts, IpGuard, MinInterval, NonceCache, OnceCache
@@ -176,6 +176,7 @@ class Remote:
     phone: PhoneHub = field(init=False)
     show: ShowHub = field(init=False)
     static: dict[str, tuple[bytes, str]] = field(init=False)
+    companion_script: bytes = field(init=False, default=b"")
     # ts più vecchi dell'avvio rifiutati: la cache dei nonce riparte vuota a ogni avvio
     started_ms: int = field(init=False)
 
@@ -204,9 +205,14 @@ class Remote:
         for path, (name, ctype) in STATIC_FILES.items():
             body = (base / name).read_bytes()
             if path == "/" and self.cfg.companion_host:
-                link = (f'<a id="companion" href="https://{self.cfg.companion_host}/" '
-                        'rel="noreferrer">Companion</a>')
-                body = body.replace(b"<!-- companion -->", link.encode())
+                body = body.replace(b"<!-- companion -->", b'<button id="companion">Companion</button>')
+                body = body.replace(b'/app.js?v=', b'/app.js?companion=1&v=')
+            if path == "/app.js" and self.cfg.companion_host:
+                # Variante della sola home, senza i commenti su riga propria.
+                extra = Path(__file__).with_name("companion.js").read_bytes()
+                self.companion_script = b"\n".join(
+                    line for line in (body + b"\n;\n" + extra).splitlines()
+                    if not line.lstrip().startswith(b"//"))
             self.static[path] = (body, ctype)
 
     def enabled(self) -> bool:
@@ -306,6 +312,8 @@ async def _security_headers(request: web.Request, response: web.StreamResponse) 
 async def static_handler(request: web.Request) -> web.Response:
     r: Remote = request.app[REMOTE_KEY]
     body, ctype = r.static[request.path]
+    if request.path == "/app.js" and request.query.get("companion") == "1" and r.companion_script:
+        body = r.companion_script
     return web.Response(body=body, headers={"Content-Type": ctype})
 
 
@@ -350,6 +358,31 @@ async def pair_poll(request: web.Request) -> web.Response:
     return web.json_response(res)
 
 
+async def companion_command(host: str, cmd: dict) -> web.Response:
+    """Solo i due comandi del telecomando, mai URL scelti dal client."""
+    origin = f"https://{host}"
+    headers = {"Origin": origin}
+    if set(cmd) == {"pair"} and isinstance(cmd["pair"], str) and re.fullmatch(r"[0-9]{8}", cmd["pair"]):
+        path, body = "/pair", cmd["pair"]
+    elif set(cmd) == {"open"} and isinstance(cmd["open"], str) and re.fullmatch(r"[A-Za-z0-9_-]{43}", cmd["open"]):
+        path, body = "/open", ""
+        headers["Authorization"] = "Bearer " + cmd["open"]
+    else:
+        return jerr(400, "bad_request")
+    try:
+        async with ClientSession(timeout=ClientTimeout(total=7)) as session:
+            async with session.post(origin + path, data=body, headers=headers, allow_redirects=False) as res:
+                # Un 401 del telecomando non revoca la chiave Jarvis degli occhiali.
+                if path == "/pair" and res.status == 200:
+                    token = await res.text()
+                    if not re.fullmatch(r"[A-Za-z0-9_-]{43}", token):
+                        return jerr(502, "companion")
+                    return web.json_response({"status": 200, "token": token})
+                return web.json_response({"status": res.status})
+    except (ClientError, asyncio.TimeoutError):
+        return jerr(502, "companion")
+
+
 async def cmd_handler(request: web.Request) -> web.Response:
     r: Remote = request.app[REMOTE_KEY]
     ip = client_ip(request)
@@ -377,6 +410,11 @@ async def cmd_handler(request: web.Request) -> web.Response:
         return await _auth_failed(r, ip)
     # firma valida: da qui in poi la richiesta è di un dispositivo abbinato
     r.store.touch(device_id)
+    if (r.cfg.companion_host and isinstance(data, dict) and set(data) == {"cmd"}
+            and isinstance(data["cmd"], dict)):
+        if not r.cfg.remote_enabled or not r.store.enabled:
+            return jerr(403, "disabled")
+        return await companion_command(r.cfg.companion_host, data["cmd"])
     if (not isinstance(data, dict) or "cmd" not in data or not set(data) <= {"cmd", "once"}
             or data.get("cmd") not in COMMANDS):
         return jerr(400, "bad_request")
