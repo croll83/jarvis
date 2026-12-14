@@ -53,6 +53,7 @@ import com.jarvis.voice.glasses.LensAutoOff
 import com.jarvis.voice.glasses.Registration
 import com.jarvis.voice.glasses.VoiceChannelState
 import com.jarvis.voice.mobile.core.JarvisRuntime
+import com.jarvis.voice.mobile.glasses.nav.NavDebugActivity
 import com.jarvis.voice.mobile.glasses.remote.RemoteControl
 import com.jarvis.voice.mobile.glasses.remote.RemoteSettingsSection
 import com.jarvis.voice.mobile.ui.JarvisColors
@@ -297,6 +298,10 @@ fun GlassesSettingsScreen(resumeTick: Int, onWizard: () -> Unit, onClose: () -> 
 
         SectionTitle("Posizione del telefono")
         PhoneLocationCard(resumeTick, withSwitch = true)
+
+        SectionTitle("Navigazione")
+        Hint("Navigazione Google sulla lente (prova N0): termini, preferiti, avvio reale o simulato, log.")
+        OutlinedButton(onClick = { ctx.startActivity(NavDebugActivity.intent(ctx)) }) { Text("Apri la navigazione") }
 
         BatteryOptimizationCard(resumeTick)
 
