@@ -51,8 +51,9 @@ REJECT_LOG_S = 60.0     # al più una riga di avviso al minuto per i rifiuti rip
 
 TOP_KEYS = frozenset({"v", "app", "events"})
 EVENT_KEYS = frozenset({"t", "seq", "k", "d"})
-RE_KEY = re.compile(r"^[a-z_]{1,24}$")
-RE_APP = re.compile(r"^[A-Za-z0-9._+-]{1,40}$")
+# Sempre con fullmatch: con ^...$ e match un "\n" finale passerebbe e spezzerebbe la riga di log
+RE_KEY = re.compile(r"[a-z_]{1,24}")
+RE_APP = re.compile(r"[A-Za-z0-9._+-]{1,40}")
 T_MIN = 1_577_836_800_000    # 2020-01-01
 T_MAX = 4_102_444_800_000    # 2100-01-01
 INT_MAX = 2 ** 53
@@ -128,7 +129,7 @@ def validate(m: Any) -> tuple[str, list[dict[str, Any]]]:
     if not _is_int(m["v"]) or m["v"] != 1:
         raise DiaryError("bad_version")
     app = m["app"]
-    if not isinstance(app, str) or not RE_APP.match(app):
+    if not isinstance(app, str) or not RE_APP.fullmatch(app):
         raise DiaryError("bad_app")
     events = m["events"]
     if not isinstance(events, list) or not events:
@@ -144,14 +145,14 @@ def validate(m: Any) -> tuple[str, list[dict[str, Any]]]:
             raise DiaryError("bad_time")
         if not _is_int(seq) or not 0 <= seq <= INT_MAX:
             raise DiaryError("bad_seq")
-        if not isinstance(k, str) or not RE_KEY.match(k):
+        if not isinstance(k, str) or not RE_KEY.fullmatch(k):
             raise DiaryError("bad_kind")
         d = e.get("d", {})
         if not isinstance(d, dict) or len(d) > DIARY_MAX_FIELDS:
             raise DiaryError("bad_fields")
         fields: dict[str, Any] = {}
         for key, v in d.items():
-            if not RE_KEY.match(key):
+            if not isinstance(key, str) or not RE_KEY.fullmatch(key):
                 raise DiaryError("bad_key")
             if forbidden_key(key):
                 raise DiaryError("forbidden_key")
