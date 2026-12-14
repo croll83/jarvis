@@ -241,7 +241,8 @@ class LiveStartIdentity(_Base):
         self.assertEqual(msg["backend"], "hub")
         self.assertEqual(msg["call_id"], session.hub_call_id)
         self.assertEqual((session.origin, session.req_id, session.active), ("tap", "tap-1", False))
-        self.assertEqual(self.locations, [(MARCO, LOC, "voice")])
+        # Device personale (identita' forzata): la casa non si riscrive con source=voice (c4f9d800)
+        self.assertEqual(self.locations, [])
         await self.settle()
         self.assertEqual(self.mutes, [], "the room is muted only at live_session_active")
 
