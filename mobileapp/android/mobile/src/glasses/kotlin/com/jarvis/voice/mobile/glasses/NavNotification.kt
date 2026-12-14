@@ -1,0 +1,70 @@
+package com.jarvis.voice.mobile.glasses
+
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import com.jarvis.voice.mobile.R
+import com.jarvis.voice.mobile.glasses.nav.Nav
+
+/**
+ * Navigazione nella notifica del foreground service (DESIGN-navigazione.md 1.8 e 2): a
+ * navigazione attiva le azioni diventano "Ferma", "Solo voce" (o "Riprendi lente" se la mappa è
+ * tolta, nascosta o contesa) e "Occhiali: parla"; il testo dice lo stato senza la destinazione,
+ * perché la notifica si vede sulla schermata di blocco. Finita la navigazione tornano le azioni
+ * di sempre ([GlassesActions.actions]). La notifica si rifà da [GlassesLink] a ogni cambio.
+ *
+ * Le azioni sono broadcast verso [NavNotificationReceiver] (non esportato), senza sblocco.
+ */
+object NavNotification {
+    private const val TAG = "JarvisNavNotif"
+
+    const val ACTION_STOP = "com.jarvis.voice.glasses.NAV_STOP"
+    const val ACTION_RESUME_LENS = "com.jarvis.voice.glasses.NAV_RESUME_LENS"
+    const val ACTION_VOICE_ONLY = "com.jarvis.voice.glasses.NAV_VOICE_ONLY"
+
+    /** Azioni della notifica a navigazione attiva; null = navigazione non attiva. */
+    fun actions(context: Context): List<NotificationCompat.Action>? {
+        if (GlassesLink.navNotificationText() == null) return null
+        val lensAway = GlassesLink.navVoiceOnly.value || GlassesLink.navLensNote.value != null
+        val actions = mutableListOf(action(context, ACTION_STOP, "Ferma", 11))
+        actions += if (lensAway) action(context, ACTION_RESUME_LENS, "Riprendi lente", 12)
+        else action(context, ACTION_VOICE_ONLY, "Solo voce", 13)
+        actions += GlassesActions.actions(context).first()
+        return actions
+    }
+
+    /** Titolo e testo della notifica a navigazione attiva (dopo [GlassesActions.decorate]). */
+    fun decorate(builder: NotificationCompat.Builder) {
+        val (title, line) = GlassesLink.navNotificationText() ?: return
+        builder.setContentTitle(title).setContentText(line)
+    }
+
+    private fun action(context: Context, what: String, label: String, code: Int): NotificationCompat.Action =
+        NotificationCompat.Action.Builder(
+            R.drawable.ic_glasses,
+            label,
+            PendingIntent.getBroadcast(
+                context, code,
+                Intent(context, NavNotificationReceiver::class.java).setAction(what),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            ),
+        ).setAuthenticationRequired(false).build()
+
+    internal fun handle(context: Context, action: String?) {
+        Log.i(TAG, "azione della notifica: $action")
+        when (action) {
+            ACTION_STOP -> runCatching { Nav.engine(context).stop() }
+                .onFailure { Log.w(TAG, "navigazione non fermata: ${it.javaClass.simpleName}") }
+            ACTION_RESUME_LENS -> GlassesLink.resumeNavLens()
+            ACTION_VOICE_ONLY -> GlassesLink.navVoiceOnlyOn()
+        }
+    }
+}
+
+/** Azioni "Ferma", "Solo voce", "Riprendi lente" della notifica (thread principale). */
+class NavNotificationReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) = NavNotification.handle(context.applicationContext, intent.action)
+}

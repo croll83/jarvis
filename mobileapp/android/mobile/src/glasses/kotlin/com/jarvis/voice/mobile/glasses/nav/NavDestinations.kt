@@ -196,6 +196,28 @@ class NavDestinations(
             }
         }.toString()
 
+        /**
+         * Coordinate scritte a mano per un preferito: "45.46415, 9.19160" (come le copia Google
+         * Maps), anche separate da spazio o punto e virgola, oppure "45,46415; 9,19160" con la
+         * virgola decimale. null = non valide o fuori scala (la latitudine prima).
+         */
+        fun parseCoordinates(text: String): GeoPoint? {
+            val t = text.trim().removePrefix("(").removeSuffix(")").trim()
+            if (t.isEmpty()) return null
+            val parts: List<String> = when {
+                ';' in t -> t.split(';').map { it.trim().replace(',', '.') }
+                t.count { it == ',' } == 1 && t.contains(Regex(",\\s")) -> t.split(',')
+                t.count { it == ',' } == 1 && !t.contains(' ') && t.count { it == '.' } == 2 -> t.split(',')
+                t.count { it == ',' } == 0 -> t.split(Regex("\\s+"))
+                else -> return null
+            }.map { it.trim() }.filter { it.isNotEmpty() }
+            if (parts.size != 2) return null
+            val lat = parts[0].toDoubleOrNull() ?: return null
+            val lng = parts[1].toDoubleOrNull() ?: return null
+            if (lat.isNaN() || lng.isNaN() || lat !in -90.0..90.0 || lng !in -180.0..180.0) return null
+            return GeoPoint(lat, lng)
+        }
+
         /** Minuscole, senza accenti né apostrofi, spazi singoli. */
         fun normalize(s: String): String {
             val noAccents = Normalizer.normalize(s.lowercase(), Normalizer.Form.NFD).replace(Regex("\\p{M}+"), "")

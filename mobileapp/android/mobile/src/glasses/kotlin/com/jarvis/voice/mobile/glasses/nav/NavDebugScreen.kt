@@ -38,6 +38,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -59,6 +60,7 @@ import com.google.android.gms.location.Priority
 import com.jarvis.voice.glasses.LensNavMode
 import com.jarvis.voice.mobile.glasses.CheckCard
 import com.jarvis.voice.mobile.glasses.CheckState
+import com.jarvis.voice.mobile.glasses.GlassesLink
 import com.jarvis.voice.mobile.glasses.GlassesTheme
 import com.jarvis.voice.mobile.glasses.Hint
 import com.jarvis.voice.mobile.glasses.SectionTitle
@@ -73,7 +75,16 @@ import kotlinx.coroutines.withTimeoutOrNull
  * Schermata "Navigazione" di debug (DESIGN-navigazione.md, compito 10, versione minima di N0):
  * termini Google, permessi, preferiti a coordinate, ricerca Places, modo, avvio reale o simulato,
  * "mappa sempre" o "solo manovre", voce, anteprima della lente, esportazione delle righe
- * `JarvisNav`. Si apre dalle impostazioni degli occhiali. Mai coordinate a schermo.
+ * `JarvisNav`. Si apre dalle impostazioni degli occhiali. Mai coordinate a schermo, tranne quelle
+ * che Marco scrive per un preferito (il campo si svuota al salvataggio).
+ *
+ * Preferiti a coordinate: "Duomo di Milano" (luogo pubblico) si aggiunge con un tasto; la casa
+ * ("Casa Albani") la scrive Marco, mai nel repo pubblico. La partenza delle simulazioni è un
+ * preferito a scelta.
+ *
+ * Anteprima: con il servizio acceso è il fotogramma che il pilota della lente sceglie
+ * ([GlassesLink.navPreview], anche con gli occhiali spenti); con il servizio spento la schermata
+ * disegna da sé con lo stesso renderer (nessun conflitto: il pilota non gira).
  */
 class NavDebugActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -137,6 +148,13 @@ fun NavDebugScreen(onClose: () -> Unit) {
     var preview by remember { mutableStateOf(false) }
     var frame by remember { mutableStateOf<Bitmap?>(null) }
     var frameInfo by remember { mutableStateOf("") }
+    var favCoords by remember { mutableStateOf("") }
+    var originName by remember { mutableStateOf<String?>(null) }
+    var hideButton by remember { mutableStateOf(GlassesLink.navLensButton) }
+    val attached by GlassesLink.attached.collectAsState()
+    val linkPreview by GlassesLink.navPreview.collectAsState()
+    val lensNote by GlassesLink.navLensNote.collectAsState()
+    val voiceOnly by GlassesLink.navVoiceOnly.collectAsState()
 
     val permLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { tick++ }
     val hasKey = remember { engine.hasApiKey() }
@@ -146,6 +164,10 @@ fun NavDebugScreen(onClose: () -> Unit) {
         Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || granted(ctx, Manifest.permission.ACCESS_BACKGROUND_LOCATION)
     }
     val casa = favorites.firstOrNull { NavDestinations.normalize(it.name) == "casa" }
+        ?: favorites.firstOrNull { NavDestinations.normalize(it.name).startsWith("casa") }
+    // Partenza delle simulazioni: scelta a mano, altrimenti la casa, altrimenti il primo preferito
+    val origin = favorites.firstOrNull { it.name == originName } ?: casa ?: favorites.firstOrNull()
+    val hasDuomo = favorites.any { NavDestinations.normalize(it.name) == NavDestinations.normalize(DUOMO.label) }
 
     fun refreshVoice() = (engine as? GoogleNavEngine)?.refreshVoice()
 
@@ -161,8 +183,13 @@ fun NavDebugScreen(onClose: () -> Unit) {
     // Anteprima: stesso disegno della lente (Nav.renderer). Il renderer tiene 3 bitmap a rotazione
     // per modo e la lente ne ha una in volo: l'anteprima consuma anche lei il giro, quindi solo a
     // richiesta e copiando subito
-    LaunchedEffect(preview) {
-        if (!preview) {
+    DisposableEffect(preview) {
+        GlassesLink.navPreviewWanted = preview
+        onDispose { GlassesLink.navPreviewWanted = false }
+    }
+    LaunchedEffect(preview, attached) {
+        // Servizio acceso: l'anteprima la dà il pilota della lente (sotto), qui niente disegno
+        if (!preview || attached) {
             frame = null
             return@LaunchedEffect
         }
@@ -249,18 +276,49 @@ fun NavDebugScreen(onClose: () -> Unit) {
         }
 
         SectionTitle("Preferiti")
-        if (favorites.isEmpty()) Hint("Nessun preferito. Salva \"casa\" qui sotto quando sei a casa.")
+        if (favorites.isEmpty()) Hint("Nessun preferito. Aggiungi il Duomo qui sotto e la casa con le sue coordinate.")
+        if (favorites.isNotEmpty()) Hint("Partenza delle simulazioni: ${origin?.name ?: "nessuna"} (tocca \"Parti da qui\" per cambiarla).")
         for (f in favorites) {
-            Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(f.name, color = JarvisColors.textPrimary, fontSize = 15.sp, modifier = Modifier.weight(1f))
-                TextButton(onClick = { startReal(f.destination()) }) { Text("Avvia") }
-                TextButton(onClick = { dest.remove(f.name); favorites = dest.favorites() }) { Text("Togli", color = JarvisColors.red) }
+            Column(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
+                Text(f.name + if (f.name == origin?.name) " (partenza)" else "", color = JarvisColors.textPrimary, fontSize = 15.sp)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(onClick = { startReal(f.destination()) }) { Text("Avvia") }
+                    if (origin != null && origin.name != f.name) {
+                        TextButton(onClick = { startSim(origin.point, f.destination(), mode) }) { Text("Simula") }
+                    }
+                    if (f.name != origin?.name) TextButton(onClick = { originName = f.name }) { Text("Parti da qui") }
+                    TextButton(onClick = { dest.remove(f.name); favorites = dest.favorites() }) { Text("Togli", color = JarvisColors.red) }
+                }
             }
         }
+        if (!hasDuomo) {
+            OutlinedButton(onClick = {
+                dest.save(NavFavorite(DUOMO.label, DUOMO.point))
+                favorites = dest.favorites()
+                favMsg = "\"${DUOMO.label}\" aggiunto"
+            }) { Text("Aggiungi ${DUOMO.label}") }
+        }
+        OutlinedTextField(value = favName, onValueChange = { favName = it }, label = { Text("Nome (es. Casa Albani)") },
+            singleLine = true, modifier = Modifier.fillMaxWidth())
         Row(verticalAlignment = Alignment.CenterVertically) {
-            OutlinedTextField(value = favName, onValueChange = { favName = it }, label = { Text("Nome") },
+            OutlinedTextField(value = favCoords, onValueChange = { favCoords = it }, label = { Text("Coordinate: lat, lng") },
                 singleLine = true, modifier = Modifier.weight(1f))
             Spacer(Modifier.padding(4.dp))
+            OutlinedButton(enabled = favName.isNotBlank() && favCoords.isNotBlank(), onClick = {
+                val name = favName.trim()
+                val p = NavDestinations.parseCoordinates(favCoords)
+                if (p == null) {
+                    favMsg = "Coordinate non valide: scrivi latitudine e longitudine, es. 45.46415, 9.19160"
+                } else {
+                    dest.save(NavFavorite(name, p))
+                    favorites = dest.favorites()
+                    favName = ""
+                    favCoords = ""
+                    favMsg = "\"$name\" salvato"
+                }
+            }) { Text("Salva") }
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
             OutlinedButton(enabled = favName.isNotBlank() && fine, onClick = {
                 val name = favName.trim()
                 favMsg = "Leggo la posizione..."
@@ -275,8 +333,10 @@ fun NavDebugScreen(onClose: () -> Unit) {
                         favMsg = "\"$name\" salvato qui"
                     }
                 }
-            }) { Text("Salva qui") }
+            }) { Text("Salva con la posizione attuale") }
         }
+        Hint("Le coordinate si copiano da Google Maps tenendo premuto sul punto. Restano solo sul telefono " +
+            "(file jarvis_nav, escluso dal backup) e non vanno mai nel log.")
         favMsg?.let { Hint(it) }
 
         SectionTitle("Cerca (Places)")
@@ -311,19 +371,20 @@ fun NavDebugScreen(onClose: () -> Unit) {
             Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text(p.name, color = JarvisColors.textPrimary, fontSize = 15.sp, modifier = Modifier.weight(1f))
                 TextButton(onClick = { startReal(p.destination()) }) { Text("Avvia") }
-                if (casa != null) TextButton(onClick = { startSim(casa.point, p.destination(), mode) }) { Text("Simula da casa") }
+                if (origin != null) TextButton(onClick = { startSim(origin.point, p.destination(), mode) }) { Text("Simula") }
             }
         }
 
         SectionTitle("Simulazione")
-        Hint("Il simulatore dell'SDK percorre il percorso: lente, arbitro e voce senza muoversi.")
+        Hint("Il simulatore dell'SDK percorre il percorso: lente, arbitro e voce senza muoversi. " +
+            "Tra due preferiti: \"Simula\" nella lista qui sopra, dalla partenza scelta.")
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             for (s in SPEEDS) {
                 Radio(speed == s, "x${s.toInt()}") { speed = s; prefs.simulationSpeed = s }
             }
         }
         if (casa != null) {
-            OutlinedButton(onClick = { startSim(casa.point, DUOMO, mode) }) { Text("Casa verso il Duomo (${modeLabel(mode)})") }
+            OutlinedButton(onClick = { startSim(casa.point, DUOMO, mode) }) { Text("${casa.name} verso il Duomo (${modeLabel(mode)})") }
         }
         for (p in PRESETS) {
             OutlinedButton(onClick = { startSim(p.origin, p.destination, p.mode) }, modifier = Modifier.padding(vertical = 2.dp)) {
@@ -336,12 +397,33 @@ fun NavDebugScreen(onClose: () -> Unit) {
         Radio(lensMode == LensNavMode.MANEUVERS_ONLY, "Solo vicino alle manovre") {
             lensMode = LensNavMode.MANEUVERS_ONLY; prefs.lensMode = LensNavMode.MANEUVERS_ONLY
         }
-        Toggle("Anteprima della lente", "Lo stesso disegno mandato agli occhiali, una volta al secondo.", preview) { preview = it }
-        frame?.let { bmp ->
+        Toggle("Tasto \"Nascondi\" sotto la mappa", "Spento = sola immagine toccabile (prova P1 della flexBox).", hideButton) {
+            hideButton = it; GlassesLink.navLensButton = it
+        }
+        if (state !is NavState.Idle) {
+            Hint(when {
+                voiceOnly -> "Solo voce: la mappa non va sulla lente."
+                lensNote != null -> lensNote!!
+                else -> "Mappa sulla lente secondo la modalità scelta."
+            })
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = { GlassesLink.resumeNavLens() }) { Text("Riprendi lente") }
+                OutlinedButton(enabled = !voiceOnly, onClick = { GlassesLink.navVoiceOnlyOn() }) { Text("Solo voce") }
+            }
+        }
+        Toggle("Anteprima della lente", "Il fotogramma che va agli occhiali, aggiornato a ogni cambio.", preview) { preview = it }
+        val shown = if (attached) linkPreview?.bitmap else frame
+        shown?.let { bmp ->
             Image(bmp.asImageBitmap(), contentDescription = "Anteprima della lente",
                 modifier = Modifier.fillMaxWidth().aspectRatio(bmp.width.toFloat() / bmp.height))
         }
-        if (preview) Hint(frameInfo)
+        if (preview) {
+            Hint(
+                if (attached) linkPreview?.let { "Come sulla lente: ${it.detail}, ${((now - it.atMs) / 1000).coerceAtLeast(0)} s fa" }
+                    ?: "In attesa del primo fotogramma del pilota della lente (navigazione attiva?)"
+                else "Servizio spento, disegno locale: $frameInfo"
+            )
+        }
 
         SectionTitle("Voce")
         Toggle("Audio Bluetooth del navigatore", "Acceso di default (l'SDK non apre l'HFP); misura M7 contro spento.", btAudio) {

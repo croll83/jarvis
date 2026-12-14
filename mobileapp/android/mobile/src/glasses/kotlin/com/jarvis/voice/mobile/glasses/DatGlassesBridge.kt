@@ -209,7 +209,7 @@ object DatGlassesBridge : GlassesBridge {
         val mode = GlassesActions.modeOf(intent) ?: return false
         val phone = JarvisRuntime.controller
         // Navigazione attiva: il servizio serve alla lente, non si ferma (compito 12)
-        if (GlassesLink.isBusy() || navigationActive(context) || phone.liveHub.value || phone.state.value != HeadState.IDLE) return false
+        if (GlassesLink.isBusyOrNavigating() || navigationActive(context) || phone.liveHub.value || phone.state.value != HeadState.IDLE) return false
         Log.w(TAG, "ingresso $mode dalla notifica: riarmo rifiutato, service da ricreare")
         GlassesActions.notifyTapToStart(context, mode, again = true)
         return true
@@ -239,11 +239,14 @@ object DatGlassesBridge : GlassesBridge {
     override fun beforePhoneTurn() = GlassesLink.stopForPhone()
 
     override fun notificationActions(context: Context): List<NotificationCompat.Action> =
-        GlassesActions.actions(context)
+        NavNotification.actions(context) ?: GlassesActions.actions(context)
 
     override fun serviceNotificationChannel(context: Context): String = GlassesActions.serviceChannel(context)
 
-    override fun decorateServiceNotification(builder: NotificationCompat.Builder) = GlassesActions.decorate(builder)
+    override fun decorateServiceNotification(builder: NotificationCompat.Builder) {
+        GlassesActions.decorate(builder)
+        NavNotification.decorate(builder)
+    }
 
     @Composable
     override fun HomeActions(modifier: Modifier) {
