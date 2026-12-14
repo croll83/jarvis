@@ -240,11 +240,14 @@ class LiveAudioRouting(
 
     /**
      * Frame del microfono prima dell'hub (thread del microfono): lo stesso frame, oppure silenzio
-     * se la registrazione è sul microfono del telefono mentre la rotta voluta è lo SCO.
+     * se la registrazione è sul microfono del telefono mentre la rotta voluta è lo SCO, oppure se
+     * il navigatore sta dando un'istruzione e la preferenza chiede il muto ([LiveDuck.micMuted],
+     * build glasses). La sorveglianza vede comunque il frame vero.
      */
     fun filter(frame: ByteArray): ByteArray {
-        val g = guard ?: return frame
-        return if (g.onFrame(RouteGuard.allZero(frame), g.playbackRecent())) frame else ByteArray(frame.size)
+        val g = guard
+        val out = if (g == null || g.onFrame(RouteGuard.allZero(frame), g.playbackRecent())) frame else ByteArray(frame.size)
+        return if (LiveDuck.micMuted) ByteArray(frame.size) else out
     }
 
     private fun startWatch(fallback: Boolean) {

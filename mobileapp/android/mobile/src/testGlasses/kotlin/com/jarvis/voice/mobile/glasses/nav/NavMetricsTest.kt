@@ -1,0 +1,71 @@
+package com.jarvis.voice.mobile.glasses.nav
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/** Riga `JarvisNav` ([NavMetrics]): percentili, campi, mai coordinate. */
+class NavMetricsTest {
+
+    @Test
+    fun percentili() {
+        assertNull(NavMetrics.percentile(emptyList(), 50))
+        val v = (1L..20L).map { it * 10 }
+        assertEquals(100L, NavMetrics.percentile(v, 50))
+        assertEquals(190L, NavMetrics.percentile(v, 95))
+        assertEquals(10L, NavMetrics.percentile(listOf(10L), 95))
+    }
+
+    @Test
+    fun finestraDiDieciSecondi() {
+        val w = NavMetrics.Window()
+        w.navInfo(1_000)
+        w.navInfo(2_000)
+        w.navInfo(5_500)
+        w.send(120, ok = true)
+        w.send(300, ok = true)
+        w.send(0, ok = false)
+        val f = NavMetrics.windowFields(w)
+        assertTrue(f, f.contains("navinfo=3"))
+        assertTrue(f, f.contains("buco_max=3.5s"))
+        assertTrue(f, f.contains("lente=2/1ko"))
+        assertTrue(f, f.contains("p95=300ms"))
+        w.roll()
+        assertEquals(0, w.navInfos)
+        // Il buco a cavallo della finestra si conta nella successiva
+        w.navInfo(9_500)
+        assertEquals(4_000L, w.maxGapMs)
+    }
+
+    @Test
+    fun campiDelloStatoSenzaCoordinate() {
+        val route = NavRoute(7, listOf(GeoPoint(45.123456, 9.654321), GeoPoint(45.2, 9.7)))
+        val g = NavState.Guiding(
+            destinationLabel = "Duomo", travelMode = NavTravelMode.WALKING, simulated = true,
+            step = NavStep(NavManeuver.TURN_RIGHT, stepNumber = 5), distanceToStepM = 80, timeToStepS = 60,
+            remainingDistanceM = 1_200, remainingTimeS = 900, etaEpochMs = null, route = route,
+            startedAtMs = 0, reroutedAtMs = 40_000, updatedAtMs = 99_000,
+        )
+        val fix = NavFix(GeoPoint(45.123456, 9.654321), bearingDeg = 90f, speedMps = 1.4f, accuracyM = 6f, atMs = 98_500)
+        val f = NavMetrics.stateFields(g, fix, nowMs = 100_000)
+        assertTrue(f, f.startsWith("stato=guida modo=walking sim=1 passo=5 manovra=TURN_RIGHT"))
+        assertTrue(f, f.contains("alla_manovra=80m/60s"))
+        assertTrue(f, f.contains("navinfo_eta=1.0s"))
+        assertTrue(f, f.contains("percorso_v=7 punti=2"))
+        assertTrue(f, f.contains("da_ricalcolo=60s"))
+        assertTrue(f, f.contains("fix_eta=1.5s prec=6m vel=1.4m/s"))
+        assertFalse(f, f.contains("45.12") || f.contains("9.65"))
+        assertEquals("stato=idle fix=-", NavMetrics.stateFields(NavState.Idle, null, 0))
+        assertTrue(NavMetrics.stateFields(NavState.Error(NavError.NETWORK, "x"), null, 0).contains("errore=network"))
+    }
+
+    @Test
+    fun tipiDelServizio() {
+        assertEquals("-", NavMetrics.fgsTypes(0))
+        // microphone 128, connectedDevice 16, location 8
+        assertEquals("mic+dev+loc", NavMetrics.fgsTypes(128 or 16 or 8))
+        assertEquals("dev", NavMetrics.fgsTypes(16))
+    }
+}

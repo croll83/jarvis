@@ -30,6 +30,8 @@ import com.jarvis.voice.mobile.R
 import com.jarvis.voice.mobile.core.JarvisRuntime
 import com.jarvis.voice.mobile.glasses.GlassesLink
 import com.jarvis.voice.mobile.glasses.GlassesPrefs
+import com.jarvis.voice.mobile.glasses.nav.Nav
+import com.jarvis.voice.mobile.glasses.nav.NavGuidance
 import com.jarvis.voice.mobile.service.JarvisForegroundService
 import com.jarvis.voice.shared.HeadState
 import com.jarvis.voice.shared.protocol.LiveWake
@@ -48,6 +50,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -524,15 +527,20 @@ object RemoteControl {
     /**
      * Finestra calda: service del telecomando (o dell'app non più in primo piano), fermo dopo
      * [GlassesPrefs.remoteWarmMin] minuti a riposo ([NO_TURN_GRACE_MS] se nessun turno è
-     * partito). A riposo vuol dire niente turno o live né degli occhiali né del telefono.
+     * partito). A riposo vuol dire niente turno o live né degli occhiali né del telefono, e
+     * nessuna navigazione (DESIGN-navigazione.md, compito 12: la navigazione conta come lavoro in
+     * corso, il service tiene la sessione con gli occhiali per la lente).
      */
     private suspend fun warmWindow() {
         val c = GlassesLink.controller
         val phone = JarvisRuntime.controller
         val lens = combine(GlassesLink.lensContentActive, _lensShowBusy) { shown, pending -> shown || pending > 0 }
+        // Navigazione attiva = occupato, e un suo cambio rifà il conto
+        val nav = Nav.engine(appCtx).state.map { NavGuidance.isActive(it) }.distinctUntilChanged()
         combine(c.state, c.liveHub, phone.state, phone.liveHub, _owned) { _, _, _, _, owned ->
             anyBusy() to owned
         }.combine(lens) { (busy, owned), onLens -> Triple(busy, owned, onLens) }
+            .combine(nav) { (busy, owned, onLens), navigating -> Triple(busy || navigating, owned, onLens) }
             .distinctUntilChanged().collectLatest { (busy, owned, onLens) ->
                 if (busy) {
                     ranTurn = true
@@ -690,12 +698,19 @@ object RemoteControl {
         }.onFailure { Log.w(TAG, "esito all'orologio non mandato: ${it.message}") }
     }
 
-    /** Turno o live in corso, degli occhiali o del telefono. */
+    /** Turno o live in corso, degli occhiali o del telefono, oppure una navigazione attiva. */
     private fun anyBusy(): Boolean {
         val phone = JarvisRuntime.controller
-        return GlassesLink.isBusy() || phone.liveHub.value ||
+        return GlassesLink.isBusy() || navActive() || phone.liveHub.value ||
             (phone.state.value != HeadState.IDLE && phone.state.value != HeadState.ERROR)
     }
+
+    /**
+     * Navigazione in corso (percorso in calcolo, guida, card d'arrivo). Non sta in
+     * GlassesLink.isBusy(): lì "occupato" vuol dire che un ingresso varrebbe come un tocco, e con
+     * la navigazione attiva "Parla" deve ancora aprire un turno.
+     */
+    private fun navActive(): Boolean = NavGuidance.isActive(Nav.engine(appCtx).state.value)
 
     /**
      * Attesa sul tempo reale ([SystemClock.elapsedRealtime]). I delay non contano il sonno della
