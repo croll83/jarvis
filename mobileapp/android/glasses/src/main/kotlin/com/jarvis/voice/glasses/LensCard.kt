@@ -1,5 +1,6 @@
 package com.jarvis.voice.glasses
 
+import android.graphics.Bitmap
 import com.jarvis.voice.shared.HeadState
 
 /** Icona della card sulla lente (tradotta in IconName del DAT dal renderer). */
@@ -32,7 +33,8 @@ data class LensCard(
     /**
      * Tipo di card (DESIGN-fase3-4.md, 6.4): [Kind.STATUS] = stato di Jarvis (default),
      * [Kind.CARD] = contenuto da leggere, [Kind.LIST] = elenco (righe "• voce", oppure pulsanti con
-     * [selectable]), [Kind.CONFIRM] = conferma di un comando (Annulla e Conferma).
+     * [selectable]), [Kind.CONFIRM] = conferma di un comando (Annulla e Conferma),
+     * [Kind.NAV] e [Kind.NAV_STRIP] = navigazione (DESIGN-navigazione.md, 1.4), con [navFrame].
      */
     val kind: Kind = Kind.STATUS,
     /** Voci della lista ([Kind.LIST]); con [selectable] diventano pulsanti. */
@@ -47,8 +49,30 @@ data class LensCard(
     val tag: String = "",
     /** Icona del contenuto, valore di [LensContent.ICONS]; vuoto = [icon]. */
     val iconKey: String = "",
+    /**
+     * Fotogramma della navigazione, solo per [Kind.NAV] (600x600, a tutto schermo) e
+     * [Kind.NAV_STRIP] (600x150, banda in alto con sotto [body] e i pulsanti della live).
+     * Bitmap OPACA (l'SDK DAT la manda in JPEG 85 se opaca, in PNG circa tre volte più pesante se
+     * ha anche un solo pixel trasparente) e già della misura giusta: il renderer la passa al DAT
+     * così com'è, senza riquadro, padding né la scala a 320 px di [imageJpeg]. Chi la produce la
+     * tiene ferma finché è in volo (due o tre bitmap a rotazione, mai ridisegnare quella mandata).
+     */
+    val navFrame: Bitmap? = null,
+    /**
+     * Numero del fotogramma di [navFrame], crescente. [LensCard] è una data class e il pilota della
+     * lente manda solo se la card cambia: la Bitmap si confronta per riferimento e con bitmap
+     * riusate due fotogrammi diversi risulterebbero uguali. È [navSeq] a farli diversi.
+     */
+    val navSeq: Long = 0,
 ) {
-    enum class Kind { STATUS, CARD, LIST, CONFIRM }
+    /**
+     * [NAV] e [NAV_STRIP] non passano da [LensEmphasis] (a 1 Hz il lampeggio sarebbe uno
+     * sfarfallio) né dalle pagine di [LensStatus.page] per la parte immagine.
+     */
+    enum class Kind { STATUS, CARD, LIST, CONFIRM, NAV, NAV_STRIP }
+
+    /** Card di navigazione: [Kind.NAV] o [Kind.NAV_STRIP]. */
+    val isNav: Boolean get() = kind == Kind.NAV || kind == Kind.NAV_STRIP
 }
 
 /** Stato di Jarvis (stesso controller del telefono) tradotto in una card per la lente. */

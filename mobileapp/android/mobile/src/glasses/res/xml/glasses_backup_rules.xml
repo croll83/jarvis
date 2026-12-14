@@ -3,4 +3,6 @@
      di glasses-remote) non vanno nel backup. Vedi glasses_data_extraction_rules.xml. -->
 <full-backup-content>
     <exclude domain="sharedpref" path="jarvis_glasses.xml" />
+    <!-- Navigazione: preferiti con le coordinate di casa (NavPrefs) -->
+    <exclude domain="sharedpref" path="jarvis_nav.xml" />
 </full-backup-content>

@@ -1,0 +1,57 @@
+package com.jarvis.voice.mobile.glasses.nav
+
+import android.app.Activity
+import kotlinx.coroutines.flow.StateFlow
+
+/**
+ * Motore di navigazione (DESIGN-navigazione.md, 1.2). INTERFACCIA FISSATA. Navigation SDK senza
+ * mappa a schermo, nel processo dell'app accanto al controller degli occhiali, NON dentro la
+ * sessione DAT: chiamate, "Hey Meta", occhiali piegati tolgono la lente ma non fermano mai
+ * percorso, ricalcolo e voce. Non dipende dagli occhiali e gli occhiali non dipendono da lui:
+ * GlassesLink legge [state] e [location] come legge `controller.state`.
+ *
+ * Implementazione: [GoogleNavEngine], istanza unica da [Nav.engine]. Tutti i metodi si chiamano dal
+ * thread principale; i risultati arrivano solo da [state] (niente callback per [start]).
+ *
+ * Coordinate mai nei log: [location] ha un toString che le nasconde, ma vale anche per chi la
+ * legge.
+ */
+interface NavEngine {
+
+    /** Stato della navigazione, sempre valorizzato ([NavState.Idle] a riposo). */
+    val state: StateFlow<NavState>
+
+    /**
+     * Posizione agganciata alla strada durante la guida (`RoadSnappedLocationProvider`), circa 1 Hz;
+     * null fuori dalla guida o prima del primo fix. Stessa fonte per il `geo` della live durante la
+     * navigazione (mai coordinate a Gemini).
+     */
+    val location: StateFlow<NavFix?>
+
+    /** La build ha una `maps_api_key` ([NavKeys.hasMapsApiKey]); senza, [start] dà [NavError.MISSING_KEY]. */
+    fun hasApiKey(): Boolean
+
+    /** Termini Google per l'utente finale già accettati (`NavigationApi.areTermsAccepted`). */
+    fun termsAccepted(): Boolean
+
+    /**
+     * Mostra i termini Google (`showTermsAndConditionsDialog`). Serve una Activity: si fa dalla
+     * schermata Navigazione del telefono, mai da telefono bloccato. [onResult] sul thread principale.
+     */
+    fun showTerms(activity: Activity, onResult: (accepted: Boolean) -> Unit)
+
+    /**
+     * Avvia la guida verso [destination] in [travelMode]. Se c'è già una navigazione la sostituisce.
+     * Stato: [NavState.Routing], poi [NavState.Guiding] oppure [NavState.Error].
+     */
+    fun start(destination: NavDestination, travelMode: NavTravelMode)
+
+    /** Come [start] ma col simulatore dell'SDK lungo il percorso (prove a tavolino, P1). */
+    fun startSimulated(simulation: NavSimulation)
+
+    /**
+     * Ferma tutto: `stopGuidance`, `clearDestinations`, simulatore, servizio degli aggiornamenti,
+     * listener. Torna [NavState.Idle]. Idempotente.
+     */
+    fun stop()
+}
