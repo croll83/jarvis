@@ -7,7 +7,7 @@
 <meta name="application-name" content="Jarvis">
 <meta name="description" content="Telecomando di Jarvis: avvia un turno o una live sul telefono">
 <title>Jarvis</title>
-<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/style.css?v=3">
 <script src="/app.js?v=0.6.3" defer></script>
 </head>
 <body>
@@ -15,10 +15,11 @@
   <div class="content">
     <h1>Jarvis</h1>
     <div class="buttons">
-      <button id="ask" type="button" hidden>Chiedi</button>
-      <button id="live" type="button" hidden>Live</button>
-      <button id="stop" type="button" hidden>Stop</button>
-      <button id="pair" type="button" hidden>Abbina</button>
+      <button id="ask" hidden>Chiedi</button>
+      <button id="live" hidden>Live</button>
+      <button id="stop" hidden>Stop</button>
+      <button id="pair" hidden>Abbina</button>
+      <!-- companion -->
     </div>
     <p id="code" class="code" hidden></p>
   </div>
