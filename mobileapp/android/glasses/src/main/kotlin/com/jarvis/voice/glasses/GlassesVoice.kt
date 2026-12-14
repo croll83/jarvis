@@ -134,6 +134,10 @@ object GlassesVoice {
     private val seq = AtomicInteger(0)
     private val reopen = VoiceReopen()
     private val kicks = Channel<Unit>(Channel.CONFLATED)
+    /** Cadute ripetute del canale: nel diario un riepilogo, non ogni giro. */
+    private val digest = DropDigest()
+    /** Ultimo segnale di fondo accettato (occhiali ricollegati, primo piano), elapsedRealtime. */
+    @Volatile private var lastSignalAt: Long? = null
 
     /** LaunchApp ricevuti e non ancora risposti: la chiusura del canale li aspetta. */
     private val pending = MutableStateFlow(0)
@@ -166,8 +170,13 @@ object GlassesVoice {
     private fun setState(s: VoiceChannelState) {
         if (_state.value == s) return
         _state.value = s
+        // Cadute ripetute con lo stesso errore: gli stati del giro li riassume [digest]
+        if (digest.quiet && s != VoiceChannelState.LISTENING) return
         note("voice_channel", "state" to s)
     }
+
+    private fun noteDigest(r: DropDigest.Report) =
+        note("voice_retry", "name" to r.name, "muted" to r.muted, "total" to r.total)
 
     /** Segnale dell'errore che chiude il canale corrente e fa riaprire il ciclo. */
     private class Dropped(val initError: Boolean) : CancellationException("canale Hey Meta caduto")
@@ -215,12 +224,26 @@ object GlassesVoice {
     /**
      * Avvio a voce visto come intent ([KICK_INTENT]), occhiali ricollegati ([KICK_GLASSES]) o app
      * tornata in primo piano ([KICK_FOREGROUND]): se il canale è in attesa di riapertura, si
-     * riapre subito (Meta AI aspetta la risposta proprio lì) e dall'attesa minima.
+     * riapre subito (Meta AI aspetta la risposta proprio lì) e dall'attesa minima. I segnali di
+     * fondo (occhiali, primo piano) valgono solo durante l'attesa e al più uno ogni
+     * [VoiceReopen.SIGNAL_GAP_MS] ([VoiceReopen.acceptsSignal]).
      */
     fun kick(reason: String = KICK_INTENT) {
+        val intent = reason == KICK_INTENT
+        val st = _state.value
+        val now = SystemClock.elapsedRealtime()
+        if (!VoiceReopen.acceptsSignal(intent, st, lastSignalAt?.let { now - it })) {
+            Log.d(TAG, "canale Hey Meta: segnale $reason ignorato ($st)")
+            return
+        }
+        if (intent) {
+            // Avvio a voce: il prossimo giro del canale va nel diario per intero
+            digest.wake()?.let(::noteDigest)
+        } else {
+            lastSignalAt = now
+        }
         reopen.kick()
         kicks.trySend(Unit)
-        val st = _state.value
         if (VoiceReopen.cutsWait(st)) {
             Log.i(TAG, "canale Hey Meta: riapro subito ($reason)")
             note("voice_kick", "reason" to reason, "state" to st)
@@ -253,7 +276,9 @@ object GlassesVoice {
             } catch (e: Exception) {
                 // Un'eccezione imprevista non deve spegnere il canale per tutta la vita del processo
                 Log.w(TAG, "canale Hey Meta: eccezione ${e.javaClass.simpleName}: ${e.message}")
-                note("voice_error", "name" to "exception", "detail" to e.javaClass.simpleName)
+                val v = digest.onDrop("exception_${e.javaClass.simpleName}")
+                v.report?.let(::noteDigest)
+                if (v.loud) note("voice_error", "name" to "exception", "detail" to e.javaClass.simpleName)
             } finally {
                 stream?.let { runCatching { it.close() } }
                 // Un intent arrivato col canale sano non deve tagliare l'attesa della prossima caduta
@@ -262,7 +287,7 @@ object GlassesVoice {
             setState(VoiceChannelState.REOPENING)
             val wait = reopen.next(initError)
             Log.i(TAG, "canale Hey Meta: riapro tra $wait ms")
-            note("voice_reopen", "wait_ms" to wait, "init" to initError)
+            if (!digest.quiet) note("voice_reopen", "wait_ms" to wait, "init" to initError)
             // Un avvio a voce arrivato come intent taglia l'attesa
             withTimeoutOrNull(wait) { kicks.receive() }
         }
@@ -273,6 +298,7 @@ object GlassesVoice {
         launch {
             stream.state.collect { s ->
                 Log.i(TAG, "canale Hey Meta: $s")
+                if (s == SessionState.STARTED) digest.onListening()?.let(::noteDigest)
                 setState(when (s) {
                     SessionState.STARTING -> VoiceChannelState.STARTING
                     SessionState.STARTED -> VoiceChannelState.LISTENING
@@ -307,8 +333,14 @@ object GlassesVoice {
         stream.errors.collect { e ->
             Log.w(TAG, "canale Hey Meta: errore ${e.name}: ${e.description}")
             _lastError.value = GlassesErrors.voice(e.name)
-            note("voice_error", "name" to e.name, "reopens" to VoiceErrorPolicy.reopens(e.name),
-                "init" to VoiceErrorPolicy.isInitError(e.name), "pending" to pending.value)
+            val reopens = VoiceErrorPolicy.reopens(e.name)
+            // Solo gli errori che chiudono il canale si ripetono a ogni giro: quelli si riassumono
+            val verdict = if (reopens) digest.onDrop(e.name) else null
+            verdict?.report?.let(::noteDigest)
+            if (verdict?.loud != false) {
+                note("voice_error", "name" to e.name, "reopens" to reopens,
+                    "init" to VoiceErrorPolicy.isInitError(e.name), "pending" to pending.value)
+            }
             lastAnswered?.let { v ->
                 val since = SystemClock.elapsedRealtime() - v.answeredAt
                 if (VoiceErrorPolicy.answerLost(e.name, since)) {
@@ -316,7 +348,7 @@ object GlassesVoice {
                     note("voice_answer_lost", "inv" to v.seq, "name" to e.name, "since_ms" to since)
                 }
             }
-            if (!VoiceErrorPolicy.reopens(e.name)) {
+            if (!reopens) {
                 Log.i(TAG, "canale Hey Meta: ${e.name} riguarda un solo messaggio, il canale resta aperto")
                 return@collect
             }

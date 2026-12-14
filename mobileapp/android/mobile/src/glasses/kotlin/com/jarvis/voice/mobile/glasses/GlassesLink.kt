@@ -816,7 +816,8 @@ object GlassesLink {
      * Cambio della rotta audio della live ([LiveAudioRouting], thread principale o del controller),
      * con il motivo nel diario. Un [RouteGuard.Health.BLOCKED] da zeri digitali va avanti solo se
      * dura [RouteGuard.BLOCKED_ALERT_DELAY_MS] (0.6.6: l'AEC dava falsi allarmi, DIAGNOSI-066.md
-     * sezione 4); quello detto da Android subito.
+     * sezione 4); quello detto da Android subito, anche quando arriva durante l'attesa di uno da
+     * zeri ([RouteGuard.isChange]).
      */
     private fun onRouteHealth(ch: LiveAudioRouting.HealthChange) {
         RemoteDiary.route(ch)
@@ -830,7 +831,7 @@ object GlassesLink {
         scope.launch {
             delay(wait)
             if (routeChanges.get() == n) applyRouteHealth(ch.health)
-            else Log.i(TAG, "audio della live: ${ch.health} (${ch.cause}) rientrato prima di $wait ms, nessun avviso")
+            else Log.i(TAG, "audio della live: ${ch.health} (${ch.cause}) cambiato prima di $wait ms, avviso non dovuto a questo")
         }
     }
 

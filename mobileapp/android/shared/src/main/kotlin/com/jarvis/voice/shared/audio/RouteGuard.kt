@@ -234,6 +234,14 @@ class RouteGuard(
         /** Dopo l'ingresso: la rotta SCO arriva in 641-731 ms nelle misure, con margine. */
         const val ENTER_GRACE_MS = 3_000L
 
+        /**
+         * true = [d] va riportato rispetto all'ultimo stato riportato ([prev], con [prevCause]):
+         * cambia lo stato, oppure resta [Health.BLOCKED] con un'altra causa (zeri che diventano
+         * silenziamento di Android: l'avviso non aspetta più, e il diario lo vede).
+         */
+        fun isChange(prev: Health, prevCause: Cause?, d: Decision): Boolean =
+            d.health != prev || (d.health == Health.BLOCKED && d.cause != prevCause)
+
         /** Attesa prima dell'avviso sulla lente per un [Health.BLOCKED] con questa causa. */
         fun alertDelayMs(cause: Cause?): Long = if (cause == Cause.ZEROS) BLOCKED_ALERT_DELAY_MS else 0L
 

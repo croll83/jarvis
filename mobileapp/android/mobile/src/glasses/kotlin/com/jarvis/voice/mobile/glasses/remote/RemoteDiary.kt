@@ -28,7 +28,8 @@ import java.util.concurrent.atomic.AtomicBoolean
  * si riprova con attesa crescente fino a [RETRY_MAX_MS], con 429 dopo il `retry_s` del servizio.
  * La coda resta in memoria ed è limitata ([DiaryBuffer.MAX_EVENTS], i più vecchi si perdono e si
  * contano). Un pacchetto rifiutato (400) si butta; un servizio senza diario (404) o un token
- * rifiutato fermano gli invii per [PAUSE_MS].
+ * rifiutato fermano gli invii per [PAUSE_MS]. Il diario non dipende da "Telecomando attivo" (che
+ * vale per le Web App, come i comandi dell'orologio): basta il token del telefono.
  *
  * Mai coordinate, token o trascrizioni: chi chiama passa solo stati, nomi di errori, durate e le
  * nostre frasi fisse per Meta AI; [DiaryBuffer.clean] scarta comunque le chiavi vietate.
@@ -38,6 +39,8 @@ import java.util.concurrent.atomic.AtomicBoolean
  *  - `voice_channel`: stato del canale delle invocazioni (state); `voice_error`: errore (name,
  *    reopens, init); `voice_reopen`: attesa prima di riaprire (wait_ms, init); `voice_kick`:
  *    attesa tagliata (reason: intent, glasses_connected, foreground); `voice_answer_lost`;
+ *    `voice_retry`: riepilogo delle cadute ripetute con lo stesso errore (name, muted = giri non
+ *    scritti, total = giri di fila), dopo i primi tre scritti per intero ([com.jarvis.voice.glasses.DropDigest]);
  *  - `meta_intent`: intent con `source=meta-smart-glasses` (activity, locked, history, channel,
  *    registration, glasses);
  *  - `launch_app`: LaunchApp dal canale (inv = numero dell'invocazione, attempt, joined);
@@ -187,9 +190,14 @@ object RemoteDiary {
         }
     }
 
-    /** Niente invii per [PAUSE_MS]: la coda si svuota (gli eventi persi si contano). */
+    /**
+     * Niente invii per [PAUSE_MS]: la coda si svuota (gli eventi persi si contano). Il limite dei
+     * pacchetti torna pieno: un glasses-remote senza diario risponde 413 a tutto oltre 2 KiB prima
+     * del 404, e dopo il suo aggiornamento i pacchetti resterebbero piccoli per sempre.
+     */
     private fun pause(): Next {
         buffer.clear()
+        maxBytes = DiaryBuffer.MAX_BYTES
         pausedUntil = System.currentTimeMillis() + PAUSE_MS
         return Next.Idle
     }

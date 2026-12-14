@@ -167,6 +167,22 @@ class RouteGuardTest {
         assertTrue(RouteGuard.BLOCKED_ALERT_DELAY_MS in 2_000L..3_000L)
     }
 
+    @Test fun zerosTurningIntoAndroidSilencing_isReported() {
+        // BLOCKED da zeri, poi Android dice silenziata: stesso stato, causa diversa = cambio
+        val g = sco().settled()
+        repeat(RouteGuard.ZERO_RUN_FRAMES) { g.onFrame(allZero = true) }
+        val zeros = g.evaluate(snap())
+        assertTrue(RouteGuard.isChange(Health.OK, null, zeros))
+        assertFalse(RouteGuard.isChange(Health.BLOCKED, RouteGuard.Cause.ZEROS, g.evaluate(snap())))
+        val silenced = g.evaluate(snap(silenced = true))
+        assertEquals(RouteGuard.Cause.SILENCED, silenced.cause)
+        assertTrue(RouteGuard.isChange(Health.BLOCKED, RouteGuard.Cause.ZEROS, silenced))
+        assertTrue(RouteGuard.isChange(Health.BLOCKED, RouteGuard.Cause.SILENCED, zeros))
+        // Gli altri stati non hanno causa: cambia solo lo stato
+        val ok = RouteGuard.Decision(Health.OK, Action.NONE, forwardMic = true)
+        assertFalse(RouteGuard.isChange(Health.OK, null, ok))
+    }
+
     @Test fun captureOnPhoneMic_withScoWanted_sendsSilence_thenReapplies() {
         // T3: registrazione passata al microfono del telefono (tipo 15)
         val g = sco().settled()

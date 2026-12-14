@@ -143,6 +143,32 @@ class DiaryBufferTest {
         assertEquals(0, d.size)
     }
 
+    @Test fun `eventi del pacchetto in volo tolti per coda piena, persi solo se non arriva`() {
+        // Consegnato: quelli tolti mentre era in volo sono arrivati, non vanno in diary_dropped
+        val ok = DiaryBuffer({ now }, maxEvents = 4)
+        repeat(4) { ok.add("a") }
+        val b = ok.batch(DiaryBuffer.MAX_BYTES, app)!!
+        repeat(2) { ok.add("b") }
+        assertEquals(0, ok.pendingDropped)
+        ok.confirm(b)
+        assertEquals(0, ok.pendingDropped)
+        assertEquals(2, ok.size)
+        assertEquals("b", events(ok.batch(DiaryBuffer.MAX_BYTES, app)!!).getJSONObject(0).getString("k"))
+
+        // Non consegnato: al prossimo pacchetto si contano
+        val lost = DiaryBuffer({ now }, maxEvents = 4)
+        repeat(4) { lost.add("a") }
+        lost.batch(DiaryBuffer.MAX_BYTES, app)!!
+        repeat(2) { lost.add("b") }
+        val again = lost.batch(DiaryBuffer.MAX_BYTES, app)!!
+        val ev = events(again)
+        assertEquals("diary_dropped", ev.getJSONObject(0).getString("k"))
+        assertEquals(2, ev.getJSONObject(0).getJSONObject("d").getInt("n"))
+        lost.confirm(again)
+        assertEquals(0, lost.pendingDropped)
+        assertEquals(0, lost.size)
+    }
+
     @Test fun `clear conta gli eventi buttati`() {
         val d = DiaryBuffer({ now })
         repeat(4) { d.add("e") }

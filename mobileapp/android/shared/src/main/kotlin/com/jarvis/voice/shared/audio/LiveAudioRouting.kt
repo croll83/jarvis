@@ -116,6 +116,8 @@ class LiveAudioRouting(
     @Volatile private var guard: RouteGuard? = null
     @Volatile private var recorder: MicRecorder? = null
     private var health = RouteGuard.Health.OK
+    /** Causa dell'ultimo [RouteGuard.Health.BLOCKED] riportato (null negli altri stati). */
+    private var healthCause: RouteGuard.Cause? = null
     private var modeListener: AudioManager.OnModeChangedListener? = null
     private var commListener: AudioManager.OnCommunicationDeviceChangedListener? = null
     private val tick = object : Runnable {
@@ -251,6 +253,7 @@ class LiveAudioRouting(
         if (fallback) g.startedOnFallback()
         guard = g
         health = if (fallback) RouteGuard.Health.NO_TARGET else RouteGuard.Health.OK
+        healthCause = null
         val ml = AudioManager.OnModeChangedListener { m -> evaluate("mode $m") }
         val cl = AudioManager.OnCommunicationDeviceChangedListener { d -> evaluate("dispositivo ${d?.type}") }
         runCatching { am.addOnModeChangedListener(mainExecutor, ml) }.onSuccess { modeListener = ml }
@@ -314,11 +317,15 @@ class LiveAudioRouting(
                 }
                 RouteGuard.Action.NONE -> {}
             }
-            changed = if (d.health == health) null else HealthChange(
+            // Anche BLOCKED da zeri che diventa BLOCKED silenziato da Android: l'avviso va subito
+            changed = if (!RouteGuard.isChange(health, healthCause, d)) null else HealthChange(
                 health = d.health, previous = health, cause = d.cause, modelPlaying = d.modelPlaying, why = why,
                 mode = modeName(snap.mode), comm = deviceName(comm?.type), capture = deviceName(captureType),
                 forwardMic = d.forwardMic,
-            ).also { health = d.health }
+            ).also {
+                health = d.health
+                healthCause = d.cause
+            }
             if (changed != null) {
                 Log.i(tag, "rotta: ${changed.health} ($why) mode=${snap.mode} comm=${comm?.type} rec=$captureType " +
                     "silenziata=${snap.clientSilenced} zeri=${g.zerosBlocked} causa=${d.cause} " +
@@ -341,6 +348,7 @@ class LiveAudioRouting(
             wasUnhealthy = guard != null && health != RouteGuard.Health.OK
             stopWatch()
             health = RouteGuard.Health.OK
+            healthCause = null
             if (commDeviceSet && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 runCatching { am.clearCommunicationDevice() }
             }
