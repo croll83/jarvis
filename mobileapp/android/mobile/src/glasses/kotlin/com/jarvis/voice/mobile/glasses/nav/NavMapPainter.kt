@@ -1,0 +1,35 @@
+package com.jarvis.voice.mobile.glasses.nav
+
+/** Allineamento orizzontale del testo rispetto a x. */
+enum class NavTextAlign { LEFT, CENTER, RIGHT }
+
+/**
+ * Le poche primitive di disegno che servono alla mappa della lente. Il compositore
+ * ([NavMapComposer]) disegna solo attraverso questa interfaccia, così la stessa composizione gira
+ * sul Canvas di Android ([AndroidNavPainter]) e, nei test JVM, su Graphics2D (generatore delle
+ * anteprime PNG). [I] è il tipo delle immagini dei tile (Bitmap su Android).
+ *
+ * Colori ARGB come `android.graphics.Color`. Testo: [y] è la linea di base, [size] in pixel.
+ * Le trasformazioni ([translate], [rotate], [scale]) valgono fino al [restore] corrispondente;
+ * gli spessori delle linee sono nelle unità correnti.
+ */
+interface NavPainter<I> {
+    val width: Int
+    val height: Int
+    fun clear(color: Int)
+    fun save()
+    fun restore()
+    fun translate(dx: Float, dy: Float)
+    fun rotate(degrees: Float)
+    fun scale(s: Float)
+    fun clipRect(left: Float, top: Float, right: Float, bottom: Float)
+    fun image(image: I, left: Float, top: Float, size: Float)
+    /** Linea spezzata con estremi e giunzioni arrotondati. */
+    fun polyline(xs: FloatArray, ys: FloatArray, count: Int, width: Float, color: Int)
+    fun polygon(xs: FloatArray, ys: FloatArray, count: Int, color: Int)
+    /** Cerchio pieno se [strokeWidth] è 0, altrimenti anello. */
+    fun circle(cx: Float, cy: Float, r: Float, strokeWidth: Float, color: Int)
+    fun rect(left: Float, top: Float, right: Float, bottom: Float, color: Int)
+    fun text(text: String, x: Float, y: Float, size: Float, color: Int, bold: Boolean, align: NavTextAlign)
+    fun textWidth(text: String, size: Float, bold: Boolean): Float
+}
