@@ -158,6 +158,11 @@ curl -s -H "Authorization: Bearer $T" -d '{"open":true}' http://127.0.0.1:5012/p
 curl -s -H "Authorization: Bearer $T" http://127.0.0.1:5012/phone/pair/pending
 ```
 
+Per aggiungere il link Companion solo alla pagina principale, impostare
+`COMPANION_HOST` nel file `.env` con il solo nome host del telecomando HTTPS.
+Il collegamento si apre nella stessa finestra. Senza questa variabile rimane nascosto.
+Le tre icone di azione non cambiano.
+
 ## Deploy su CT 100
 
 Il deploy e la configurazione Cloudflare li fa Marco, oppure vengono fatti solo dopo

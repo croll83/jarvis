@@ -19,6 +19,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import signal
 import sys
 import time
@@ -108,6 +109,7 @@ class Config:
     fcm_endpoint: str = "https://fcm.googleapis.com"
     show_token: str = ""  # vuoto: /svc spento e porta SVC_PORT non aperta
     svc_port: int = 5013
+    companion_host: str = ""
 
     def __post_init__(self) -> None:
         if not self.public_origin:
@@ -149,6 +151,9 @@ class Config:
             if target not in ("fid", "token"):
                 raise SystemExit("FCM_TARGET_FIELD deve essere fid o token")
             cfg.fcm_target_field = target
+        cfg.companion_host = (e.get("COMPANION_HOST") or "").strip().lower()
+        if cfg.companion_host and not re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+", cfg.companion_host):
+            raise SystemExit("COMPANION_HOST deve contenere solo il nome host")
         return cfg
 
 
@@ -197,7 +202,12 @@ class Remote:
         self.static = {}
         base = Path(self.cfg.web_dir)
         for path, (name, ctype) in STATIC_FILES.items():
-            self.static[path] = ((base / name).read_bytes(), ctype)
+            body = (base / name).read_bytes()
+            if path == "/" and self.cfg.companion_host:
+                link = (f'<a id="companion" href="https://{self.cfg.companion_host}/" '
+                        'rel="noreferrer">Companion</a>')
+                body = body.replace(b"<!-- companion -->", link.encode())
+            self.static[path] = (body, ctype)
 
     def enabled(self) -> bool:
         return self.cfg.remote_enabled and self.store.enabled and self.phone.remote_on
