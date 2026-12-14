@@ -69,9 +69,11 @@ sealed class HubLiveStart {
         /**
          * Primo frame verso l'hub; i campi opzionali vuoti non vengono mandati.
          * [command] != null: sovrascrive `offer_extra.command` col VAD del peer sul buffer del
-         * comando (19.12, D1). Con offer_extra assente e [command] null l'offer è quello di oggi.
+         * comando (19.12, D1). [via] non vuoto: `offer_extra.via` (da dove è partita la live,
+         * [LiveWake.VIA_TAP] e gli altri), deciso dal peer. Con offer_extra assente, [command] null
+         * e [via] null l'offer è quello di oggi.
          */
-        fun offerJson(command: Boolean? = null): String {
+        fun offerJson(command: Boolean? = null, via: String? = null): String {
             val o = JSONObject()
                 .put("type", "offer")
                 .put("call_id", callId)
@@ -88,10 +90,13 @@ sealed class HubLiveStart {
             if (caps.isNotEmpty()) o.put("caps", JSONArray(caps))
             geo?.let { o.put("geo", it.toJson()) }
             var extra = offerExtra?.let { runCatching { JSONObject(it) }.getOrNull() }
-            if (extra == null && (command != null || fromRequest)) extra = JSONObject()
+            val viaValue = via?.takeIf { it.isNotEmpty() }
+            if (extra == null && (command != null || fromRequest || viaValue != null)) extra = JSONObject()
             if (extra != null) {
                 if (fromRequest && !extra.has("origin")) extra.put("origin", origin)
                 if (command != null) extra.put("command", command)
+                // via è del peer: sovrascrive una copia arrivata dall'orchestrator
+                if (viaValue != null) extra.put("via", viaValue)
                 // device e video sono del peer: l'hub li ignora al primo livello se offer_extra li ha
                 // (service.py _device_keys), quindi una copia arrivata dall'orchestrator va tolta
                 if (device.isNotEmpty()) extra.remove("device")

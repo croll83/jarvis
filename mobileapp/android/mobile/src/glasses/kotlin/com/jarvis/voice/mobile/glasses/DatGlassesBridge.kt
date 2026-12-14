@@ -66,6 +66,8 @@ object DatGlassesBridge : GlassesBridge {
             if (e == Lifecycle.Event.ON_RESUME) {
                 claimServiceForApp(activity)
                 rearmIfNeeded(activity)
+                // Canale "Hey Meta" in attesa di riapertura: riapre adesso (0.6.7)
+                HeyMeta.onAppForeground()
             }
         })
         // Registrazione avviata da Meta AI o ritorno arrivato qui invece che in GlassesActivity;

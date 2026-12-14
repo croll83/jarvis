@@ -116,7 +116,11 @@ class VoiceLaunch internal constructor(
  * la chiusura ferma il coordinatore dell'SDK, e una risposta mandata dopo non arriverebbe più. Gli
  * errori di un solo messaggio lasciano il canale aperto. Selettore: AutoDeviceSelector(), lo
  * stesso della sessione con la lente (GlassesSession), quindi canale e sessione guardano lo
- * stesso paio di occhiali.
+ * stesso paio di occhiali. L'attesa della riapertura la tagliano anche gli occhiali che si
+ * ricollegano e l'app che torna in primo piano ([kick], 0.6.7).
+ *
+ * [diary] riceve stati, errori, riaperture e risposte per il diario remoto dell'app: solo nomi,
+ * numeri e le nostre frasi fisse per Meta AI.
  */
 object GlassesVoice {
     private const val TAG = "GlassesVoice"
@@ -148,6 +152,23 @@ object GlassesVoice {
     /** Invocazioni ricevute in questo processo (per le impostazioni). */
     val launches: StateFlow<Int> = _launches.asStateFlow()
 
+    /**
+     * Eventi per il diario remoto dell'app (tipo, campi), da qualunque thread. Mai testi di Meta
+     * AI: solo stati, nomi di errori, durate e le risposte che mandiamo noi.
+     */
+    @Volatile var diary: ((String, Map<String, Any?>) -> Unit)? = null
+
+    internal fun note(ev: String, vararg fields: Pair<String, Any?>) {
+        val d = diary ?: return
+        runCatching { d(ev, fields.toMap()) }.onFailure { Log.w(TAG, "diario: ${it.message}") }
+    }
+
+    private fun setState(s: VoiceChannelState) {
+        if (_state.value == s) return
+        _state.value = s
+        note("voice_channel", "state" to s)
+    }
+
     /** Segnale dell'errore che chiude il canale corrente e fa riaprire il ciclo. */
     private class Dropped(val initError: Boolean) : CancellationException("canale Hey Meta caduto")
 
@@ -164,6 +185,17 @@ object GlassesVoice {
      */
     fun start(onLaunch: (VoiceLaunch) -> Unit) {
         if (!started.compareAndSet(false, true)) return
+        // Occhiali ricollegati: il canale caduto intanto non aspetta il resto dell'attesa
+        scope.launch {
+            var was: Boolean? = null
+            GlassesSdk.devices
+                .map { d -> d.values.any { it.connected } }
+                .distinctUntilChanged()
+                .collect { now ->
+                    if (VoiceReopen.kickOnLink(was, now)) kick(KICK_GLASSES)
+                    was = now
+                }
+        }
         scope.launch {
             GlassesSdk.initialized.first { it }
             GlassesSdk.registration
@@ -171,7 +203,7 @@ object GlassesVoice {
                 .distinctUntilChanged()
                 .collectLatest { registered ->
                     if (!registered) {
-                        _state.value = VoiceChannelState.WAITING_REGISTRATION
+                        setState(VoiceChannelState.WAITING_REGISTRATION)
                         Log.i(TAG, "canale Hey Meta in attesa della registrazione in Meta AI")
                         return@collectLatest
                     }
@@ -181,13 +213,23 @@ object GlassesVoice {
     }
 
     /**
-     * Avvio a voce visto come intent: se il canale è in attesa di riapertura, si riapre subito
-     * (Meta AI aspetta la risposta proprio lì).
+     * Avvio a voce visto come intent ([KICK_INTENT]), occhiali ricollegati ([KICK_GLASSES]) o app
+     * tornata in primo piano ([KICK_FOREGROUND]): se il canale è in attesa di riapertura, si
+     * riapre subito (Meta AI aspetta la risposta proprio lì) e dall'attesa minima.
      */
-    fun kick() {
+    fun kick(reason: String = KICK_INTENT) {
         reopen.kick()
         kicks.trySend(Unit)
+        val st = _state.value
+        if (VoiceReopen.cutsWait(st)) {
+            Log.i(TAG, "canale Hey Meta: riapro subito ($reason)")
+            note("voice_kick", "reason" to reason, "state" to st)
+        }
     }
+
+    const val KICK_INTENT = "intent"
+    const val KICK_GLASSES = "glasses_connected"
+    const val KICK_FOREGROUND = "foreground"
 
     private fun onAnswered(v: VoiceLaunch) {
         lastAnswered = v
@@ -196,7 +238,7 @@ object GlassesVoice {
 
     private suspend fun runChannel(onLaunch: (VoiceLaunch) -> Unit) = coroutineScope {
         while (isActive) {
-            _state.value = VoiceChannelState.STARTING
+            setState(VoiceChannelState.STARTING)
             var initError = false
             var stream: VoiceInvocationsStream? = null
             try {
@@ -211,14 +253,16 @@ object GlassesVoice {
             } catch (e: Exception) {
                 // Un'eccezione imprevista non deve spegnere il canale per tutta la vita del processo
                 Log.w(TAG, "canale Hey Meta: eccezione ${e.javaClass.simpleName}: ${e.message}")
+                note("voice_error", "name" to "exception", "detail" to e.javaClass.simpleName)
             } finally {
                 stream?.let { runCatching { it.close() } }
                 // Un intent arrivato col canale sano non deve tagliare l'attesa della prossima caduta
                 while (kicks.tryReceive().isSuccess) Unit
             }
-            _state.value = VoiceChannelState.REOPENING
+            setState(VoiceChannelState.REOPENING)
             val wait = reopen.next(initError)
             Log.i(TAG, "canale Hey Meta: riapro tra $wait ms")
+            note("voice_reopen", "wait_ms" to wait, "init" to initError)
             // Un avvio a voce arrivato come intent taglia l'attesa
             withTimeoutOrNull(wait) { kicks.receive() }
         }
@@ -229,11 +273,11 @@ object GlassesVoice {
         launch {
             stream.state.collect { s ->
                 Log.i(TAG, "canale Hey Meta: $s")
-                _state.value = when (s) {
+                setState(when (s) {
                     SessionState.STARTING -> VoiceChannelState.STARTING
                     SessionState.STARTED -> VoiceChannelState.LISTENING
                     SessionState.STOPPED -> VoiceChannelState.NO_DEVICE
-                }
+                })
                 if (s == SessionState.STARTED) {
                     reopen.onListening()
                     _lastError.value = null
@@ -263,10 +307,13 @@ object GlassesVoice {
         stream.errors.collect { e ->
             Log.w(TAG, "canale Hey Meta: errore ${e.name}: ${e.description}")
             _lastError.value = GlassesErrors.voice(e.name)
+            note("voice_error", "name" to e.name, "reopens" to VoiceErrorPolicy.reopens(e.name),
+                "init" to VoiceErrorPolicy.isInitError(e.name), "pending" to pending.value)
             lastAnswered?.let { v ->
                 val since = SystemClock.elapsedRealtime() - v.answeredAt
                 if (VoiceErrorPolicy.answerLost(e.name, since)) {
                     Log.w(TAG, "invocazione #${v.seq}: risposta probabilmente NON consegnata a Meta AI (${e.name} dopo $since ms)")
+                    note("voice_answer_lost", "inv" to v.seq, "name" to e.name, "since_ms" to since)
                 }
             }
             if (!VoiceErrorPolicy.reopens(e.name)) {

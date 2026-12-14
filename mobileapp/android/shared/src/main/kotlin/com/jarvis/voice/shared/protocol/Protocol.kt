@@ -50,6 +50,16 @@ object LiveWake {
     const val ORIGIN_TAP = "tap"
     const val ORIGIN_WAKE = "wake"
 
+    /**
+     * Da dove è partita una live chiesta dal peer (campo `via` di live_start e di offer_extra,
+     * DIAGNOSI-066.md sezione 7): non tocca `origin`, che resta "tap". [VIA_HEY_META] = "Hey Meta,
+     * apri l'app Jarvis" (LaunchApp del DAT), [VIA_WEBAPP] = Web App "Jarvis Live" del telecomando,
+     * [VIA_TAP] = tutto il resto (tocco, notifica, tile, tasto di cattura, orologio).
+     */
+    const val VIA_TAP = "tap"
+    const val VIA_HEY_META = "hey_meta"
+    const val VIA_WEBAPP = "webapp"
+
     /** Origini con l'accept tardivo dell'hub e il ripiego classico in locale. */
     fun isRequestOrigin(origin: String?): Boolean = origin == ORIGIN_TAP || origin == ORIGIN_WAKE
 

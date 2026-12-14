@@ -85,16 +85,86 @@ class RouteGuardTest {
         assertEquals(Action.NONE, d.action)
     }
 
-    @Test fun oneSecondOfDigitalZeros_isBlocked() {
+    @Test fun threeSecondsOfDigitalZeros_isBlocked_byZeros() {
         val g = sco().settled()
+        assertEquals(150, RouteGuard.ZERO_RUN_FRAMES)   // 3 s di frame da 20 ms (0.6.6: 1 s)
         repeat(RouteGuard.ZERO_RUN_FRAMES - 1) { g.onFrame(allZero = true) }
         assertEquals(Health.OK, g.evaluate(snap()).health)
         g.onFrame(allZero = true)
         assertTrue(g.zerosBlocked)
-        assertEquals(Health.BLOCKED, g.evaluate(snap()).health)
+        val d = g.evaluate(snap())
+        assertEquals(Health.BLOCKED, d.health)
+        assertEquals(RouteGuard.Cause.ZEROS, d.cause)
+        assertFalse(d.modelPlaying)
         // Torna l'audio vero
         g.onFrame(allZero = false)
         assertEquals(Health.OK, g.evaluate(snap()).health)
+    }
+
+    // ── 0.6.7: zeri dell'AEC mentre parla il modello (DIAGNOSI-066.md, sezione 4) ──
+
+    @Test fun zerosWhileModelSpeaks_areOk() {
+        val g = sco().settled()
+        // Gemini parla per 10 s: l'AEC consegna solo zeri, nessun allarme
+        repeat(500) {
+            g.notePlayback()
+            assertTrue(g.playbackRecent())
+            g.onFrame(allZero = true, playbackRecent = g.playbackRecent())
+            now += 20
+        }
+        assertFalse(g.zerosBlocked)
+        val d = g.evaluate(snap())
+        assertEquals(Health.OK, d.health)
+        assertTrue(d.modelPlaying)
+        assertTrue(d.forwardMic)
+    }
+
+    @Test fun zerosPastThreshold_afterModelVoicePlusMargin_areBlocked() {
+        val g = sco().settled()
+        g.notePlayback()
+        // Coda dell'AudioTrack e dell'AEC: entro il margine gli zeri non contano
+        repeat((RouteGuard.PLAYBACK_MARGIN_MS / 20).toInt()) {
+            g.onFrame(allZero = true, playbackRecent = g.playbackRecent())
+            now += 20
+        }
+        assertFalse(g.playbackRecent())
+        assertFalse(g.zerosBlocked)
+        // Dopo il margine si contano da capo: un frame meno della soglia non basta
+        repeat(RouteGuard.ZERO_RUN_FRAMES - 1) {
+            g.onFrame(allZero = true, playbackRecent = g.playbackRecent())
+            now += 20
+        }
+        assertEquals(Health.OK, g.evaluate(snap()).health)
+        g.onFrame(allZero = true, playbackRecent = g.playbackRecent())
+        val d = g.evaluate(snap())
+        assertEquals(Health.BLOCKED, d.health)
+        assertEquals(RouteGuard.Cause.ZEROS, d.cause)
+        assertFalse(d.modelPlaying)
+    }
+
+    @Test fun modelVoice_resetsARunOfZeros() {
+        val g = sco().settled()
+        repeat(RouteGuard.ZERO_RUN_FRAMES - 1) { g.onFrame(allZero = true) }
+        g.onFrame(allZero = true, playbackRecent = true)
+        repeat(RouteGuard.ZERO_RUN_FRAMES - 1) { g.onFrame(allZero = true) }
+        assertEquals(Health.OK, g.evaluate(snap()).health)
+    }
+
+    @Test fun clientSilenced_whileModelSpeaks_isBlockedAtOnce() {
+        val g = sco().settled()
+        g.notePlayback()
+        g.onFrame(allZero = true, playbackRecent = g.playbackRecent())
+        val d = g.evaluate(snap(silenced = true))
+        assertEquals(Health.BLOCKED, d.health)
+        assertEquals(RouteGuard.Cause.SILENCED, d.cause)
+        assertTrue(d.modelPlaying)
+    }
+
+    @Test fun alertDelay_onlyForZeros() {
+        assertEquals(0L, RouteGuard.alertDelayMs(RouteGuard.Cause.SILENCED))
+        assertEquals(0L, RouteGuard.alertDelayMs(null))
+        assertEquals(RouteGuard.BLOCKED_ALERT_DELAY_MS, RouteGuard.alertDelayMs(RouteGuard.Cause.ZEROS))
+        assertTrue(RouteGuard.BLOCKED_ALERT_DELAY_MS in 2_000L..3_000L)
     }
 
     @Test fun captureOnPhoneMic_withScoWanted_sendsSilence_thenReapplies() {

@@ -8,6 +8,7 @@ import com.jarvis.voice.shared.hub.HubIpc
 import com.jarvis.voice.shared.hub.HubLiveStart
 import com.jarvis.voice.shared.hub.LiveGeo
 import com.jarvis.voice.shared.protocol.EndReason
+import com.jarvis.voice.shared.protocol.LiveWake
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
@@ -213,6 +214,8 @@ class JarvisControllerLiveTapTest {
         c.onTap()
         val ls = orch.next("live_start")
         assertEquals("tap", ls.getString("trigger"))
+        // Origine della live per i log (DIAGNOSI-066.md, 7): il tap del telefono è "tap"
+        assertEquals("tap", ls.getString("via"))
         val req = ls.getString("req_id")
         assertTrue(req.isNotEmpty() && req.length <= 64)
         awaitCall("capture")
@@ -564,16 +567,20 @@ class JarvisControllerLiveTapTest {
         c.liveDevice = HubLiveStart.DEVICE_GLASSES
         c.liveVadOverride = HubLiveStart.SPEAKER_NEAR_MIC_VAD
         c.liveVideo = { true }
-        c.requestLive()
+        c.requestLive(LiveWake.VIA_HEY_META)
         orch.next("hello")
         val ls = orch.next("live_start")
         assertEquals("tap", ls.getString("trigger"))
+        // "Hey Meta": via dedicato, origin resta tap
+        assertEquals("hey_meta", ls.getString("via"))
         val req = ls.getString("req_id")
         awaitCall("capture")
         repeat(25) { c.feedMicFrame(voice()) }
         orch.send(hubStart(req))
         val hub = acceptHub()
         val offer = hub.json()
+        assertEquals("hey_meta", offer.getJSONObject("offer_extra").getString("via"))
+        assertEquals("tap", offer.getJSONObject("offer_extra").getString("origin"))
         assertEquals("glasses", offer.getString("device"))
         assertEquals("START_SENSITIVITY_LOW", offer.getJSONObject("vad").getString("startOfSpeechSensitivity"))
         assertTrue(offer.getBoolean("video"))

@@ -181,4 +181,30 @@ class RemoteApiTest {
         assertEquals("not_worn", b.getString("reason"))
         assertTrue(!b.has("result"))
     }
+
+    @Test fun `diario in POST con il Bearer, esiti distinti`() {
+        server.enqueue(json("""{"ok":true,"n":1,"last_seq":1}"""))
+        server.enqueue(json("""{"err":"auth"}""", code = 401))
+        server.enqueue(json("""{"err":"rate","retry_s":42}""", code = 429))
+        server.enqueue(json("""{"err":"bad_request","why":"forbidden_key"}""", code = 400))
+        server.enqueue(json("""{"err":"not_found"}""", code = 404))
+        server.enqueue(json("""{"err":"too_large"}""", code = 413))
+        server.enqueue(json("{}", code = 503))
+        val body = """{"v":1,"app":"0.6.7-glasses","events":[{"t":1797269429772,"seq":1,"k":"app","d":{}}]}"""
+        assertEquals(RemoteApi.DiaryPost.Ok, api.diary(body))
+        val req = server.takeRequest()
+        assertEquals("POST", req.method)
+        assertEquals("/phone/diary", req.path)
+        assertEquals("Bearer tok123", req.getHeader("Authorization"))
+        assertTrue(req.getHeader("Content-Type")!!.startsWith("application/json"))
+        assertEquals(body, req.body.readUtf8())
+        assertEquals(RemoteApi.DiaryPost.Unauthorized, api.diary(body))
+        assertEquals(RemoteApi.DiaryPost.Later(42), api.diary(body))
+        assertEquals(RemoteApi.DiaryPost.Rejected(400), api.diary(body))
+        assertEquals(RemoteApi.DiaryPost.Rejected(404), api.diary(body))
+        assertEquals(RemoteApi.DiaryPost.Rejected(413), api.diary(body))
+        assertEquals(RemoteApi.DiaryPost.Failed("HTTP 503"), api.diary(body))
+        token = ""
+        assertTrue(api.diary(body) is RemoteApi.DiaryPost.Failed)
+    }
 }

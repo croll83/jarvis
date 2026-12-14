@@ -10,7 +10,6 @@ import com.jarvis.voice.shared.audio.LiveAudio
 import com.jarvis.voice.shared.audio.LiveAudioRouting
 import com.jarvis.voice.shared.audio.MicRecorder
 import com.jarvis.voice.shared.audio.PlaybackPump
-import com.jarvis.voice.shared.audio.RouteGuard
 import com.jarvis.voice.shared.audio.TtsPlayer
 
 /**
@@ -26,7 +25,9 @@ class LocalLiveAudio(
      * Stato della rotta sorvegliata (solo rotte degli occhiali, vedi [LiveAudioRouting]); con
      * [LiveAudioRouting.Route.DEFAULT] non arriva mai niente.
      */
-    private val onRouteHealth: (RouteGuard.Health) -> Unit = {},
+    private val onRouteHealth: (LiveAudioRouting.HealthChange) -> Unit = {},
+    /** Modo audio e dispositivo di comunicazione all'ingresso della live (diario degli occhiali). */
+    private val onRouteEnter: (LiveAudioRouting.EnterInfo) -> Unit = {},
     private val onMicFrame: (ByteArray) -> Unit,
 ) : LiveAudioPort {
 
@@ -71,7 +72,9 @@ class LocalLiveAudio(
         // modo comms e mic ci sono già: si aggiunge solo il player.
         val r = routing ?: newRouting().also { it.enter() }
         val p = TtsPlayer(LiveAudio.MODEL_SAMPLE_RATE, live = true).also { it.start() }
-        val q = PlaybackPump(LiveAudio.MODEL_SAMPLE_RATE, sink = { p.write(it) }, onLevel = onPlaybackLevel)
+        // Ogni pezzo scritto sull'AudioTrack dice alla rotta che il modello suona: gli zeri del
+        // microfono intanto sono l'AEC, non un muto di Android (DIAGNOSI-066.md sezione 4)
+        val q = PlaybackPump(LiveAudio.MODEL_SAMPLE_RATE, sink = { p.write(it); r.notePlayback() }, onLevel = onPlaybackLevel)
             .also { it.start() }
         val m = captured ?: MicRecorder(live = true)
         if (captured == null && !startMic(r, m)) {
@@ -87,7 +90,7 @@ class LocalLiveAudio(
         true
     }
 
-    private fun newRouting() = LiveAudioRouting(context, route(), onRouteHealth)
+    private fun newRouting() = LiveAudioRouting(context, route(), onRouteHealth, onRouteEnter)
 
     /**
      * Registrazione subito dopo il modo comms e viva per tutta la live (fase 0, T3): sull'ingresso

@@ -227,7 +227,8 @@ class JarvisController(
      * [Phase.HUB] = handshake con l'hub, fino all'accept. Il buffer del comando cresce dal tap
      * all'accept. Transizioni sotto hubLock.
      */
-    private class LivePending(val reqId: String, val t0: Long) {
+    /** [via]: da dove è partita (`via` di live_start e di offer_extra, [LiveWake.VIA_TAP] e gli altri). */
+    private class LivePending(val reqId: String, val t0: Long, val via: String) {
         @Volatile var phase = Phase.ORCH
         val buffer = CommandBuffer()
         @Volatile var captured = false
@@ -282,11 +283,13 @@ class JarvisController(
      * Come [onTap], ma a riposo chiede SEMPRE la sessione live (live_start), anche senza il flag
      * live_on_wake in cache: ingresso esplicito "Live" (occhiali). Decide l'orchestrator:
      * live_declined porta subito al turno classico, dove "avvia una sessione live" funziona come
-     * oggi. Senza lato audio live o con l'interruttore dell'app spento è un tap normale.
+     * oggi. Senza lato audio live o con l'interruttore dell'app spento è un tap normale. [via] =
+     * da dove è partita ([LiveWake.VIA_HEY_META], [LiveWake.VIA_WEBAPP], [LiveWake.VIA_TAP]): va
+     * nel live_start e in offer_extra, solo per i log di orchestrator e hub.
      */
-    fun requestLive() {
+    fun requestLive(via: String = LiveWake.VIA_TAP) {
         touch()
-        scope.launch { tap(TapIntent.LIVE) }
+        scope.launch { tap(TapIntent.LIVE, via) }
     }
 
     /**
@@ -306,7 +309,7 @@ class JarvisController(
      */
     private enum class TapIntent { AUTO, CLASSIC, LIVE, ACTIVE_ONLY }
 
-    private suspend fun tap(intent: TapIntent) {
+    private suspend fun tap(intent: TapIntent, via: String = LiveWake.VIA_TAP) {
         // Tap mentre la sessione live chiesta col tap si sta aprendo: l'utente rinuncia.
         pending?.let { abortPending(it, "tap"); return }
         // In sessione hub il tap (telefono o watch) chiude la sessione.
@@ -315,7 +318,7 @@ class JarvisController(
             // tap su errore = ritenta
             HeadState.IDLE, HeadState.ERROR -> when {
                 intent == TapIntent.ACTIVE_ONLY -> Log.i(tag, "tap a riposo (turno già finito): niente")
-                wantsLiveOnTap(intent) -> startLiveRequest()
+                wantsLiveOnTap(intent) -> startLiveRequest(via)
                 else -> startTurn()
             }
             HeadState.LISTENING -> flush()          // secondo tap
@@ -684,7 +687,7 @@ class JarvisController(
         // Tap: offer_extra.command dal VAD sul buffer, deciso dopo la connect (il buffer cresce
         // ancora) e al più tardi a [commandWindowMs] dal tap; appena c'è parlato si parte.
         val offer: () -> String = if (p != null) {
-            { videoFor().offerJson(command = decideCommand(p)) }
+            { videoFor().offerJson(command = decideCommand(p), via = p.via) }
         } else {
             { videoFor().offerJson() }
         }
@@ -994,10 +997,10 @@ class JarvisController(
         config.cacheLiveOnWake(id, enabled)
     }
 
-    private suspend fun startLiveRequest() {
+    private suspend fun startLiveRequest(via: String) {
         ensureConnected()
         if (ws == null) return   // connessione fallita: ensureConnected ha già segnalato
-        val p = LivePending(newReqId(), System.currentTimeMillis())
+        val p = LivePending(newReqId(), System.currentTimeMillis(), via)
         synchronized(hubLock) { pending = p }
         onLiveRequest?.invoke()
         // Mic della modalità live subito (watch: PATH_LIVE start, mai il mic di oggi): il comando
@@ -1009,13 +1012,14 @@ class JarvisController(
         setState(if (relayMode) HeadState.CONNECTING else HeadState.LISTENING)
         val sent = ws?.send(
             JSONObject().put("type", MsgType.LIVE_START).put("req_id", p.reqId).put("trigger", LiveWake.TRIGGER_TAP)
+                .put("via", p.via)
                 .toString()
         ) == true
         if (!sent) {
             if (takePending(p)) { releaseCapture(p); fallbackToClassic("live_start non inviato") }
             return
         }
-        Log.i(tag, "live_start req ${p.reqId} (tap)")
+        Log.i(tag, "live_start req ${p.reqId} (tap, via ${p.via})")
         p.timer = scope.launch {
             delay(liveAnswerTimeoutMs)
             // Fase ricontrollata sotto hubLock (takePending): un live_session_start arrivato tra il
