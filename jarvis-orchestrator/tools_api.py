@@ -538,7 +538,8 @@ def _resolve_user_ref(user_ref: str):
     ref = (user_ref or "").strip()
     if not ref:
         return None
-    if ref.isdigit():
+    # isdecimal e non isdigit: "²".isdigit() e' vero ma int("²") solleva (revisione 14/12)
+    if ref.isascii() and ref.isdecimal():
         return get_user_by_id(int(ref))
     return get_user_by_name(ref)
 
@@ -565,7 +566,12 @@ async def tool_get_user_context(
     (before 14/12/2026 a name silently fell back to DEFAULT_LOCATION_ID, see tests).
     location_id is the last known home (source/updated_at say where it comes from), not GPS.
     """
-    user = _resolve_user_ref(user_id)
+    try:
+        user = _resolve_user_ref(user_id)
+    except Exception as e:
+        # DB non leggibile: errore esplicito, non una risposta vuota che sembra "nessun utente"
+        logger.error(f"user_context: risoluzione di '{user_id}' fallita: {e}")
+        raise HTTPException(status_code=503, detail="Database utenti non disponibile, riprova.")
     if user is None:
         raise HTTPException(
             status_code=404,

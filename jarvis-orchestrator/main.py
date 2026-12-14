@@ -2157,9 +2157,12 @@ async def handle_live_start(device_id: str, msg: dict) -> None:
         if device_id in _live_sessions:
             await decline("busy")
             return
-        if strong and speaker_id is not None:
-            # Solo identita' forzata o match con soglia e distacco: un match sbagliato
-            # sposterebbe in un'altra casa i comandi del telefono di quella persona.
+        if strong and speaker_id is not None and not forced:
+            # Solo match con soglia e distacco: un match sbagliato sposterebbe in un'altra casa
+            # i comandi del telefono di quella persona. Non un device personale (identita'
+            # forzata: telefono, watch, occhiali): la sua casa E' quella dell'utente
+            # (_voice_device_location), riscriverla rinfrescherebbe solo updated_at e
+            # user_context la presenterebbe come appena confermata a voce (revisione 14/12).
             set_user_location(speaker_id, location, "voice")
 
         use_internal = bool(cfg.get("use_internal_speaker", False))
@@ -4577,8 +4580,10 @@ async def _process_ws_audio_turn(device_id: str, audio_bytes: bytes):
             **speaker_ctx,
         }
 
-        # Aggiorna user location
-        if speaker_ctx.get("speaker_id"):
+        # Aggiorna user location, solo da un device fisso: per un device personale la casa
+        # e' gia' quella dell'utente (_voice_device_location), riscriverla ne rinfrescherebbe
+        # solo updated_at (revisione 14/12)
+        if speaker_ctx.get("speaker_id") and not _forced_uid:
             set_user_location(speaker_ctx["speaker_id"], location, "voice")
 
         # ── LIVE SESSION ACTIVATION CHECK (fast-path keyword) ────────────
