@@ -189,6 +189,15 @@ object GlassesControls {
  */
 class SelectClassifier(private val windowMs: Long = DOUBLE_WINDOW_MS) {
 
+    /**
+     * Card di conferma sulla lente: finestra del doppio tocco allargata a [CONFIRM_WINDOW_MS]. Lì
+     * il tocco singolo conferma (apre il cancello) e il doppio annulla: un doppio tocco lento non
+     * deve diventare un "sì" seguito da un tocco in più. Lo imposta chi mostra la conferma.
+     */
+    @Volatile var wide = false
+
+    private val window: Long get() = if (wide) maxOf(windowMs, CONFIRM_WINDOW_MS) else windowMs
+
     sealed class Result {
         /** Tocco singolo da eseguire subito (band, tasto della card). */
         object Single : Result()
@@ -208,14 +217,15 @@ class SelectClassifier(private val windowMs: Long = DOUBLE_WINDOW_MS) {
     private var nextToken = 1L
 
     /** Attesa sul telefono prima di dare per singolo un tocco del touchpad (finestra più margine di trasporto). */
-    val pendingDelayMs: Long get() = windowMs + TRANSPORT_MARGIN_MS
+    val pendingDelayMs: Long get() = window + TRANSPORT_MARGIN_MS
 
     fun onSelect(source: String, glassesTs: Long): Result {
         // Un tocco del touchpad in attesa resta: scade da solo e parte dopo il pinch (due gesti, due azioni)
         if (source != TOUCHPAD) return Result.Single
-        lastDoubleTs?.let { if (glassesTs - it in 0..windowMs) return Result.Ignored }
+        val w = window
+        lastDoubleTs?.let { if (glassesTs - it in 0..w) return Result.Ignored }
         val last = lastToken
-        if (last != null && last in waiting && glassesTs - lastTs in 0..windowMs) {
+        if (last != null && last in waiting && glassesTs - lastTs in 0..w) {
             waiting.remove(last)
             lastToken = null
             lastDoubleTs = glassesTs
@@ -242,6 +252,8 @@ class SelectClassifier(private val windowMs: Long = DOUBLE_WINDOW_MS) {
     companion object {
         /** Finestra del doppio tap sull'orologio degli occhiali (misurati 211-276 ms). */
         const val DOUBLE_WINDOW_MS = 380L
+        /** Finestra del doppio tap con una conferma sulla lente ([wide]). */
+        const val CONFIRM_WINDOW_MS = 600L
         /** Margine per il secondo Select in viaggio verso il telefono. */
         const val TRANSPORT_MARGIN_MS = 150L
         const val TOUCHPAD = "CAPTOUCH"

@@ -145,7 +145,9 @@ object DatGlassesBridge : GlassesBridge {
         return intArrayOf(mic or dev or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION) + base
     }
 
-    override fun onForegroundType(context: Context, type: Int) = PhoneGeo.onForegroundType(type)
+    override fun onForegroundType(context: Context, type: Int) = PhoneGeo.onForegroundType(context, type)
+
+    override fun locationUpgradeWanted(context: Context): Boolean = PhoneGeo.fgsUpgradeWanted(context)
 
     override fun onLensShow(service: LifecycleService, intent: Intent) = RemoteControl.onLensShowIntent(service, intent)
 

@@ -67,7 +67,7 @@ fun PhoneLocationCard(resumeTick: Int, withSwitch: Boolean) {
             add(
                 if (fgsLocation) "Servizio di Jarvis con la posizione: funziona anche a telefono bloccato."
                 else "Il servizio di Jarvis non ha ancora la posizione: la prende alla prossima apertura dell'app " +
-                    "(fino ad allora solo con lo schermo acceso)."
+                    "(fino ad allora la posizione si legge solo con l'app aperta)."
             )
         }
     }.joinToString("\n")

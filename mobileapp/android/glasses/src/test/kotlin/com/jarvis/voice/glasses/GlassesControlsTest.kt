@@ -125,6 +125,25 @@ class GlassesControlsTest {
         assertTrue(c.onSelect("CAPTOUCH", 6_000) is SelectClassifier.Result.Pending)
     }
 
+    @Test fun selectClassifier_wideWindowWithAConfirm_slowDoubleIsStillNo() {
+        val c = SelectClassifier()
+        c.wide = true
+        val slow = SelectClassifier.DOUBLE_WINDOW_MS + 150  // 530 ms: fuori dalla finestra normale
+        val a = c.onSelect("CAPTOUCH", 1_000) as SelectClassifier.Result.Pending
+        assertEquals(SelectClassifier.Result.Double, c.onSelect("CAPTOUCH", 1_000 + slow))
+        assertFalse(c.expire(a.token))
+        assertEquals(SelectClassifier.CONFIRM_WINDOW_MS + SelectClassifier.TRANSPORT_MARGIN_MS, c.pendingDelayMs)
+        // oltre la finestra larga: due singoli
+        val b = c.onSelect("CAPTOUCH", 5_000) as SelectClassifier.Result.Pending
+        assertTrue(c.onSelect("CAPTOUCH", 5_000 + SelectClassifier.CONFIRM_WINDOW_MS + 1) is SelectClassifier.Result.Pending)
+        assertTrue(c.expire(b.token))
+        // conferma chiusa: finestra normale
+        c.wide = false
+        val d = c.onSelect("CAPTOUCH", 9_000) as SelectClassifier.Result.Pending
+        assertTrue(c.onSelect("CAPTOUCH", 9_000 + slow) is SelectClassifier.Result.Pending)
+        assertTrue(c.expire(d.token))
+    }
+
     @Test fun inputsErrors_inItalian() {
         assertTrue(GlassesErrors.inputs("PERMISSION_DENIED").contains("Developer Mode"))
         assertTrue(GlassesErrors.inputs("ACTIVATION_TIMEOUT").contains("10 secondi"))

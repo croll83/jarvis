@@ -191,12 +191,21 @@ object GlassesLink {
 
     /**
      * Conferma a tocco in corso (C3): id del Pending dell'hub, testo, scadenza, fuoco (iniziale su
-     * Conferma: un pinch conferma), arrivo della richiesta ([ConfirmFocus.tooEarly]).
+     * Conferma: un pinch conferma), arrivo della richiesta, comparsa sulla lente ([shownAt], 0 =
+     * non è sulla lente: [ConfirmFocus.tooEarly] si conta da lì).
      */
     private class Confirm(val id: String, val text: String, val until: Long, val at: Long) {
         @Volatile var focus = ConfirmFocus.INITIAL
+        @Volatile var shownAt = 0L
     }
     @Volatile private var confirm: Confirm? = null
+    /**
+     * Id della conferma che è DAVVERO sulla lente adesso (ultima card mandata da [driveLens], sessione
+     * READY), altrimenti null: un avviso davanti, lente in apertura o spenta, sessione fallita.
+     */
+    @Volatile private var lensConfirmId: String? = null
+    /** Ultima risposta a una conferma con un gesto: un tocco singolo subito dopo è l'eco di quel gesto. */
+    @Volatile private var confirmAnsweredAt = 0L
 
     /** Attese di "card mostrata davvero" per tag (risposta allo strumento, ack di D). */
     private val shownWaiters = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
@@ -428,6 +437,7 @@ object GlassesLink {
         c.toolHandler = null
         c.confirmHandler = null
         confirm = null
+        taps.wide = false
         clearContent("service fermato")
         _healthWarning.value = null
         camera.stop()
@@ -609,6 +619,13 @@ object GlassesLink {
     /** [source] = InputSource del gesto (CAPTOUCH, NEURAL_BAND), null = tasto della card. */
     private fun runTap(tap: GlassesControls.Tap, what: String, source: String?) {
         if (tapOnOverlay(tap, what, source)) return
+        // Eco del gesto che ha appena risposto a una conferma (il pinch della band che arriva anche
+        // come onClick, o il secondo tocco di un doppio lento): non deve spegnere il microfono
+        val sinceAnswer = SystemClock.elapsedRealtime() - confirmAnsweredAt
+        if (tap == GlassesControls.Tap.SINGLE && sinceAnswer in 0 until ConfirmFocus.ECHO_MS) {
+            Log.i(TAG, "$what $sinceAnswer ms dopo la risposta alla conferma: ignorato")
+            return
+        }
         val c = controller
         val action = GlassesControls.decideTap(tap, c.liveHub.value, c.state.value)
         Log.i(TAG, "$what: $action")
@@ -924,6 +941,7 @@ object GlassesLink {
                         appMuted.value = false
                         camera.stop()
                         confirm = null
+                        taps.wide = false
                         if (content?.fromTool == true) clearContent("fine della live")
                         health.reset().forEach { applyHealth("fine della live", it) }
                         lastVideo = null
@@ -1187,6 +1205,7 @@ object GlassesLink {
             val now = SystemClock.elapsedRealtime()
             val until = now + ttlS * 1_000L
             confirm = Confirm(id, text, until, now)
+            taps.wide = true
             Log.i(TAG, "conferma $id sulla lente per $ttlS s")
             lensKick.trySend(Unit)
             scope.launch {
@@ -1194,6 +1213,7 @@ object GlassesLink {
                 if (confirm?.id == id && confirm?.until == until) {
                     Log.i(TAG, "conferma $id scaduta sulla lente")
                     confirm = null
+                    taps.wide = false
                     lensKick.trySend(Unit)
                 }
             }
@@ -1203,6 +1223,7 @@ object GlassesLink {
             if (confirm?.id != id) return
             Log.i(TAG, "conferma $id chiusa dall'hub: $outcome")
             confirm = null
+            taps.wide = false
             lensKick.trySend(Unit)
         }
     }
@@ -1216,7 +1237,11 @@ object GlassesLink {
             showAlert("Non inviato", "Rispondi a voce: sì o no.", NOT_SENT_ALERT_MS)
             return
         }
-        if (confirm === c) confirm = null
+        if (confirm === c) {
+            confirm = null
+            taps.wide = false
+        }
+        confirmAnsweredAt = SystemClock.elapsedRealtime()
         lensKick.trySend(Unit)
         showNotice(if (yes) "Confermato" else "Annullato")
     }
@@ -1268,11 +1293,18 @@ object GlassesLink {
         val now = SystemClock.elapsedRealtime()
         confirm?.let { c ->
             if (now < c.until) {
-                // Un solo gesto conferma: un tocco singolo arrivato prima che la card sia sulla
-                // lente era per quella di prima, non vale (il doppio tocco, cioè "no", vale sempre)
-                if (tap != GlassesControls.Tap.DOUBLE && ConfirmFocus.tooEarly(now - c.at)) {
-                    Log.i(TAG, "$what sulla conferma ${c.id} troppo presto (${now - c.at} ms), ignorato")
-                    return true
+                // Un solo gesto conferma, ma solo sulla card che Marco vede: non con un avviso davanti,
+                // con la lente in apertura, spenta o fallita, né nei primi ARM_MS dalla comparsa (era
+                // un gesto per la card di prima). Il doppio tocco, cioè "no", vale sempre; il sì a
+                // voce resta.
+                if (tap != GlassesControls.Tap.DOUBLE) {
+                    val onLens = lensConfirmId == c.id && alert?.let { now < it.second } != true &&
+                        session.status.value == GlassesSession.Status.READY
+                    if (!ConfirmFocus.acceptsSingleTap(onLens, c.shownAt, now)) {
+                        Log.i(TAG, "$what sulla conferma ${c.id} ignorato: " +
+                            if (onLens) "troppo presto (${now - c.shownAt} ms dalla comparsa)" else "la card non è sulla lente")
+                        return true
+                    }
                 }
                 val yes = if (tap == GlassesControls.Tap.DOUBLE) ConfirmFocus.onDoubleTap() else ConfirmFocus.onSelect(c.focus)
                 Log.i(TAG, "$what sulla conferma ${c.id}")
@@ -1305,9 +1337,13 @@ object GlassesLink {
             offTimer?.cancel()
             if (lensTest) continue
             var card = currentCard()
-            if (s.status.value != GlassesSession.Status.READY) shown = null
+            if (s.status.value != GlassesSession.Status.READY) {
+                shown = null
+                lensConfirmId = null
+            }
             if (card == null) {
                 shown = null
+                lensConfirmId = null
                 lensOff(s)
                 continue
             }
@@ -1332,6 +1368,7 @@ object GlassesLink {
                 card = currentCard()
                 if (card == null) {
                     shown = null
+                    lensConfirmId = null
                     lensOff(s)
                     continue
                 }
@@ -1345,9 +1382,13 @@ object GlassesLink {
                     continuation = LensEmphasis.isContinuation(shown, card))
                 noveltyPending = false
                 userScroll = false
-                if (flash && s.show(LensStatus.blank(card))) delay(LensEmphasis.FLASH_MS)
+                if (flash && s.show(LensStatus.blank(card))) {
+                    lensConfirmId = null  // fotogramma vuoto: la domanda non si legge
+                    delay(LensEmphasis.FLASH_MS)
+                }
                 if (s.show(card)) {
                     shown = card
+                    markConfirmShown(card)
                     if (card.kind != LensCard.Kind.STATUS && card.tag.isNotEmpty()) shownWaiters.remove(card.tag)?.complete(true)
                 }
                 delay(MIN_SEND_INTERVAL_MS)
@@ -1358,6 +1399,24 @@ object GlassesLink {
                     lensKick.trySend(Unit)
                 }
             }
+        }
+    }
+
+    /**
+     * Ultima card mandata alla lente: se è la conferma in corso, da adesso un gesto la può
+     * confermare (dopo [ConfirmFocus.ARM_MS]); la comparsa si conta una volta sola, non a ogni
+     * cambio di fuoco. Qualsiasi altra card la toglie dalla vista.
+     */
+    private fun markConfirmShown(card: LensCard) {
+        val c = confirm
+        if (card.kind == LensCard.Kind.CONFIRM && c != null && card.tag == c.id) {
+            if (lensConfirmId != c.id) {
+                c.shownAt = SystemClock.elapsedRealtime()
+                Log.i(TAG, "conferma ${c.id} sulla lente dopo ${c.shownAt - c.at} ms")
+            }
+            lensConfirmId = c.id
+        } else {
+            lensConfirmId = null
         }
     }
 

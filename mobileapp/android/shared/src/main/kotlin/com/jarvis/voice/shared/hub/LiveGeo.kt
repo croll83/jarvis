@@ -28,6 +28,9 @@ data class LiveGeo(val lat: Double, val lon: Double, val accM: Double?, val ageS
     /** Quel che un log può dire: mai le coordinate. */
     fun logFields(): String = "has_geo=true acc_m=${accM?.roundToInt() ?: "-"} age_s=$ageS"
 
+    /** Anche un `"$geo"` in un log futuro non stampa le coordinate (data class: sarebbero lì). */
+    override fun toString(): String = "LiveGeo(${logFields()})"
+
     companion object {
         /** Spostamento oltre cui un `geo` nuovo parte subito nella live. */
         const val MIN_MOVE_M = 300.0

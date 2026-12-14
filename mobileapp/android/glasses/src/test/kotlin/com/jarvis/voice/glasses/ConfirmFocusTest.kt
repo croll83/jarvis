@@ -37,6 +37,18 @@ class ConfirmFocusTest {
         assertFalse(ConfirmFocus.tooEarly(-1))
     }
 
+    @Test fun confirm_singleTapOnlyOnTheCardOnTheLens() {
+        val shown = 10_000L
+        // card sulla lente da almeno ARM_MS: il pinch conferma
+        assertTrue(ConfirmFocus.acceptsSingleTap(true, shown, shown + ConfirmFocus.ARM_MS))
+        // appena comparsa: era un gesto per la card di prima
+        assertFalse(ConfirmFocus.acceptsSingleTap(true, shown, shown + 100))
+        // mai comparsa (lente in apertura, spenta, sessione fallita)
+        assertFalse(ConfirmFocus.acceptsSingleTap(true, 0L, 60_000))
+        // non è l'ultima card mandata, o c'è un avviso davanti: anche dopo molto tempo, no
+        assertFalse(ConfirmFocus.acceptsSingleTap(false, shown, shown + 60_000))
+    }
+
     @Test fun source_ofTheGesture() {
         assertEquals("lens_click", ConfirmFocus.sourceOf(null))
         assertEquals("neural_band", ConfirmFocus.sourceOf("NEURAL_BAND"))
