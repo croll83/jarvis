@@ -1,0 +1,120 @@
+package com.jarvis.voice.mobile.glasses.nav
+
+import kotlinx.coroutines.runBlocking
+import okhttp3.OkHttpClient
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+
+/** Preferiti e ricerca Places (New) via REST ([NavDestinations]). */
+class NavDestinationsTest {
+
+    private lateinit var server: MockWebServer
+    private val client = OkHttpClient()
+
+    @Before
+    fun setUp() {
+        server = MockWebServer().also { it.start() }
+    }
+
+    @After
+    fun tearDown() {
+        server.shutdown()
+    }
+
+    private val favs = listOf(
+        NavFavorite("Casa", GeoPoint(45.1, 9.1), aliases = listOf("a casa mia")),
+        NavFavorite("Ufficio", GeoPoint(45.2, 9.2), aliases = listOf("lavoro")),
+        NavFavorite("Casa al mare", GeoPoint(41.0, 14.0)),
+    )
+
+    @Test
+    fun preferitiInJsonAndataERitorno() {
+        val back = NavDestinations.parseFavorites(NavDestinations.favoritesToJson(favs))
+        assertEquals(favs, back)
+        assertTrue(NavDestinations.parseFavorites("").isEmpty())
+        assertTrue(NavDestinations.parseFavorites("non json").isEmpty())
+        // Voci senza nome o senza coordinate: saltate
+        assertEquals(1, NavDestinations.parseFavorites("""[{"name":"x"},{"lat":1,"lng":2},{"name":"y","lat":1,"lng":2}]""").size)
+    }
+
+    @Test
+    fun preferitiSenzaCoordinateNeiLog() {
+        assertFalse(favs[0].toString().contains("45"))
+        assertFalse(NavPlace("id", "Duomo", GeoPoint(45.46, 9.19)).toString().contains("45"))
+    }
+
+    @Test
+    fun confrontoDelNome() {
+        assertEquals("Casa", NavDestinations.matchFavorite(favs, "casa")?.name)
+        assertEquals("Casa", NavDestinations.matchFavorite(favs, "Portami a casa")?.name)
+        assertEquals("Ufficio", NavDestinations.matchFavorite(favs, "verso l'ufficio")?.name)
+        assertEquals("Ufficio", NavDestinations.matchFavorite(favs, "al lavoro")?.name)
+        assertEquals("Casa al mare", NavDestinations.matchFavorite(favs, "casa al mare")?.name)
+        assertEquals("Casa", NavDestinations.matchFavorite(favs, "a casa mia")?.name)
+        assertNull(NavDestinations.matchFavorite(favs, "Duomo di Milano"))
+        assertNull(NavDestinations.matchFavorite(favs, "   "))
+        assertEquals("perche e cosi", NavDestinations.normalize("Perché è così!"))
+    }
+
+    @Test
+    fun corpoDellaRicerca() {
+        val b = NavDestinations.searchBody(" Duomo ", GeoPoint(45.4, 9.1))
+        assertEquals("Duomo", b.getString("textQuery"))
+        assertEquals("it", b.getString("languageCode"))
+        assertEquals("IT", b.getString("regionCode"))
+        assertEquals(30_000.0, b.getJSONObject("locationBias").getJSONObject("circle").getDouble("radius"), 0.0)
+        assertFalse(NavDestinations.searchBody("x", null).has("locationBias"))
+    }
+
+    @Test
+    fun ricercaConIntestazioniAndroid() = runBlocking {
+        server.enqueue(MockResponse().setBody(
+            """{"places":[
+                {"id":"ChIJ1","displayName":{"text":"Duomo di Milano","languageCode":"it"},"location":{"latitude":45.46,"longitude":9.19}},
+                {"id":"ChIJ2","displayName":{"text":"Museo del Duomo"}},
+                {"displayName":{"text":"senza id"}}
+            ]}""".trimIndent()))
+        val r = NavDestinations.search(
+            client, server.url("/v1/places:searchText").toString(), "KEY",
+            mapOf("X-Android-Package" to "com.jarvis.voice", "X-Android-Cert" to "ABCDEF"),
+            "Duomo", GeoPoint(45.4, 9.1),
+        )
+        val found = r as NavSearchResult.Found
+        assertEquals(listOf("Duomo di Milano", "Museo del Duomo"), found.places.map { it.name })
+        assertEquals("ChIJ1", found.places[0].placeId)
+        assertNull(found.places[1].point)
+        assertEquals(NavDestination.Place("ChIJ1", "Duomo di Milano"), found.places[0].destination())
+        val req = server.takeRequest()
+        assertEquals("POST", req.method)
+        assertEquals("KEY", req.getHeader("X-Goog-Api-Key"))
+        assertEquals(NavDestinations.FIELD_MASK, req.getHeader("X-Goog-FieldMask"))
+        assertEquals("com.jarvis.voice", req.getHeader("X-Android-Package"))
+        assertEquals("ABCDEF", req.getHeader("X-Android-Cert"))
+        assertEquals("Duomo", JSONObject(req.body.readUtf8()).getString("textQuery"))
+    }
+
+    @Test
+    fun ricercaRifiutataEChiaveMancante() = runBlocking {
+        server.enqueue(MockResponse().setResponseCode(403).setBody("{}"))
+        val r = NavDestinations.search(client, server.url("/").toString(), "KEY", emptyMap(), "x", null) as NavSearchResult.Failed
+        assertEquals(403, r.httpCode)
+        assertTrue(r.message.contains("rifiutata"))
+        val missing = NavDestinations.search(client, server.url("/").toString(), "", emptyMap(), "x", null) as NavSearchResult.Failed
+        assertEquals(NavKeys.MISSING_KEY_MESSAGE, missing.message)
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test
+    fun rispostaVuota() {
+        assertTrue(NavDestinations.parsePlaces("{}").isEmpty())
+        assertTrue(NavDestinations.parsePlaces("").isEmpty())
+    }
+}
