@@ -1,4 +1,5 @@
 import java.io.FileInputStream
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import java.util.Properties
 
 plugins {
@@ -22,8 +23,8 @@ android {
         applicationId = "com.jarvis.voice"   // stesso package family del telefono
         minSdk = 30                            // Wear OS 4+
         targetSdk = 34
-        versionCode = 15
-        versionName = "0.6.7"
+        versionCode = 16
+        versionName = "0.7.0"
     }
 
     signingConfigs {
@@ -45,9 +46,6 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    kotlinOptions {
-        jvmTarget = "17"
-    }
 
     buildTypes {
         release {
@@ -61,6 +59,13 @@ android {
                 signingConfig = signingConfigs.getByName("release")
             }
         }
+    }
+}
+
+// Kotlin 2.3: compilerOptions al posto di android { kotlinOptions }, deprecato
+kotlin {
+    compilerOptions {
+        jvmTarget = JvmTarget.JVM_17
     }
 }
 

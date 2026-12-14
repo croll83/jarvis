@@ -1,6 +1,7 @@
 [versions]
 agp = "8.13.2"
-kotlin = "2.2.21"
+# 2.3.0: minimo del Navigation SDK 7.9.1 (il suo POM tira kotlin-stdlib 2.3.0)
+kotlin = "2.3.0"
 coreKtx = "1.15.0"
 lifecycle = "2.8.7"
 activityCompose = "1.9.3"
@@ -22,6 +23,11 @@ mwdat = "1.1.1"
 firebaseBom = "35.3.0"
 # Posizione del telefono per Jarvis (fused location), solo build "glasses"
 playLocation = "21.3.0"
+# Google Navigation SDK per la navigazione sulla lente, solo build "glasses". Ultima della serie 7:
+# la 8.x chiede AGP 9.0.1 e Gradle 9.1 (DESIGN-navigazione.md, 1.2)
+navigationSdk = "7.9.1"
+# Desugaring obbligatorio per il Navigation SDK (variante nio, dalla 7.5.0; 2.1.5 raccomandata dalla 7.7.0)
+desugarJdkLibs = "2.1.5"
 
 [libraries]
 androidx-core-ktx = { module = "androidx.core:core-ktx", version.ref = "coreKtx" }
@@ -60,6 +66,8 @@ mwdat-display = { module = "com.meta.wearable:mwdat-display", version.ref = "mwd
 mwdat-inputs = { module = "com.meta.wearable:mwdat-inputs", version.ref = "mwdat" }
 firebase-bom = { module = "com.google.firebase:firebase-bom", version.ref = "firebaseBom" }
 firebase-messaging = { module = "com.google.firebase:firebase-messaging" }
+google-navigation = { module = "com.google.android.libraries.navigation:navigation", version.ref = "navigationSdk" }
+desugar-jdk-libs-nio = { module = "com.android.tools:desugar_jdk_libs_nio", version.ref = "desugarJdkLibs" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }
