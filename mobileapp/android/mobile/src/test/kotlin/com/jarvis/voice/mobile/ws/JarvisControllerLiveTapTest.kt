@@ -6,6 +6,7 @@ import com.jarvis.voice.shared.HeadState
 import com.jarvis.voice.shared.hub.HubClient
 import com.jarvis.voice.shared.hub.HubIpc
 import com.jarvis.voice.shared.hub.HubLiveStart
+import com.jarvis.voice.shared.hub.LiveGeo
 import com.jarvis.voice.shared.protocol.EndReason
 import okhttp3.Response
 import okhttp3.WebSocket
@@ -637,6 +638,57 @@ class JarvisControllerLiveTapTest {
         orch.next("live_session_end")
         awaitState(HeadState.IDLE)
         assertFalse(c.liveVideoActive)
+    }
+
+    @Test fun liveGeo_inTheOfferOnHubThread_thenGeoMessagesDuringTheLive() {
+        orch.liveOnWake = false
+        build()
+        c.liveDevice = HubLiveStart.DEVICE_GLASSES
+        var thread = ""
+        c.liveGeo = { thread = Thread.currentThread().name; LiveGeo(45.464211, 9.191383, 35.0, 4) }
+        c.requestLive()
+        val req = orch.next("live_start").getString("req_id")
+        awaitCall("capture")
+        repeat(25) { c.feedMicFrame(voice()) }
+        orch.send(hubStart(req))
+        val hub = acceptHub()
+        val offer = hub.json()
+        val geo = offer.getJSONObject("geo")
+        assertEquals(45.464211, geo.getDouble("lat"), 1e-9)
+        assertEquals(35, geo.getInt("acc_m"))
+        assertEquals(4, geo.getInt("age_s"))
+        assertEquals("glasses", offer.getString("device"))
+        assertEquals("jarvis-hub-rx", thread)
+        assertEquals(45.464211, c.liveOfferGeo!!.lat, 1e-9)
+        hub.send("""{"type":"accept","call_id":"$CALL"}""")
+        orch.next("live_session_active")
+        // spostamento durante la live: messaggio `geo` con il call_id
+        assertTrue(c.sendLiveGeo(LiveGeo(45.470496, 9.179293, 12.0, 1)))
+        val m = hub.nextJson()!!
+        assertEquals("geo", m.getString("type"))
+        assertEquals(CALL, m.getString("call_id"))
+        assertEquals(45.470496, m.getDouble("lat"), 1e-9)
+        assertEquals(12, m.getInt("acc_m"))
+        c.endLiveSession()
+        orch.next("live_session_end")
+        awaitState(HeadState.IDLE)
+        assertNull(c.liveOfferGeo)
+        assertFalse(c.sendLiveGeo(LiveGeo(45.0, 9.0, null, 0)))
+    }
+
+    @Test fun liveGeo_nullOrThrowing_offerWithoutGeo() {
+        orch.liveOnWake = false
+        build()
+        c.liveDevice = HubLiveStart.DEVICE_GLASSES
+        c.liveGeo = { throw SecurityException("permesso revocato") }
+        c.requestLive()
+        val req = orch.next("live_start").getString("req_id")
+        awaitCall("capture")
+        repeat(25) { c.feedMicFrame(voice()) }
+        orch.send(hubStart(req))
+        val hub = acceptHub()
+        assertFalse(hub.json().has("geo"))
+        assertNull(c.liveOfferGeo)
     }
 
     @Test fun hubWithoutDeviceFrames_acceptWithoutVideo_noVideoMessages() {

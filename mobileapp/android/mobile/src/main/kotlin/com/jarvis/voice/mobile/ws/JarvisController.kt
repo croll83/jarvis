@@ -10,6 +10,7 @@ import com.jarvis.voice.shared.audio.TtsPlayer
 import com.jarvis.voice.shared.hub.CommandBuffer
 import com.jarvis.voice.shared.hub.HubClient
 import com.jarvis.voice.shared.hub.HubLiveStart
+import com.jarvis.voice.shared.hub.LiveGeo
 import com.jarvis.voice.shared.protocol.Codec
 import com.jarvis.voice.shared.protocol.EndReason
 import com.jarvis.voice.shared.protocol.LiveWake
@@ -145,6 +146,12 @@ class JarvisController(
      */
     @Volatile var liveVideo: (() -> Boolean)? = null
     /**
+     * Posizione del telefono per l'offer (`geo`), letta sul thread dell'hub subito prima
+     * dell'offer (può bloccare, al più circa 1,5 s). null o risposta null = niente `geo`, come
+     * prima (telefono, watch, occhiali senza permesso o con l'opzione spenta).
+     */
+    @Volatile var liveGeo: (() -> LiveGeo?)? = null
+    /**
      * Microfono della live muto (occhiali in pausa col tap singolo): all'hub va silenzio della
      * stessa durata invece del mic, così la VAD chiude la frase e la sessione resta viva.
      * Si azzera a ogni sessione hub nuova.
@@ -199,6 +206,11 @@ class JarvisController(
     @Volatile private var hubAccepted = false
     /** L'offer della sessione hub in corso ha dichiarato `video` (vedi [liveVideo]). */
     @Volatile private var hubVideo = false
+    /** `geo` dell'offer della sessione hub in corso (vedi [liveGeo]), null = non mandato. */
+    @Volatile private var hubGeo: LiveGeo? = null
+
+    /** Posizione mandata nell'offer della sessione hub in corso; null senza sessione o senza `geo`. */
+    val liveOfferGeo: LiveGeo? get() = if (hub != null) hubGeo else null
 
     /**
      * Sessione hub in corso con la fotocamera: offer con `video` e accept che non l'ha rifiutata
@@ -662,8 +674,11 @@ class JarvisController(
         val baseSpec = offerSpec
         val videoFor: () -> HubLiveStart.Start = {
             val v = liveVideo?.invoke() == true
-            val s = if (v) baseSpec.copy(video = true) else baseSpec
-            synchronized(hubLock) { if (hub === events.client) hubVideo = v }
+            // Posizione del telefono: stesso thread e stesso momento della fotocamera
+            val g = runCatching { liveGeo?.invoke() }.getOrNull()
+            var s = if (v) baseSpec.copy(video = true) else baseSpec
+            if (g != null) s = s.copy(geo = g)
+            synchronized(hubLock) { if (hub === events.client) { hubVideo = v; hubGeo = g } }
             s
         }
         // Tap: offer_extra.command dal VAD sul buffer, deciso dopo la connect (il buffer cresce
@@ -684,6 +699,7 @@ class JarvisController(
             hub = client; hubAudioOn = false
             hubSpec = spec; hubAccepted = false
             hubVideo = false   // lo decide l'offer ([videoFor]), sul thread dell'hub
+            hubGeo = null      // idem
             liveAudio?.prepare()   // watch: modalità live (mic AEC) già prima dell'accept
         }
         liveSession = true
@@ -1147,6 +1163,17 @@ class JarvisController(
         val h = hub ?: return false
         if (!h.hasCap(HubClient.CAP_LOOK)) return false
         return h.sendControl(HubClient.lookJson(h.callId)).also { if (it) Log.i(tag, "look all'hub (call ${h.callId})") }
+    }
+
+    /**
+     * Posizione del telefono durante la live (`{"type":"geo","call_id",lat,lon,acc_m,age_s}`): la
+     * usa l'hub per i prossimi giri di Hermes. false = non mandata (nessuna sessione attiva). Nel
+     * log solo has_geo, precisione ed età, mai le coordinate.
+     */
+    fun sendLiveGeo(geo: LiveGeo): Boolean {
+        val h = hub ?: return false
+        return h.sendControl(LiveGeo.messageJson(h.callId, geo))
+            .also { if (it) Log.i(tag, "geo all'hub (call ${h.callId}): ${geo.logFields()}") }
     }
 
     /** Voce scelta sulla lente da una lista con `scegli` (C2). false = non mandata. */

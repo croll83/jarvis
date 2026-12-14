@@ -50,8 +50,12 @@ interface GlassesBridge {
      * Tipi del foreground service da provare in ordine (Android 10+): vale il primo che Android
      * accetta. Da Android 14 il tipo microphone si ottiene solo con l'app visibile o dal tocco di
      * una notifica; un avvio da background ripiega sui tipi successivi. Standard: solo microphone.
+     * [context] per leggere i permessi (glasses: location solo se concessa).
      */
-    fun fgsTypeAttempts(): IntArray
+    fun fgsTypeAttempts(context: Context): IntArray
+
+    /** Tipo del foreground service appena accettato da Android (avvio o riarmo). Standard: niente. */
+    fun onForegroundType(context: Context, type: Int) {}
 
     /**
      * Esito di startForeground: [armed] = il service ha il tipo microphone (il microfono si può

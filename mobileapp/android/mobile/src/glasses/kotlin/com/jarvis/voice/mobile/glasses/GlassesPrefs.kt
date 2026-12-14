@@ -106,6 +106,15 @@ class GlassesPrefs(context: Context) {
         get() = prefs.getBoolean(KEY_LENS_FROM_JARVIS, true)
         set(v) = prefs.edit().putBoolean(KEY_LENS_FROM_JARVIS, v).apply()
 
+    /**
+     * "Posizione del telefono per Jarvis" (14/12): con il permesso di posizione concesso, la live
+     * manda all'hub la posizione del telefono (`geo` nell'offer e poi durante la live, vedi
+     * [PhoneGeo]). Accesa di default; senza permesso non manda niente.
+     */
+    var phoneLocation: Boolean
+        get() = prefs.getBoolean(KEY_PHONE_LOCATION, true)
+        set(v) = prefs.edit().putBoolean(KEY_PHONE_LOCATION, v).apply()
+
     /** Secondi in cui una scheda mostrata da Gemini nella live resta sulla lente senza novità. */
     var lensContentS: Int
         get() = prefs.getInt(KEY_LENS_CONTENT_S, DEFAULT_LENS_CONTENT_S).takeIf { it in LENS_CONTENT_RANGE_S } ?: DEFAULT_LENS_CONTENT_S
@@ -196,6 +205,7 @@ class GlassesPrefs(context: Context) {
         private const val KEY_CAMERA_READY = "camera_ready_in_live"
         private const val KEY_LENS_FROM_JARVIS = "lens_from_jarvis"
         private const val KEY_LENS_CONTENT_S = "lens_content_s"
+        private const val KEY_PHONE_LOCATION = "phone_location"
         private const val KEY_REMOTE_ENABLED = "remote_enabled"
         /** URL della WebSocket della 0.6.0, tolto all'avvio. */
         private const val KEY_REMOTE_URL_WS_OLD = "remote_url"

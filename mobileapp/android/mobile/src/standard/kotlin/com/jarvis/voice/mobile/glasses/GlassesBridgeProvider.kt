@@ -27,7 +27,7 @@ private object NoGlassesBridge : GlassesBridge {
     override fun onServiceDestroy() {}
     override fun onServiceStart(service: LifecycleService, intent: Intent?): Int = Service.START_STICKY
     // Come sempre: solo microphone, e un rifiuto di Android resta un errore del service
-    override fun fgsTypeAttempts(): IntArray = intArrayOf(ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+    override fun fgsTypeAttempts(context: Context): IntArray = intArrayOf(ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
     override fun onMicArmed(context: Context, armed: Boolean) {}
     override fun beforePhoneTurn() {}
     override fun notificationActions(context: Context): List<NotificationCompat.Action> = emptyList()

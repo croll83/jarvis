@@ -9,22 +9,32 @@ import org.junit.Test
 /** Conferma a tocco (4.3) e lista con scelta (4.2): fuoco, tocco, doppio tocco. */
 class ConfirmFocusTest {
 
-    @Test fun confirm_needsTwoGestures() {
+    @Test fun confirm_onePinch() {
         var f = ConfirmFocus.INITIAL
-        assertEquals(ConfirmFocus.CANCEL, f)
-        // un tocco subito = Annulla
+        assertEquals(ConfirmFocus.CONFIRM, f)
+        // un pinch (o un tocco) subito = Conferma (decisione del 14/12)
+        assertTrue(ConfirmFocus.onSelect(f))
+        // swipe a sinistra e tocco = Annulla
+        f = ConfirmFocus.onNav(f, Direction.LEFT)
         assertFalse(ConfirmFocus.onSelect(f))
         f = ConfirmFocus.onNav(f, Direction.RIGHT)
         assertTrue(ConfirmFocus.onSelect(f))
-        f = ConfirmFocus.onNav(f, Direction.LEFT)
-        assertFalse(ConfirmFocus.onSelect(f))
         // su e giù scambiano
         f = ConfirmFocus.onNav(f, Direction.DOWN)
-        assertEquals(ConfirmFocus.CONFIRM, f)
-        f = ConfirmFocus.onNav(f, Direction.UP)
         assertEquals(ConfirmFocus.CANCEL, f)
+        f = ConfirmFocus.onNav(f, Direction.UP)
+        assertEquals(ConfirmFocus.CONFIRM, f)
         // il doppio tocco vale sempre no
         assertFalse(ConfirmFocus.onDoubleTap())
+    }
+
+    @Test fun confirm_tapBeforeTheCardIsIgnored() {
+        assertTrue(ConfirmFocus.tooEarly(0))
+        assertTrue(ConfirmFocus.tooEarly(ConfirmFocus.ARM_MS - 1))
+        assertFalse(ConfirmFocus.tooEarly(ConfirmFocus.ARM_MS))
+        assertFalse(ConfirmFocus.tooEarly(5_000))
+        // orologio all'indietro: non blocca
+        assertFalse(ConfirmFocus.tooEarly(-1))
     }
 
     @Test fun source_ofTheGesture() {
@@ -46,8 +56,9 @@ class ConfirmFocusTest {
         assertEquals(LensCard.Kind.CONFIRM, c.kind)
         assertEquals("Confermi?", c.title)
         assertEquals("c3", c.tag)
-        assertEquals(ConfirmFocus.CANCEL, c.focus)
-        assertEquals("Scorri su Conferma e tocca, oppure di' sì", c.meta)
+        assertEquals(ConfirmFocus.CONFIRM, c.focus)
+        assertEquals("Tocca o di' sì per confermare, doppio tocco annulla", c.meta)
+        assertEquals("Tocca Conferma, oppure di' sì", LensStatus.confirm("c3", "x", controls = false).meta)
         assertEquals(LensIcon.ERROR, c.icon)
     }
 }

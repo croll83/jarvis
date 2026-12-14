@@ -39,6 +39,8 @@ class JarvisForegroundService : LifecycleService() {
     private var liveAudio: LocalLiveAudio? = null
     /** Il service ha il tipo microphone (vedi [startAsForeground]). */
     private var micArmed = false
+    /** Tipo del foreground service accettato da Android (0 prima di Android 10). */
+    private var fgsType = 0
     /** startForeground riuscito in onCreate (false = service in chiusura). */
     private var started = false
     /** Il prossimo onStartCommand è quello che ha creato il service (non un riarmo di uno vivo). */
@@ -86,7 +88,10 @@ class JarvisForegroundService : LifecycleService() {
         firstStart = false
         // Contenuto per la lente (fase 4, da FCM a telefono bloccato): niente microfono da riprendere
         val lensShow = intent?.action == ACTION_LENS_SHOW
-        if (intent != null && !lensShow && !micArmed && !rearm() && !fresh &&
+        // Riarmo anche con il microfono già preso se manca il tipo location appena diventato
+        // possibile (glasses: permesso concesso dopo l'avvio); un rifiuto lì non ferma niente
+        val rearmWanted = !micArmed || lacksLocation()
+        if (intent != null && !lensShow && rearmWanted && !rearm() && !micArmed && !fresh &&
             GlassesBridgeProvider.bridge.onRearmFailed(this, intent)
         ) {
             // Service vivo e disarmato, riarmo rifiutato (azione della notifica da bloccato): si
@@ -168,11 +173,13 @@ class JarvisForegroundService : LifecycleService() {
             GlassesBridgeProvider.bridge.onMicArmed(this, true)
             return true
         }
-        val attempts = GlassesBridgeProvider.bridge.fgsTypeAttempts()
+        val attempts = GlassesBridgeProvider.bridge.fgsTypeAttempts(this)
         var error: RuntimeException? = null
         for (type in attempts) {
             try {
                 startForeground(NOTIF_ID, n, type)
+                fgsType = type
+                GlassesBridgeProvider.bridge.onForegroundType(this, type)
                 micArmed = type and ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE != 0
                 GlassesBridgeProvider.bridge.onMicArmed(this, micArmed)
                 if (!micArmed) Log.w(TAG, "foreground service senza microfono (tipo $type)")
@@ -198,10 +205,12 @@ class JarvisForegroundService : LifecycleService() {
     private fun rearm(): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
         val n = buildNotification()
-        for (type in GlassesBridgeProvider.bridge.fgsTypeAttempts()) {
+        for (type in GlassesBridgeProvider.bridge.fgsTypeAttempts(this)) {
             if (type and ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE == 0) continue
             try {
                 startForeground(NOTIF_ID, n, type)
+                fgsType = type
+                GlassesBridgeProvider.bridge.onForegroundType(this, type)
                 micArmed = true
                 Log.i(TAG, "microfono riarmato (tipo $type)")
                 GlassesBridgeProvider.bridge.onMicArmed(this, true)
@@ -213,6 +222,17 @@ class JarvisForegroundService : LifecycleService() {
             }
         }
         return false
+    }
+
+    /**
+     * Il primo tipo proposto dal bridge ha location e quello in uso no (solo glasses, con il
+     * permesso di posizione e l'opzione accesa): un riarmo con l'app visibile lo aggiunge.
+     */
+    private fun lacksLocation(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
+        val loc = ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+        val first = GlassesBridgeProvider.bridge.fgsTypeAttempts(this).firstOrNull() ?: return false
+        return first and loc != 0 && fgsType and loc == 0
     }
 
     companion object {
