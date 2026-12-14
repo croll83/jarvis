@@ -4,7 +4,7 @@ import kotlinx.coroutines.CompletableDeferred
 
 /** Esito di un avvio a voce ("Hey Meta, apri Jarvis"). */
 sealed interface VoiceOutcome {
-    /** Turno o live partiti adesso. */
+    /** Turno o live avviati adesso (chiamati `ask()` o `requestLive()`). */
     data class Started(val mode: GlassesLink.Mode) : VoiceOutcome
 
     /** C'era già un turno o una live degli occhiali: restano come sono (niente tap, niente stop). */
@@ -22,6 +22,12 @@ sealed interface VoiceOutcome {
         NO_MIC,
         /** GlassesLink.start ha rifiutato (service sparito nel frattempo). */
         START_FAILED,
+        /**
+         * Solo l'intent, nessun LaunchApp sul canale entro [VoiceStartPolicy.LAUNCH_WAIT_MS], con
+         * il canale in ascolto o il telefono bloccato: non si avvia niente (l'intent si può
+         * falsificare). Nessuna risposta: non c'è un LaunchApp a cui darla.
+         */
+        NO_LAUNCH,
         /** Nessun esito entro il tempo massimo (rete di sicurezza). */
         TIMEOUT,
     }
@@ -36,7 +42,13 @@ data class VoiceReply(val success: Boolean, val text: String)
  *
  * Due segnali per ogni "Hey Meta" (vedi GlassesVoice): l'intent con cui Meta AI apre l'app
  * (MainActivity, l'activity del launcher) e il LaunchApp sul canale, che porta la risposta. Il
- * primo dei due avvia, l'altro si aggancia allo stesso tentativo ([VoiceAttempts]).
+ * primo dei due apre un tentativo, l'altro si aggancia ([VoiceAttempts]).
+ *
+ * Chi avvia: il LaunchApp, che arriva dal canale verso gli occhiali e non si può falsificare.
+ * L'intent (basta l'extra `source`, qualunque app lo può mettere) da solo prepara soltanto:
+ * MainActivity in primo piano, anche sopra la schermata di blocco con una copertura nera, e il
+ * service col microfono. Avvia da solo solo a telefono sbloccato e col canale non in ascolto
+ * (avvio a freddo con il canale ancora da aprire), dopo [INTENT_ONLY_WAIT_MS].
  *
  * Il microfono: da Android 14 un foreground service `microphone` nasce o si riarma solo con
  * un'activity visibile (o dal tocco di una notifica). L'intent di Meta AI porta su MainActivity,
@@ -44,25 +56,48 @@ data class VoiceReply(val success: Boolean, val text: String)
  * onResume avvia o riarma il service. Un LaunchApp senza intent (app già aperta, o Meta AI che
  * non apre l'activity) aspetta [INTENT_GRACE_MS] l'intent, poi apre WakeActivity come il
  * telecomando (serve "Mostra sopra altre app"); senza, la notifica "premi Live".
+ *
+ * La risposta a Meta AI parte appena la decisione è presa (avvio, "già attivo", fallimento), PRIMA
+ * di `GlassesLink.start`: Meta AI tiene gli occhiali finché non risponde (BirdSpotter risponde
+ * all'arrivo) e una sessione DAT aperta nel frattempo può essere chiusa. Se la decisione tarda
+ * (si aspetta il microfono), dopo [ANSWER_DEADLINE_MS] parte comunque un successo "si sta
+ * avviando" ([pendingReply]); un fallimento successivo lo dice la notifica sul telefono.
  */
 object VoiceStartPolicy {
     /** LaunchApp senza intent: tanto si aspetta l'activity di Meta AI prima di aprire WakeActivity. */
     const val INTENT_GRACE_MS = 1_500L
 
+    /** Solo l'intent, telefono sbloccato e canale non in ascolto: tanto si aspetta il LaunchApp. */
+    const val INTENT_ONLY_WAIT_MS = 2_000L
+
     /** Attesa massima del service col microfono, dall'inizio del tentativo. */
     const val DEADLINE_MS = 6_000L
 
-    /** Rete di sicurezza: oltre, il tentativo è fallito comunque (TIMEOUT). */
-    const val HARD_TIMEOUT_MS = 7_000L
+    /** Solo l'intent: attesa massima del LaunchApp (a freddo il canale si apre dopo l'activity). */
+    const val LAUNCH_WAIT_MS = 10_000L
 
-    /** Attesa massima dell'esito per rispondere a un LaunchApp, dal suo arrivo. */
-    const val ANSWER_TIMEOUT_MS = 8_000L
+    /** Rete di sicurezza: oltre, il tentativo è fallito comunque (TIMEOUT). */
+    const val HARD_TIMEOUT_MS = 12_000L
+
+    /** Risposta a un LaunchApp al più tanto dopo il suo arrivo (con [pendingReply] se non c'è un esito). */
+    const val ANSWER_DEADLINE_MS = 2_500L
+
+    /** Decisa la partenza, tanto si aspetta che la risposta parta prima di `GlassesLink.start`. */
+    const val ANSWER_FIRST_MS = 500L
 
     /** Intent e LaunchApp più vicini di così sono lo stesso "Hey Meta". */
     const val JOIN_WINDOW_MS = 15_000L
 
     /** Passo del controllo mentre si aspetta il microfono. */
     const val POLL_MS = 100L
+
+    /**
+     * Dopo un "Hey Meta" la sessione DAT chiusa dagli occhiali (Meta AI che prende la lente) non
+     * chiude la live: si riaggancia. Vale da ogni segnale fino a tanto dopo, e dalla risposta fino
+     * a [VOICE_GRACE_AFTER_ANSWER_MS] dopo.
+     */
+    const val VOICE_GRACE_MS = 6_000L
+    const val VOICE_GRACE_AFTER_ANSWER_MS = 4_000L
 
     data class Facts(
         /** Millisecondi dall'inizio del tentativo. */
@@ -79,13 +114,19 @@ object VoiceStartPolicy {
         val wakeTried: Boolean,
         /** "Mostra sopra altre app": WakeActivity si può aprire da background. */
         val canDrawOverlays: Boolean,
+        /** Il LaunchApp è arrivato: solo lui autorizza l'avvio. */
+        val launchSeen: Boolean = true,
+        /** Intent arrivato a telefono sbloccato. */
+        val intentUnlocked: Boolean = false,
+        /** Canale delle invocazioni in ascolto adesso. */
+        val channelListening: Boolean = true,
     )
 
     sealed interface Step {
         data class Done(val outcome: VoiceOutcome) : Step
         /** Service pronto: turno o live adesso. */
         data object StartNow : Step
-        /** Si aspetta il service col microfono (dall'activity di Meta AI o da WakeActivity). */
+        /** Si aspetta (il LaunchApp, o il service col microfono dall'activity o da WakeActivity). */
         data object Wait : Step
         /** Si apre WakeActivity (una volta per tentativo). */
         data object Wake : Step
@@ -93,10 +134,17 @@ object VoiceStartPolicy {
         data object AskTap : Step
     }
 
+    /** Solo l'intent può avviare: telefono sbloccato, canale non in ascolto, attesa passata. */
+    fun intentAloneMayStart(f: Facts): Boolean =
+        f.intentSeen && f.intentUnlocked && !f.channelListening && f.elapsedMs >= INTENT_ONLY_WAIT_MS
+
     fun decide(f: Facts, mode: GlassesLink.Mode): Step = when {
         !f.micPermission -> Step.Done(VoiceOutcome.Failed(VoiceOutcome.Why.NO_MIC_PERMISSION, mode))
         // Un secondo "Hey Meta" non chiude e non riavvia: la live o il turno restano
         f.busy -> Step.Done(VoiceOutcome.AlreadyActive(f.live))
+        !f.launchSeen && !intentAloneMayStart(f) ->
+            if (f.elapsedMs >= LAUNCH_WAIT_MS) Step.Done(VoiceOutcome.Failed(VoiceOutcome.Why.NO_LAUNCH, mode))
+            else Step.Wait
         f.ready -> Step.StartNow
         f.elapsedMs >= DEADLINE_MS -> Step.AskTap
         f.intentSeen || f.wakeTried -> Step.Wait
@@ -108,7 +156,7 @@ object VoiceStartPolicy {
     /** Testo breve per Meta AI (se lo pronunci non è documentato: frasi corte e chiare). */
     fun reply(o: VoiceOutcome): VoiceReply = when (o) {
         is VoiceOutcome.Started ->
-            VoiceReply(true, if (o.mode == GlassesLink.Mode.LIVE) "Jarvis Live in ascolto" else "Jarvis ti ascolta")
+            VoiceReply(true, if (o.mode == GlassesLink.Mode.LIVE) "Jarvis Live si avvia" else "Jarvis ti ascolta")
         is VoiceOutcome.AlreadyActive ->
             VoiceReply(true, if (o.live) "Jarvis Live è già attivo" else "Jarvis è già attivo")
         is VoiceOutcome.Failed -> VoiceReply(
@@ -120,18 +168,27 @@ object VoiceStartPolicy {
                     else "Premi Parla nella notifica sul telefono"
                 VoiceOutcome.Why.NO_MIC -> "Il telefono non ha dato il microfono a Jarvis"
                 VoiceOutcome.Why.START_FAILED -> "Jarvis non è riuscito a partire"
+                VoiceOutcome.Why.NO_LAUNCH -> "Jarvis non ha ricevuto la richiesta"
                 VoiceOutcome.Why.TIMEOUT -> "Jarvis non è partito in tempo"
             },
         )
     }
+
+    /**
+     * Risposta di riserva a [ANSWER_DEADLINE_MS] senza esito (si aspetta ancora il microfono):
+     * successo, perché il tentativo continua e un fallimento lo mostra la notifica sul telefono.
+     */
+    fun pendingReply(): VoiceReply = VoiceReply(true, "Jarvis si sta avviando sul telefono")
 }
 
 /**
  * Tentativi di avvio a voce: aggancia intent e LaunchApp dello stesso "Hey Meta". Un segnale si
  * aggancia all'ultimo tentativo se è entro [windowMs] e non ha ancora un segnale del suo tipo;
- * altrimenti apre un tentativo nuovo (un secondo "Hey Meta" è un tentativo nuovo, che troverà
- * la live in corso). Sincronizzata: l'intent arriva dal thread principale, il LaunchApp da un
- * thread del DAT.
+ * in più un intent non si aggancia a un tentativo già concluso (non lo preparerebbe: niente
+ * activity sopra la schermata di blocco né microfono), e un LaunchApp non si aggancia a un
+ * tentativo chiuso per [VoiceOutcome.Why.NO_LAUNCH] (era proprio lui che mancava). Altrimenti
+ * apre un tentativo nuovo (un secondo "Hey Meta" è un tentativo nuovo, che troverà la live in
+ * corso). Sincronizzata: l'intent arriva dal thread principale, il LaunchApp da un thread del DAT.
  */
 class VoiceAttempts(private val windowMs: Long, private val clock: () -> Long) {
 
@@ -140,8 +197,16 @@ class VoiceAttempts(private val windowMs: Long, private val clock: () -> Long) {
             internal set
         @Volatile var invocationSeen = false
             internal set
-        /** Esito, completato una volta sola da [VoiceAttempts.finish]. */
+        /** Intent arrivato a telefono sbloccato (vedi [VoiceStartPolicy.intentAloneMayStart]). */
+        @Volatile var intentUnlocked = false
+            internal set
+        /**
+         * Esito deciso, completato una volta sola da [VoiceAttempts.finish]: per [VoiceOutcome.Started]
+         * PRIMA di `GlassesLink.start`, così la risposta a Meta AI parte prima della sessione DAT.
+         */
         val result = CompletableDeferred<VoiceOutcome>()
+        /** Risposta al LaunchApp partita (la partenza la aspetta al più [VoiceStartPolicy.ANSWER_FIRST_MS]). */
+        val answered = CompletableDeferred<Unit>()
     }
 
     /** [isNew] = tocca a chi lo riceve avviarlo. */
@@ -151,7 +216,11 @@ class VoiceAttempts(private val windowMs: Long, private val clock: () -> Long) {
     private var nextId = 1
 
     @Synchronized
-    fun onIntent(): Join = join(intent = true)
+    fun onIntent(unlocked: Boolean = false): Join {
+        val j = join(intent = true)
+        if (unlocked) j.attempt.intentUnlocked = true
+        return j
+    }
 
     @Synchronized
     fun onInvocation(): Join = join(intent = false)
@@ -159,7 +228,7 @@ class VoiceAttempts(private val windowMs: Long, private val clock: () -> Long) {
     private fun join(intent: Boolean): Join {
         val now = clock()
         val a = last
-        if (a != null && now - a.startedAt < windowMs && !(if (intent) a.intentSeen else a.invocationSeen)) {
+        if (a != null && now - a.startedAt < windowMs && joinable(a, intent)) {
             if (intent) a.intentSeen = true else a.invocationSeen = true
             return Join(a, isNew = false)
         }
@@ -167,6 +236,15 @@ class VoiceAttempts(private val windowMs: Long, private val clock: () -> Long) {
         if (intent) n.intentSeen = true else n.invocationSeen = true
         last = n
         return Join(n, isNew = true)
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private fun joinable(a: Attempt, intent: Boolean): Boolean {
+        if (intent) return !a.intentSeen && !a.result.isCompleted
+        if (a.invocationSeen) return false
+        if (!a.result.isCompleted) return true
+        val o = a.result.getCompleted()
+        return !(o is VoiceOutcome.Failed && o.why == VoiceOutcome.Why.NO_LAUNCH)
     }
 
     /** Esito del tentativo; false = già deciso prima (resta il primo). */

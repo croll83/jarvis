@@ -5,15 +5,22 @@ import android.app.Activity
 import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
+import android.graphics.Color
 import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.FrameLayout
+import android.widget.TextView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
 import com.jarvis.voice.glasses.GlassesSdk
 import com.jarvis.voice.glasses.GlassesVoice
+import com.jarvis.voice.glasses.VoiceChannelState
 import com.jarvis.voice.glasses.VoiceLaunch
 import com.jarvis.voice.mobile.glasses.VoiceStartPolicy.Step
 import com.jarvis.voice.mobile.glasses.remote.WakeActivity
@@ -37,16 +44,24 @@ import java.lang.ref.WeakReference
  *
  * Ingressi:
  *  - [onIntent], da MainActivity (onCreate e onNewIntent, via [DatGlassesBridge]) e per
- *    sicurezza da GlassesActivity: intent di Meta AI con l'extra `source=meta-smart-glasses`. Con
- *    il telefono bloccato o lo schermo spento l'activity si mostra sopra la schermata di blocco
- *    finché il tentativo non ha un esito (il suo onResume avvia o riarma il service col microfono);
- *  - [onInvocation], dal canale di [GlassesVoice]: aspetta l'esito del tentativo e lo manda a
- *    Meta AI con sendSuccess o sendFailure, entro [VoiceStartPolicy.ANSWER_TIMEOUT_MS].
+ *    sicurezza da GlassesActivity: intent con l'extra `source=meta-smart-glasses`. Prepara
+ *    soltanto: con il telefono bloccato o lo schermo spento l'activity si mostra sopra la
+ *    schermata di blocco (coperta di nero se il telefono è bloccato: niente storico visibile)
+ *    finché il tentativo non ha un esito, e il suo onResume avvia o riarma il service col
+ *    microfono. L'intent si può falsificare, quindi da solo avvia solo a telefono sbloccato e col
+ *    canale non in ascolto ([VoiceStartPolicy.intentAloneMayStart]); uno riaperto dai recenti
+ *    (FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) si ignora;
+ *  - [onInvocation], dal canale di [GlassesVoice]: autorizza l'avvio e risponde a Meta AI appena
+ *    la decisione è presa, al più [VoiceStartPolicy.ANSWER_DEADLINE_MS] dopo il suo arrivo.
  *
- * Con un turno o una live già in corso un "Hey Meta" non li tocca: risponde "già attivo".
- * Attenzione: lo stesso "Hey Meta" può far chiudere la sessione DAT agli occhiali (Meta AI prende
- * la lente), e GlassesLink chiude allora la live (onEndedByWearer); in quel caso
- * l'invocazione trova Jarvis a riposo e riparte una live nuova.
+ * Con un turno o una live già in corso un "Hey Meta" non li tocca: risponde "già attivo". Lo
+ * stesso "Hey Meta" può far chiudere la sessione DAT agli occhiali (Meta AI prende la lente): per
+ * [VoiceStartPolicy.VOICE_GRACE_MS] dopo un segnale, e [VoiceStartPolicy.VOICE_GRACE_AFTER_ANSWER_MS]
+ * dopo la risposta, [inVoiceGrace] fa riagganciare la sessione invece di chiudere la live. Se la
+ * sessione si chiude prima che arrivi qualunque segnale, la live si chiude e il LaunchApp ne avvia
+ * una nuova.
+ *
+ * Se il processo muore durante un tentativo la risposta non parte: Meta AI mostra il suo ripiego.
  */
 object HeyMeta {
     private const val TAG = "HeyMeta"
@@ -60,6 +75,10 @@ object HeyMeta {
 
     /** Activity mostrata sopra la schermata di blocco per questo avvio (solo thread principale). */
     private var held: WeakReference<Activity>? = null
+    private var cover: WeakReference<View>? = null
+
+    /** Fino a quando una sessione DAT chiusa dagli occhiali si riaggancia (elapsedRealtime). */
+    @Volatile private var graceUntil = 0L
 
     /** Ultimo avvio a voce, per le impostazioni. */
     data class Last(val at: Long, val text: String)
@@ -74,26 +93,43 @@ object HeyMeta {
     }
 
     /**
-     * Intent arrivato a un'activity. true = era un avvio a voce di Meta AI (gestito). Solo
-     * thread principale.
+     * true = un "Hey Meta" è appena arrivato o ha appena avuto risposta: una sessione DAT chiusa
+     * dagli occhiali adesso è Meta AI che prende la lente, non il gesto di uscita (GlassesLink).
+     */
+    fun inVoiceGrace(): Boolean = SystemClock.elapsedRealtime() < graceUntil
+
+    private fun extendGrace(ms: Long) {
+        val until = SystemClock.elapsedRealtime() + ms
+        if (until > graceUntil) graceUntil = until
+    }
+
+    /**
+     * Intent arrivato a un'activity. true = era un avvio a voce di Meta AI (gestito, o ignorato
+     * perché riaperto dai recenti). Solo thread principale.
      */
     fun onIntent(activity: Activity, intent: Intent?, claimService: Boolean = false): Boolean {
         if (!GlassesVoice.isVoiceLaunchIntent(intent)) return false
+        if (intent != null && intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) {
+            // Android 9-11: Indietro chiude MainActivity e i recenti la ricreano con l'intent di Meta AI
+            Log.i(TAG, "avvio a voce: intent riaperto dai recenti su ${activity.javaClass.simpleName}, ignorato")
+            return true
+        }
         init(activity)
         // Il canale potrebbe essere in attesa di riapertura: Meta AI aspetta la risposta lì
         GlassesVoice.kick()
-        val j = attempts.onIntent()
+        extendGrace(VoiceStartPolicy.VOICE_GRACE_MS)
+        val locked = activity.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == true
+        val j = attempts.onIntent(unlocked = !locked)
         Log.i(
             TAG,
             "avvio a voce: intent di Meta AI su ${activity.javaClass.simpleName} " +
                 "(tentativo ${j.attempt.id}, ${if (j.isNew) "nuovo" else "agganciato al LaunchApp"}, " +
+                "telefono ${if (locked) "bloccato" else "sbloccato"}, " +
                 "canale ${GlassesVoice.state.value}, registrazione ${GlassesSdk.registration.value}, " +
                 "occhiali ${GlassesSdk.firstGlasses()?.link ?: "non visti"})",
         )
-        if (!j.attempt.result.isCompleted) {
-            holdOverKeyguard(activity)
-            if (claimService) claimServiceOnResume(activity, j.attempt)
-        }
+        holdOverKeyguard(activity, locked)
+        if (claimService) claimServiceOnResume(activity, j.attempt)
         if (j.isNew) run(j.attempt)
         return true
     }
@@ -121,6 +157,7 @@ object HeyMeta {
 
     /** LaunchApp dal canale (thread del DAT). */
     private fun onInvocation(v: VoiceLaunch) {
+        extendGrace(VoiceStartPolicy.VOICE_GRACE_MS)
         main.launch {
             val j = attempts.onInvocation()
             Log.i(
@@ -130,19 +167,25 @@ object HeyMeta {
             )
             try {
                 if (j.isNew) run(j.attempt)
-                val outcome = withTimeoutOrNull(VoiceStartPolicy.ANSWER_TIMEOUT_MS) { j.attempt.result.await() }
-                    ?: VoiceOutcome.Failed(VoiceOutcome.Why.TIMEOUT, GlassesLink.prefs.voiceLaunchMode)
-                val r = VoiceStartPolicy.reply(outcome)
+                // Risposta appena c'è la decisione, al più ANSWER_DEADLINE_MS dopo l'arrivo
+                val left = (v.receivedAt + VoiceStartPolicy.ANSWER_DEADLINE_MS - SystemClock.elapsedRealtime()).coerceAtLeast(0)
+                val outcome = withTimeoutOrNull(left) { j.attempt.result.await() }
+                val r = outcome?.let(VoiceStartPolicy::reply) ?: VoiceStartPolicy.pendingReply().also {
+                    Log.i(TAG, "LaunchApp #${v.seq}: nessun esito dopo ${VoiceStartPolicy.ANSWER_DEADLINE_MS} ms, rispondo che si sta avviando")
+                }
                 if (r.success) v.success(r.text) else v.failure(r.text)
             } catch (e: Exception) {
                 // Meta AI non deve restare in attesa nemmeno per un errore nostro
                 Log.w(TAG, "LaunchApp #${v.seq}: errore ${e.message}")
                 v.failure("Jarvis ha avuto un errore")
+            } finally {
+                extendGrace(VoiceStartPolicy.VOICE_GRACE_AFTER_ANSWER_MS)
+                j.attempt.answered.complete(Unit)
             }
         }
     }
 
-    /** Esegue il tentativo e ne fissa l'esito (una volta sola). */
+    /** Esegue il tentativo; l'esito si decide una volta sola (in [execute] per un avvio). */
     private fun run(a: VoiceAttempts.Attempt) {
         main.launch {
             val mode = GlassesLink.prefs.voiceLaunchMode
@@ -153,11 +196,10 @@ object HeyMeta {
                 Log.w(TAG, "avvio a voce, tentativo ${a.id}: errore ${e.message}")
                 VoiceOutcome.Failed(VoiceOutcome.Why.START_FAILED, mode)
             }
+            attempts.finish(a, outcome)
             val ms = SystemClock.elapsedRealtime() - a.startedAt
-            if (attempts.finish(a, outcome)) {
-                Log.i(TAG, "avvio a voce, tentativo ${a.id}: $outcome dopo $ms ms")
-                _last.value = Last(System.currentTimeMillis(), VoiceStartPolicy.reply(outcome).text)
-            }
+            Log.i(TAG, "avvio a voce, tentativo ${a.id}: $outcome dopo $ms ms")
+            _last.value = Last(System.currentTimeMillis(), VoiceStartPolicy.reply(outcome).text)
             releaseKeyguard()
         }
     }
@@ -176,6 +218,9 @@ object HeyMeta {
                 intentSeen = a.intentSeen,
                 wakeTried = wakeTried,
                 canDrawOverlays = Settings.canDrawOverlays(appCtx),
+                launchSeen = a.invocationSeen,
+                intentUnlocked = a.intentUnlocked,
+                channelListening = GlassesVoice.state.value == VoiceChannelState.LISTENING,
             )
             val step = VoiceStartPolicy.decide(f, mode)
             if (step != lastStep) {
@@ -184,10 +229,18 @@ object HeyMeta {
             }
             when (step) {
                 is Step.Done -> return step.outcome
-                Step.StartNow -> return if (GlassesLink.start(mode)) {
-                    VoiceOutcome.Started(mode)
-                } else {
-                    VoiceOutcome.Failed(VoiceOutcome.Why.START_FAILED, mode)
+                Step.StartNow -> {
+                    // Prima la risposta a Meta AI, poi la sessione DAT (Meta AI tiene gli occhiali
+                    // finché non risponde)
+                    attempts.finish(a, VoiceOutcome.Started(mode))
+                    if (a.invocationSeen) withTimeoutOrNull(VoiceStartPolicy.ANSWER_FIRST_MS) { a.answered.await() }
+                    else Log.i(TAG, "tentativo ${a.id}: avvio col solo intent (telefono sbloccato, canale non in ascolto)")
+                    return if (GlassesLink.start(mode, askTapIfNoMic = true)) {
+                        VoiceOutcome.Started(mode)
+                    } else {
+                        Log.w(TAG, "tentativo ${a.id}: GlassesLink.start rifiutato dopo la risposta a Meta AI")
+                        VoiceOutcome.Failed(VoiceOutcome.Why.START_FAILED, mode)
+                    }
                 }
                 Step.Wait -> delay(VoiceStartPolicy.POLL_MS)
                 Step.Wake -> {
@@ -211,20 +264,48 @@ object HeyMeta {
     /**
      * Telefono bloccato o schermo spento: l'activity aperta da Meta AI si mostra sopra la
      * schermata di blocco e accende lo schermo, così è visibile e il suo onResume prende il
-     * microfono (BirdSpotter, onVoiceLaunch). Tolto appena il tentativo ha un esito: il service
-     * tiene il microfono anche a schermo bloccato.
+     * microfono (BirdSpotter, onVoiceLaunch). A telefono bloccato una copertura nera nasconde lo
+     * storico e le impostazioni (l'intent si può falsificare). Tutto tolto appena il tentativo ha
+     * un esito: il service tiene il microfono anche a schermo bloccato. Lo schermo resta acceso
+     * sulla schermata di blocco fino al suo timeout.
      */
-    private fun holdOverKeyguard(activity: Activity) {
-        val locked = activity.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == true
+    private fun holdOverKeyguard(activity: Activity, locked: Boolean) {
         val screenOff = activity.getSystemService(PowerManager::class.java)?.isInteractive == false
         if (!locked && !screenOff) return
         Log.i(TAG, "avvio a voce a telefono ${if (locked) "bloccato" else "con lo schermo spento"}: ${activity.javaClass.simpleName} sopra la schermata di blocco")
         activity.setShowWhenLocked(true)
         activity.setTurnScreenOn(true)
+        if (locked && cover?.get()?.parent == null) {
+            runCatching { cover = WeakReference(addCover(activity)) }
+                .onFailure { Log.w(TAG, "copertura non aggiunta: ${it.message}") }
+        }
         held = WeakReference(activity)
     }
 
+    /** Finestra nera sopra tutto il contenuto, che assorbe i tocchi. */
+    private fun addCover(activity: Activity): View {
+        val v = FrameLayout(activity).apply {
+            setBackgroundColor(Color.BLACK)
+            isClickable = true
+            isFocusable = true
+            addView(
+                TextView(activity).apply {
+                    text = "Jarvis si avvia..."
+                    setTextColor(Color.GRAY)
+                    textSize = 16f
+                },
+                FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER),
+            )
+        }
+        (activity.window.decorView as ViewGroup).addView(
+            v, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT),
+        )
+        return v
+    }
+
     private fun releaseKeyguard() {
+        cover?.get()?.let { v -> (v.parent as? ViewGroup)?.removeView(v) }
+        cover = null
         val a = held?.get() ?: return
         held = null
         a.setShowWhenLocked(false)

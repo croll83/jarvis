@@ -5,6 +5,7 @@ import android.os.SystemClock
 import android.util.Log
 import com.meta.wearable.dat.core.Wearables
 import com.meta.wearable.dat.core.selectors.AutoDeviceSelector
+import com.meta.wearable.dat.core.voiceinvocations.VoiceInvocationsStream
 import com.meta.wearable.dat.core.voiceinvocations.isVoiceInvocationsIntent
 import com.meta.wearable.dat.core.voiceinvocations.startVoiceInvocationsStream
 import com.meta.wearable.dat.core.voiceinvocations.types.SessionState
@@ -24,6 +25,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -36,12 +38,24 @@ import java.util.concurrent.atomic.AtomicInteger
  * l'handle del DAT rifiuta la seconda risposta (ResponseHandleImpl, AtomicBoolean.compareAndSet),
  * qui il doppione si vede nel log. [actionOutput] è il testo breve che Meta AI riceve (se lo
  * pronunci non è documentato).
+ *
+ * Il true di sendSuccess/sendFailure vuol dire "presa in carico", non "consegnata": l'invio vero
+ * è asincrono e, se fallisce, l'SDK lo dice solo sul flusso degli errori (vedi
+ * [VoiceErrorPolicy.answerLost], che [GlassesVoice] scrive nel log).
  */
-class VoiceLaunch internal constructor(private val handle: ResponseHandle, val seq: Int) {
+class VoiceLaunch internal constructor(
+    private val handle: ResponseHandle,
+    val seq: Int,
+    private val onAnswered: (VoiceLaunch) -> Unit,
+) {
     private val answered = AtomicBoolean(false)
 
     /** Arrivo, SystemClock.elapsedRealtime. */
     val receivedAt: Long = SystemClock.elapsedRealtime()
+
+    /** Momento della risposta (SystemClock.elapsedRealtime), 0 = non ancora. */
+    @Volatile var answeredAt: Long = 0L
+        private set
 
     val isAnswered: Boolean get() = answered.get()
 
@@ -54,17 +68,25 @@ class VoiceLaunch internal constructor(private val handle: ResponseHandle, val s
             Log.w(TAG, "invocazione #$seq: risposta già data, ignoro ${if (ok) "success" else "failure"} \"$text\"")
             return false
         }
-        val delivered = try {
+        val accepted = try {
             if (ok) handle.sendSuccess(text) else handle.sendFailure(text)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.w(TAG, "invocazione #$seq: risposta non mandata: ${e.message}")
             false
+        } finally {
+            answeredAt = SystemClock.elapsedRealtime()
+            onAnswered(this)
         }
-        val ms = SystemClock.elapsedRealtime() - receivedAt
-        Log.i(TAG, "invocazione #$seq: ${if (ok) "sendSuccess" else "sendFailure"}(\"$text\") dopo $ms ms -> consegnata=$delivered")
-        return delivered
+        val ms = answeredAt - receivedAt
+        Log.i(
+            TAG,
+            "invocazione #$seq: ${if (ok) "sendSuccess" else "sendFailure"}(\"$text\") dopo $ms ms -> " +
+                "accettata=$accepted (consegna asincrona: un CHANNEL_NOT_CONNECTED o FAIL_TO_SEND_MESSAGE " +
+                "entro ${VoiceErrorPolicy.DELIVERY_WINDOW_MS} ms vuol dire persa)",
+        )
+        return accepted
     }
 
     private companion object {
@@ -82,14 +104,19 @@ class VoiceLaunch internal constructor(private val handle: ResponseHandle, val s
  *  - Meta AI apre o porta in primo piano l'app con un intent che ha l'extra `source` uguale a
  *    `meta-smart-glasses`: è tutto quello che controlla `isVoiceInvocationsIntent`
  *    (VoiceInvocationsUtilsKt.isValidCaller). Nessun filtro nel manifest dell'SDK: l'activity la
- *    sceglie Meta AI dal package name (nell'esempio BirdSpotter è l'activity del launcher);
+ *    sceglie Meta AI dal package name (nell'esempio BirdSpotter è l'activity del launcher).
+ *    L'intent si può falsificare (basta l'extra): da solo prepara, non avvia (vedi HeyMeta);
  *  - l'invocazione vera (LaunchApp con la risposta) arriva invece sul canale AIActions verso gli
  *    occhiali, aperto da [start]. Il flusso delle invocazioni ha replay 1 (MutableSharedFlow(1,
  *    16, DROP_OLDEST)): un collector arrivato un attimo dopo la riceve lo stesso.
  *
  * Il canale si tiene aperto per tutta la vita del processo, appena Jarvis è registrata (Meta AI
- * instrada solo alle app registrate), e si riapre dopo ogni errore (come BirdSpotter): un errore
- * non chiude le invocazioni, e senza riapertura un canale caduto resterebbe giù per sempre.
+ * instrada solo alle app registrate). Dopo un errore di canale ([VoiceErrorPolicy.reopens]) si
+ * chiude e si riapre (come BirdSpotter), ma solo dopo aver mandato le risposte ancora in sospeso:
+ * la chiusura ferma il coordinatore dell'SDK, e una risposta mandata dopo non arriverebbe più. Gli
+ * errori di un solo messaggio lasciano il canale aperto. Selettore: AutoDeviceSelector(), lo
+ * stesso della sessione con la lente (GlassesSession), quindi canale e sessione guardano lo
+ * stesso paio di occhiali.
  */
 object GlassesVoice {
     private const val TAG = "GlassesVoice"
@@ -104,6 +131,12 @@ object GlassesVoice {
     private val reopen = VoiceReopen()
     private val kicks = Channel<Unit>(Channel.CONFLATED)
 
+    /** LaunchApp ricevuti e non ancora risposti: la chiusura del canale li aspetta. */
+    private val pending = MutableStateFlow(0)
+
+    /** Ultima risposta mandata, per attribuirle un errore di invio che arriva subito dopo. */
+    @Volatile private var lastAnswered: VoiceLaunch? = null
+
     private val _state = MutableStateFlow(VoiceChannelState.OFF)
     val state: StateFlow<VoiceChannelState> = _state.asStateFlow()
 
@@ -116,11 +149,11 @@ object GlassesVoice {
     val launches: StateFlow<Int> = _launches.asStateFlow()
 
     /** Segnale dell'errore che chiude il canale corrente e fa riaprire il ciclo. */
-    private class Dropped : CancellationException("canale Hey Meta caduto")
+    private class Dropped(val initError: Boolean) : CancellationException("canale Hey Meta caduto")
 
     /**
-     * true = intent di Meta AI per un avvio a voce. Solo l'extra `source`, mai altro: chi lancia
-     * l'app con quell'extra a mano ottiene al più un turno o una live, come dal tile.
+     * true = intent con il marcatore di Meta AI per un avvio a voce. Solo l'extra `source`, che
+     * chiunque può mettere: chi lo riceve non deve avviare niente finché non arriva il LaunchApp.
      */
     fun isVoiceLaunchIntent(intent: Intent?): Boolean =
         intent != null && runCatching { isVoiceInvocationsIntent(intent) }.getOrDefault(false)
@@ -156,71 +189,95 @@ object GlassesVoice {
         kicks.trySend(Unit)
     }
 
+    private fun onAnswered(v: VoiceLaunch) {
+        lastAnswered = v
+        pending.update { (it - 1).coerceAtLeast(0) }
+    }
+
     private suspend fun runChannel(onLaunch: (VoiceLaunch) -> Unit) = coroutineScope {
         while (isActive) {
             _state.value = VoiceChannelState.STARTING
-            val stream = try {
-                Wearables.startVoiceInvocationsStream(AutoDeviceSelector())
+            var initError = false
+            var stream: VoiceInvocationsStream? = null
+            try {
+                val s = Wearables.startVoiceInvocationsStream(AutoDeviceSelector())
+                stream = s
+                Log.i(TAG, "canale Hey Meta aperto, in attesa di Meta AI")
+                listen(s, onLaunch)
+            } catch (dropped: Dropped) {
+                initError = dropped.initError
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.w(TAG, "canale Hey Meta non creato: ${e.message}")
-                null
-            }
-            if (stream != null) {
-                Log.i(TAG, "canale Hey Meta aperto, in attesa di Meta AI")
-                try {
-                    coroutineScope {
-                        launch {
-                            stream.state.collect { s ->
-                                Log.i(TAG, "canale Hey Meta: $s")
-                                _state.value = when (s) {
-                                    SessionState.STARTING -> VoiceChannelState.STARTING
-                                    SessionState.STARTED -> VoiceChannelState.LISTENING
-                                    SessionState.STOPPED -> VoiceChannelState.NO_DEVICE
-                                }
-                                if (s == SessionState.STARTED) {
-                                    reopen.onListening()
-                                    _lastError.value = null
-                                }
-                            }
-                        }
-                        launch {
-                            stream.invocations.collect { inv ->
-                                if (inv is LaunchApp) {
-                                    val vl = VoiceLaunch(inv.responseHandle, seq.incrementAndGet())
-                                    _launches.value = vl.seq
-                                    Log.i(TAG, "invocazione #${vl.seq}: LaunchApp da Meta AI")
-                                    try {
-                                        onLaunch(vl)
-                                    } catch (e: Exception) {
-                                        Log.w(TAG, "invocazione #${vl.seq}: gestione fallita: ${e.message}")
-                                        vl.failure("Jarvis ha avuto un errore")
-                                    }
-                                } else {
-                                    // Tipo nuovo di un SDK futuro: senza il suo handle non si può rispondere
-                                    Log.w(TAG, "invocazione di tipo sconosciuto ignorata: ${inv.javaClass.simpleName}")
-                                }
-                            }
-                        }
-                        // Un canale sano resta qui per tutta la sua vita: il primo errore lo chiude
-                        stream.errors.collect { e ->
-                            Log.w(TAG, "canale Hey Meta: errore ${e.name}: ${e.description}")
-                            _lastError.value = GlassesErrors.voice(e.name)
-                            throw Dropped()
-                        }
-                    }
-                } catch (dropped: Dropped) {
-                    // si riapre sotto
-                } finally {
-                    runCatching { stream.close() }
-                }
+                // Un'eccezione imprevista non deve spegnere il canale per tutta la vita del processo
+                Log.w(TAG, "canale Hey Meta: eccezione ${e.javaClass.simpleName}: ${e.message}")
+            } finally {
+                stream?.let { runCatching { it.close() } }
+                // Un intent arrivato col canale sano non deve tagliare l'attesa della prossima caduta
+                while (kicks.tryReceive().isSuccess) Unit
             }
             _state.value = VoiceChannelState.REOPENING
-            val wait = reopen.next()
+            val wait = reopen.next(initError)
             Log.i(TAG, "canale Hey Meta: riapro tra $wait ms")
             // Un avvio a voce arrivato come intent taglia l'attesa
             withTimeoutOrNull(wait) { kicks.receive() }
+        }
+    }
+
+    /** Ascolta un canale finché un errore di canale non lo chiude ([Dropped]). */
+    private suspend fun listen(stream: VoiceInvocationsStream, onLaunch: (VoiceLaunch) -> Unit): Unit = coroutineScope {
+        launch {
+            stream.state.collect { s ->
+                Log.i(TAG, "canale Hey Meta: $s")
+                _state.value = when (s) {
+                    SessionState.STARTING -> VoiceChannelState.STARTING
+                    SessionState.STARTED -> VoiceChannelState.LISTENING
+                    SessionState.STOPPED -> VoiceChannelState.NO_DEVICE
+                }
+                if (s == SessionState.STARTED) {
+                    reopen.onListening()
+                    _lastError.value = null
+                }
+            }
+        }
+        launch {
+            stream.invocations.collect { inv ->
+                if (inv is LaunchApp) {
+                    pending.update { it + 1 }
+                    val vl = VoiceLaunch(inv.responseHandle, seq.incrementAndGet(), ::onAnswered)
+                    _launches.value = vl.seq
+                    Log.i(TAG, "invocazione #${vl.seq}: LaunchApp da Meta AI")
+                    try {
+                        onLaunch(vl)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "invocazione #${vl.seq}: gestione fallita: ${e.message}")
+                        vl.failure("Jarvis ha avuto un errore")
+                    }
+                } else {
+                    // Tipo nuovo di un SDK futuro: senza il suo handle non si può rispondere
+                    Log.w(TAG, "invocazione di tipo sconosciuto ignorata: ${inv.javaClass.simpleName}")
+                }
+            }
+        }
+        // Un canale sano resta qui per tutta la sua vita: il primo errore di canale lo chiude
+        stream.errors.collect { e ->
+            Log.w(TAG, "canale Hey Meta: errore ${e.name}: ${e.description}")
+            _lastError.value = GlassesErrors.voice(e.name)
+            lastAnswered?.let { v ->
+                val since = SystemClock.elapsedRealtime() - v.answeredAt
+                if (VoiceErrorPolicy.answerLost(e.name, since)) {
+                    Log.w(TAG, "invocazione #${v.seq}: risposta probabilmente NON consegnata a Meta AI (${e.name} dopo $since ms)")
+                }
+            }
+            if (!VoiceErrorPolicy.reopens(e.name)) {
+                Log.i(TAG, "canale Hey Meta: ${e.name} riguarda un solo messaggio, il canale resta aperto")
+                return@collect
+            }
+            if (pending.value > 0) {
+                Log.i(TAG, "canale Hey Meta: ${pending.value} risposte in sospeso, chiudo dopo (al più ${VoiceErrorPolicy.PENDING_DRAIN_MS} ms)")
+                withTimeoutOrNull(VoiceErrorPolicy.PENDING_DRAIN_MS) { pending.first { it == 0 } }
+            }
+            throw Dropped(VoiceErrorPolicy.isInitError(e.name))
         }
     }
 }

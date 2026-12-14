@@ -23,7 +23,13 @@ class VoiceStartTest {
         intentSeen: Boolean = false,
         wakeTried: Boolean = false,
         canDrawOverlays: Boolean = true,
-    ) = Facts(elapsedMs, micPermission, busy, live, ready, intentSeen, wakeTried, canDrawOverlays)
+        launchSeen: Boolean = true,
+        intentUnlocked: Boolean = false,
+        channelListening: Boolean = true,
+    ) = Facts(
+        elapsedMs, micPermission, busy, live, ready, intentSeen, wakeTried, canDrawOverlays,
+        launchSeen, intentUnlocked, channelListening,
+    )
 
     // ── VoiceStartPolicy.decide ─────────────────────────────────────────────
 
@@ -70,17 +76,53 @@ class VoiceStartTest {
     }
 
     @Test fun timeouts_areOrdered() {
-        // Meta AI riceve sempre una risposta: l'esito arriva prima che scada l'attesa del LaunchApp
         assertTrue(VoiceStartPolicy.INTENT_GRACE_MS < VoiceStartPolicy.DEADLINE_MS)
-        assertTrue(VoiceStartPolicy.DEADLINE_MS < VoiceStartPolicy.HARD_TIMEOUT_MS)
-        assertTrue(VoiceStartPolicy.HARD_TIMEOUT_MS < VoiceStartPolicy.ANSWER_TIMEOUT_MS)
-        assertTrue(VoiceStartPolicy.ANSWER_TIMEOUT_MS <= 10_000)
+        assertTrue(VoiceStartPolicy.INTENT_ONLY_WAIT_MS < VoiceStartPolicy.DEADLINE_MS)
+        assertTrue(VoiceStartPolicy.DEADLINE_MS < VoiceStartPolicy.LAUNCH_WAIT_MS)
+        assertTrue(VoiceStartPolicy.LAUNCH_WAIT_MS < VoiceStartPolicy.HARD_TIMEOUT_MS)
+        // Meta AI riceve la risposta presto (BirdSpotter risponde all'arrivo): al più 3 s
+        assertTrue(VoiceStartPolicy.ANSWER_DEADLINE_MS <= 3_000)
+        assertTrue(VoiceStartPolicy.ANSWER_FIRST_MS < VoiceStartPolicy.ANSWER_DEADLINE_MS)
+        // La tolleranza sulla sessione chiusa copre la risposta
+        assertTrue(VoiceStartPolicy.VOICE_GRACE_MS > VoiceStartPolicy.ANSWER_DEADLINE_MS)
+    }
+
+    // ── solo l'intent (si può falsificare) ──────────────────────────────────
+
+    @Test fun intentAlone_withChannelListening_neverStarts() {
+        // Il LaunchApp autorizza: un intent con l'extra source, da solo, non accende la fotocamera
+        val f = facts(intentSeen = true, launchSeen = false, ready = true, intentUnlocked = true, channelListening = true, elapsedMs = 5_000)
+        assertEquals(Step.Wait, VoiceStartPolicy.decide(f, Mode.LIVE))
+        val late = f.copy(elapsedMs = VoiceStartPolicy.LAUNCH_WAIT_MS)
+        assertEquals(Step.Done(VoiceOutcome.Failed(VoiceOutcome.Why.NO_LAUNCH, Mode.LIVE)), VoiceStartPolicy.decide(late, Mode.LIVE))
+    }
+
+    @Test fun intentAlone_phoneLocked_neverStarts() {
+        val f = facts(intentSeen = true, launchSeen = false, ready = true, intentUnlocked = false, channelListening = false, elapsedMs = 5_000)
+        assertEquals(Step.Wait, VoiceStartPolicy.decide(f, Mode.LIVE))
+    }
+
+    @Test fun intentAlone_unlocked_channelDown_startsAfterTheWait() {
+        // Avvio a freddo a telefono sbloccato con il canale ancora da aprire
+        val f = facts(intentSeen = true, launchSeen = false, ready = true, intentUnlocked = true, channelListening = false, elapsedMs = 1_000)
+        assertEquals(Step.Wait, VoiceStartPolicy.decide(f, Mode.LIVE))
+        assertEquals(Step.StartNow, VoiceStartPolicy.decide(f.copy(elapsedMs = VoiceStartPolicy.INTENT_ONLY_WAIT_MS), Mode.LIVE))
+    }
+
+    @Test fun intentAlone_whileBusy_isOnlyAcknowledged() {
+        val f = facts(intentSeen = true, launchSeen = false, busy = true, live = true)
+        assertEquals(Step.Done(VoiceOutcome.AlreadyActive(live = true)), VoiceStartPolicy.decide(f, Mode.LIVE))
+    }
+
+    @Test fun launchAppArrives_afterTheIntent_starts() {
+        val f = facts(intentSeen = true, launchSeen = true, ready = true, channelListening = true, elapsedMs = 700)
+        assertEquals(Step.StartNow, VoiceStartPolicy.decide(f, Mode.TURN))
     }
 
     // ── VoiceStartPolicy.reply ──────────────────────────────────────────────
 
     @Test fun replies() {
-        assertEquals(VoiceReply(true, "Jarvis Live in ascolto"), VoiceStartPolicy.reply(VoiceOutcome.Started(Mode.LIVE)))
+        assertEquals(VoiceReply(true, "Jarvis Live si avvia"), VoiceStartPolicy.reply(VoiceOutcome.Started(Mode.LIVE)))
         assertEquals(VoiceReply(true, "Jarvis ti ascolta"), VoiceStartPolicy.reply(VoiceOutcome.Started(Mode.TURN)))
         assertEquals(VoiceReply(true, "Jarvis Live è già attivo"), VoiceStartPolicy.reply(VoiceOutcome.AlreadyActive(true)))
         assertEquals(VoiceReply(true, "Jarvis è già attivo"), VoiceStartPolicy.reply(VoiceOutcome.AlreadyActive(false)))
@@ -95,6 +137,9 @@ class VoiceStartTest {
             assertFalse(r.success)
             assertTrue("$why: testo troppo lungo per Meta AI", r.text.length in 10..60)
         }
+        val pending = VoiceStartPolicy.pendingReply()
+        assertTrue(pending.success)
+        assertTrue(pending.text.length in 10..60)
     }
 
     // ── VoiceAttempts ───────────────────────────────────────────────────────
@@ -153,5 +198,35 @@ class VoiceStartTest {
         assertFalse(late.isNew)
         assertTrue(late.attempt.result.isCompleted)
         assertEquals(VoiceOutcome.Started(Mode.LIVE), late.attempt.result.getCompleted())
+    }
+
+    @Test fun intent_doesNotJoinAFinishedAttempt() {
+        // Un LaunchApp arrivato senza intent e già concluso: il nuovo intent apre un tentativo
+        // suo, che mostra l'activity sopra la schermata di blocco e prende il microfono
+        val a = attempts()
+        val first = a.onInvocation().attempt
+        a.finish(first, VoiceOutcome.Started(Mode.LIVE))
+        now += 3_000
+        val i = a.onIntent()
+        assertTrue(i.isNew)
+        assertNotSame(first, i.attempt)
+    }
+
+    @Test fun launchApp_doesNotJoinAnAttemptThatWaitedForIt() {
+        val a = attempts()
+        val first = a.onIntent().attempt
+        a.finish(first, VoiceOutcome.Failed(VoiceOutcome.Why.NO_LAUNCH, Mode.LIVE))
+        now += VoiceStartPolicy.LAUNCH_WAIT_MS + 500
+        val l = a.onInvocation()
+        assertTrue(l.isNew)
+        assertNotSame(first, l.attempt)
+    }
+
+    @Test fun intentUnlocked_isRecorded() {
+        val a = attempts()
+        val locked = a.onIntent(unlocked = false).attempt
+        assertFalse(locked.intentUnlocked)
+        now += VoiceStartPolicy.JOIN_WINDOW_MS
+        assertTrue(a.onIntent(unlocked = true).attempt.intentUnlocked)
     }
 }

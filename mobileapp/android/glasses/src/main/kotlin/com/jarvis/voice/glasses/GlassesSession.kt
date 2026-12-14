@@ -140,7 +140,11 @@ class GlassesSession(private val scope: CoroutineScope) {
     /** Comando dagli occhiali. Gira sul collector del DAT: va solo accodato, niente lavoro pesante. */
     @Volatile var onInput: ((GlassesInput) -> Unit)? = null
 
-    /** Una sessione fermata da chi indossa gli occhiali si chiude invece di riagganciarsi. */
+    /**
+     * Una sessione fermata da chi indossa gli occhiali si chiude invece di riagganciarsi. Letto
+     * alla fermata e di nuovo dopo [WEARER_CHECK_DELAY_MS] (un "Hey Meta" lo spegne per qualche
+     * secondo, vedi HeyMeta.inVoiceGrace).
+     */
     @Volatile var wearerCloseEnabled: () -> Boolean = { false }
 
     /** Sessione chiusa da chi indossa gli occhiali (gesto di uscita della band, Meta AI, un'altra app). */
@@ -475,6 +479,13 @@ class GlassesSession(private val scope: CoroutineScope) {
             if (!wanted || session !== s) return@launch
             val g = GlassesSdk.firstGlasses()
             val err = lastSessionError
+            // Riletto dopo l'attesa: un "Hey Meta" arrivato nel frattempo lo spegne (Meta AI che
+            // prende la lente non è il gesto di uscita)
+            if (!wearerCloseEnabled()) {
+                Log.i(tag, "sessione ferma (errore ${err ?: "-"}), chiusura di chi indossa non attiva adesso: riaggancio")
+                scheduleReconnect()
+                return@launch
+            }
             if (!GlassesControls.endedByWearer(err, g?.link, g?.hingeOpen, g?.worn)) {
                 Log.i(tag, "sessione ferma (errore ${err ?: "-"}, link ${g?.link}, cerniera aperta ${g?.hingeOpen}, indossati ${g?.worn}): riaggancio")
                 scheduleReconnect()
