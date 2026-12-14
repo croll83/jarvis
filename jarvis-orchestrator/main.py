@@ -1253,6 +1253,9 @@ class LiveSession:
     muted: bool = False                   # il mute della stanza e' partito per questa sessione
     identify_attempts: int = 0            # POST /api/live/{call_id}/identify gia' fatti
     requested_at: Optional[float] = None  # monotonic del live_start, per la latenza di apertura
+    # Da dove l'utente ha avviato la live sul peer (DIAGNOSI-066, sez. 7): "hey_meta" |
+    # "webapp" | "tap", solo diagnostico. Non cambia origin (che decide accept tardivo e mute).
+    via: Optional[str] = None
 
 
 _live_sessions: Dict[str, LiveSession] = {}
@@ -1696,14 +1699,18 @@ def _hub_offer_extra(session: LiveSession) -> dict:
     origin: phrase | wake | tap. identified: false = l'hub offre il tool identifica_chi_parla.
     command: il peer ha gia' sentito una richiesta dopo la wake (lo sovrascrive il peer col
     suo VAD sul buffer del comando, prima dell'offer). quick: l'hub puo' chiudere la
-    sessione rapida (19.12 D3) se command e' vero; solo per wake e tap.
+    sessione rapida (19.12 D3) se command e' vero; solo per wake e tap. via: come l'utente
+    ha avviato la live sul peer, solo se il peer l'ha detto nel live_start (l'hub lo registra).
     """
-    return {
+    extra = {
         "origin": session.origin,
         "identified": session.identified,
         "command": session.command,
         "quick": bool(config.VOICE_LIVE_QUICK_SESSION and session.origin in _LIVE_REQUEST_TRIGGERS),
     }
+    if session.via:
+        extra["via"] = session.via
+    return extra
 
 
 async def start_live_session(
@@ -1720,6 +1727,7 @@ async def start_live_session(
     req_id: Optional[str] = None,
     command: bool = False,
     requested_at: Optional[float] = None,
+    via: Optional[str] = None,
 ) -> LiveSession:
     """Create and register a new live session for a device.
 
@@ -1752,6 +1760,7 @@ async def start_live_session(
         identified=_speaker_known(speaker_id, speaker_name),
         command=bool(command),
         requested_at=requested_at,
+        via=via,
     )
     if backend is None:
         backend = _live_session_backend(device_id, use_internal_speaker)
@@ -1965,7 +1974,7 @@ def has_hub_live_session(device_id: str) -> bool:
 # ---------------------------------------------------------------------------
 # Il peer chiede, l'orchestrator decide. Messaggi (sulla WS del device o del relay):
 #   peer -> orch  live_start{req_id, trigger:"wake"|"tap", preroll?{codec,rate,b64},
-#                            postroll?{...}, command?}
+#                            postroll?{...}, command?, via?:"hey_meta"|"webapp"|"tap"}
 #                 live_cancel{req_id}
 #                 live_session_active{call_id}   (all'accept dell'hub: da qui la stanza si muta)
 #                 wake_preroll{req_id?, preroll{...} | b64, score?, model?}   (shadow / cancello)
@@ -1978,6 +1987,17 @@ _LIVE_REQUEST_TRIGGERS = ("wake", "tap")
 # classico; con gli altri parte il turno classico in locale.
 LIVE_DECLINE_REASONS = ("disabled", "hub_off", "hub_down", "busy", "duplicate", "enrollment",
                         "voice_gate")
+# Campo facoltativo `via` del live_start (DIAGNOSI-066, sez. 7): come l'utente ha avviato la
+# live sul peer (app degli occhiali: "Hey Meta, apri l'app Jarvis", Web App Jarvis Live, tocco).
+# Solo per i log e per l'hub; un valore sconosciuto si ignora.
+LIVE_VIA_VALUES = ("hey_meta", "webapp", "tap")
+
+
+def _live_via(raw) -> Optional[str]:
+    if not isinstance(raw, str):
+        return None
+    via = raw.strip().lower()
+    return via if via in LIVE_VIA_VALUES else None
 
 
 @dataclass
@@ -2097,9 +2117,11 @@ async def handle_live_start(device_id: str, msg: dict) -> None:
     msg = msg if isinstance(msg, dict) else {}
     req_id = str(msg.get("req_id") or "").strip()[:64]
     trigger = str(msg.get("trigger") or "").strip().lower()
+    via = _live_via(msg.get("via"))
+    via_log = f", via={via}" if via else (", via=?" if "via" in msg else "")
 
     async def decline(reason: str) -> None:
-        logger.info(f"🎙️ live_start {device_id} ({trigger or '?'}, req={req_id}) rifiutato: {reason}")
+        logger.info(f"🎙️ live_start {device_id} ({trigger or '?'}{via_log}, req={req_id}) rifiutato: {reason}")
         await _send_live_message(device_id, {"type": "live_declined", "req_id": req_id, "reason": reason})
 
     if not req_id or trigger not in _LIVE_REQUEST_TRIGGERS:
@@ -2194,9 +2216,9 @@ async def handle_live_start(device_id: str, msg: dict) -> None:
             location_id=location, room=room,
             media_player_id=None if use_internal else cfg.get("output_speaker"),
             use_internal_speaker=use_internal, backend="hub", origin=trigger, req_id=req_id,
-            command=bool(msg.get("command")), requested_at=t0)
+            command=bool(msg.get("command")), requested_at=t0, via=via)
         if _live_sessions.get(device_id) is session:
-            logger.info(f"🎙️ live_start {device_id} ({trigger}, req={req_id}) -> live_session_start "
+            logger.info(f"🎙️ live_start {device_id} ({trigger}{via_log}, req={req_id}) -> live_session_start "
                         f"call_id={session.hub_call_id} speaker={speaker_name} "
                         f"identified={session.identified} in {int((time.monotonic() - t0) * 1000)}ms")
     except Exception as e:
@@ -2247,7 +2269,7 @@ async def handle_live_session_active(device_id: str, call_id: Optional[str]) -> 
     took = (f", {time.monotonic() - session.requested_at:.2f}s dal live_start"
             if session.requested_at else "")
     logger.info(f"🎙️ live_session_active {device_id} call_id={session.hub_call_id} "
-                f"origin={session.origin}{took}")
+                f"origin={session.origin}{f' via={session.via}' if session.via else ''}{took}")
     if session.origin in _LIVE_REQUEST_TRIGGERS and not session.muted:
         _start_room_mute(session)
 

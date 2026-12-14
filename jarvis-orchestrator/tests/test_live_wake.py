@@ -292,6 +292,59 @@ class LiveStartIdentity(_Base):
         await self.live_start(command=True)
         self.assertEqual(self.ws.sent[0]["offer_extra"]["command"], True)
 
+    async def test_via_from_the_peer_reaches_offer_extra_and_the_log(self):
+        # DIAGNOSI-066 sez. 7: come l'utente ha avviato la live (Hey Meta, Web App, tocco)
+        self.cfg[DEV] = self.make_cfg(device_type="AndroidPhone", forced_user_id=MARCO,
+                                      use_internal_speaker=True, output_speaker=None)
+        with self.assertLogs("JARVIS_MAIN", level="INFO") as logs:
+            session = await self.live_start(trigger="tap", req_id="hm-1", via=" Hey_Meta ")
+            await main.handle_live_session_active(DEV, session.hub_call_id)
+            await self.settle()
+        self.assertEqual(session.via, "hey_meta")
+        self.assertEqual(session.origin, "tap", "via does not change origin")
+        msg = self.ws.sent[0]
+        self.assertEqual(msg["origin"], "tap")
+        self.assertEqual(msg["offer_extra"], {"origin": "tap", "identified": True,
+                                              "command": False, "quick": True,
+                                              "via": "hey_meta"})
+        self.assertTrue(any("(tap, via=hey_meta, req=hm-1) -> live_session_start" in line
+                            for line in logs.output), logs.output)
+        self.assertTrue(any("live_session_active" in line and "origin=tap via=hey_meta" in line
+                            for line in logs.output), logs.output)
+
+    async def test_each_known_via_is_carried(self):
+        for i, via in enumerate(("hey_meta", "webapp", "tap")):
+            main._live_sessions.pop(DEV, None)
+            self.ws.sent.clear()
+            session = await self.live_start(trigger="tap", req_id=f"v{i}", via=via)
+            self.assertEqual(session.via, via)
+            self.assertEqual(self.ws.sent[0]["offer_extra"]["via"], via)
+
+    async def test_unknown_or_missing_via_is_not_forwarded(self):
+        for i, via in enumerate(("meta", 3, None, "", "x" * 300, {"a": 1})):
+            main._live_sessions.pop(DEV, None)
+            self.ws.sent.clear()
+            with self.assertLogs("JARVIS_MAIN", level="INFO") as logs:
+                session = await self.live_start(trigger="tap", req_id=f"u{i}", via=via)
+            self.assertIsNone(session.via)
+            self.assertNotIn("via", self.ws.sent[0]["offer_extra"])
+            self.assertTrue(any("via=?" in line for line in logs.output), logs.output)
+        main._live_sessions.pop(DEV, None)
+        self.ws.sent.clear()
+        with self.assertLogs("JARVIS_MAIN", level="INFO") as logs:
+            session = await self.live_start(trigger="tap", req_id="none")
+        self.assertIsNone(session.via)
+        self.assertNotIn("via", self.ws.sent[0]["offer_extra"])
+        self.assertFalse(any("via=" in line for line in logs.output), logs.output)
+
+    async def test_via_is_logged_on_a_decline_too(self):
+        self.cfg.pop(DEV)
+        with self.assertLogs("JARVIS_MAIN", level="INFO") as logs:
+            await self.live_start(trigger="tap", req_id="d1", via="webapp")
+        self.assertEqual(self.declined(), [("d1", "disabled")])
+        self.assertTrue(any("(tap, via=webapp, req=d1) rifiutato: disabled" in line
+                            for line in logs.output), logs.output)
+
     async def test_unreachable_device_leaves_no_session_and_no_request(self):
         wsh._persistent_connections.pop(DEV, None)
         await self.live_start()
