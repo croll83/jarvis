@@ -9,7 +9,7 @@ package com.jarvis.voice.glasses
  *
  * | livello | fuori dalla FM | dentro la FM |
  * |:-|:-|:-|
- * | 1 avviso | card d'avviso | `NAV` pieno (l'avviso aspetta, dura 8 s) |
+ * | 1 avviso | card d'avviso | `NAV` pieno; l'avviso aspetta ([LensArbiterDecision.alertDeferred]) e compare dopo |
  * | 2 conferma | card di conferma con la riga di navigazione nel meta | `NAV` pieno, la conferma aspetta al più [CONFIRM_WAIT_MS] |
  * | 3 manovra | - | `NAV` pieno |
  * | 4 contenuto | il contenuto per al più [CONTENT_MAX_MS] (liste con scelta: finché si sceglie) | in coda |
@@ -48,9 +48,12 @@ class LayeredLensArbiter(private val window: ManeuverWindow = ManeuverWindow()) 
             return today(input)
         }
         val now = input.nowMs
+        // Qualcosa in coda per la manovra: solo allora la FM può rilasciarsi dopo la durata massima
+        val queued = input.alert != null || input.confirm != null ||
+            input.content?.let { it.tag.isEmpty() || it.tag !in retired } == true
         val w = window.update(
             now, nav.distanceToStepM, nav.timeToStepS, nav.speedMps, nav.walking,
-            nav.startedAtMs, nav.reroutedAtMs, nav.rerouting, nav.arrived,
+            nav.startedAtMs, nav.reroutedAtMs, nav.rerouting, nav.arrived, queued,
         )
         lastWindow = w
         val full = nav.full?.takeIf { !nav.hiddenUntilWindow }
@@ -70,14 +73,20 @@ class LayeredLensArbiter(private val window: ManeuverWindow = ManeuverWindow()) 
             confirmWaitSince = null
         }
 
-        fun decision(card: LensCard?, layer: LensLayer, contentDeferred: Boolean = false, confirmDeferred: Boolean = false): LensArbiterDecision {
+        fun decision(
+            card: LensCard?, layer: LensLayer, contentDeferred: Boolean = false, confirmDeferred: Boolean = false,
+            alertDeferred: Boolean = false,
+        ): LensArbiterDecision {
             if (layer != LensLayer.CONTENT) contentLastAt = null
-            return LensArbiterDecision(card, layer, maneuverWindow = w.open, contentDeferred = contentDeferred, confirmDeferred = confirmDeferred)
+            return LensArbiterDecision(
+                card, layer, maneuverWindow = w.open, contentDeferred = contentDeferred,
+                confirmDeferred = confirmDeferred, alertDeferred = alertDeferred,
+            )
         }
 
-        // 1. avviso
+        // 1. avviso (dentro la FM aspetta: il chiamante ne ferma la scadenza, compare dopo)
         input.alert?.let { alert ->
-            return if (fm) decision(full, LensLayer.MANEUVER, contentDeferred = content != null, confirmDeferred = confirm != null)
+            return if (fm) decision(full, LensLayer.MANEUVER, contentDeferred = content != null, confirmDeferred = confirm != null, alertDeferred = true)
             else decision(alert, LensLayer.ALERT)
         }
         // 2. conferma

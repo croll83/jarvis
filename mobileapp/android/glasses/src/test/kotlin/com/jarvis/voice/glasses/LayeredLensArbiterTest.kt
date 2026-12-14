@@ -223,6 +223,21 @@ class LayeredLensArbiterTest {
         val d = a.decide(input(now = t0 + 1_000, nav = near(), alert = alert, live = live))
         assertEquals(full, d.card)
         assertEquals(LensLayer.MANEUVER, d.layer)
+        // L'avviso aspetta: il chiamante ne ferma la scadenza
+        assertTrue(d.alertDeferred)
+        assertFalse(a.decide(input(now = t0 + 2_000, nav = near(), live = live)).alertDeferred)
+    }
+
+    @Test fun window_atTrafficLightWithoutQueue_neverReleased_withQueueReleased() {
+        val a = LayeredLensArbiter()
+        // 3 minuti fermi a 150 m dalla svolta con "solo manovre": la mappa resta (niente chiusure ogni minuto)
+        for (i in 0..180) {
+            val d = a.decide(input(now = t0 + i * 1_000L, nav = near(LensNavMode.MANEUVERS_ONLY).copy(speedMps = 0f)))
+            assertEquals("t=$i", full, d.card)
+        }
+        // Arriva un contenuto: la finestra (aperta da più di 60 s) si rilascia e il contenuto passa
+        val d = a.decide(input(now = t0 + 181_000, nav = near(LensNavMode.MANEUVERS_ONLY).copy(speedMps = 0f), content = content))
+        assertEquals(content, d.card)
     }
 
     // ── lente nascosta ──

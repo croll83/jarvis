@@ -66,9 +66,11 @@ import com.jarvis.voice.mobile.glasses.Hint
 import com.jarvis.voice.mobile.glasses.SectionTitle
 import com.jarvis.voice.mobile.ui.AuroraBackground
 import com.jarvis.voice.mobile.ui.JarvisColors
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
@@ -89,6 +91,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 class NavDebugActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (savedInstanceState == null) resumeIfAsked(intent)
         setContent {
             GlassesTheme {
                 AuroraBackground { NavDebugScreen(onClose = { finish() }) }
@@ -96,10 +99,33 @@ class NavDebugActivity : ComponentActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        resumeIfAsked(intent)
+    }
+
+    /** Dalla notifica "Navigazione interrotta": riprende l'ultima navigazione reale, se vale ancora. */
+    private fun resumeIfAsked(i: Intent?) {
+        if (i?.getBooleanExtra(EXTRA_RESUME, false) != true) return
+        i.removeExtra(EXTRA_RESUME)
+        com.jarvis.voice.mobile.glasses.NavNotification.cancelInterrupted(this)
+        val engine = Nav.engine(this)
+        val r = engine.interrupted() ?: return
+        NavLog.i("JarvisNavEngine", "ripresa della navigazione interrotta (modo ${r.mode.name.lowercase()})")
+        engine.start(r.destination, r.mode)
+    }
+
     companion object {
+        private const val EXTRA_RESUME = "com.jarvis.voice.glasses.NAV_RESUME"
+
         fun intent(context: Context): Intent = Intent(context, NavDebugActivity::class.java).apply {
             if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
+
+        /** Per la notifica "Navigazione interrotta": apre la schermata e riprende. */
+        fun resumeIntent(context: Context): Intent = Intent(context, NavDebugActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            .putExtra(EXTRA_RESUME, true)
     }
 }
 
@@ -180,9 +206,7 @@ fun NavDebugScreen(onClose: () -> Unit) {
         }
     }
 
-    // Anteprima: stesso disegno della lente (Nav.renderer). Il renderer tiene 3 bitmap a rotazione
-    // per modo e la lente ne ha una in volo: l'anteprima consuma anche lei il giro, quindi solo a
-    // richiesta e copiando subito
+    // Anteprima: stesso disegno della lente (Nav.renderer), solo a richiesta e sempre in copia
     DisposableEffect(preview) {
         GlassesLink.navPreviewWanted = preview
         onDispose { GlassesLink.navPreviewWanted = false }
@@ -195,10 +219,14 @@ fun NavDebugScreen(onClose: () -> Unit) {
         }
         val renderer = Nav.renderer(ctx)
         while (true) {
-            val f = runCatching {
-                renderer.render(engine.state.value, engine.location.value, NavFrameMode.FULL, SystemClock.elapsedRealtime())
-            }.getOrNull()
-            frame = f?.bitmap?.copy(Bitmap.Config.ARGB_8888, false)
+            // Disegno (decodifica dei tile compresa) fuori dal thread principale; copia sotto il
+            // lock del renderer, così un pilota della lente partito nel frattempo non la sporca
+            val f = withContext(Dispatchers.Default) {
+                runCatching {
+                    renderer.snapshot(engine.state.value, engine.location.value, NavFrameMode.FULL, SystemClock.elapsedRealtime())
+                }.getOrNull()
+            }
+            frame = f?.bitmap
             frameInfo = f?.info?.let { "fotogramma ${it.seq}, disegno ${it.drawMs} ms, tile mancanti ${it.tilesMissing}" }
                 ?: "nessun fotogramma (navigazione ferma o disegno non pronto)"
             delay(1_000)
@@ -234,6 +262,27 @@ fun NavDebugScreen(onClose: () -> Unit) {
             if (state !is NavState.Idle) {
                 Button(onClick = { engine.stop() }, colors = ButtonDefaults.buttonColors(containerColor = JarvisColors.red)) {
                     Text("Ferma")
+                }
+            }
+        }
+        val interrupted = remember(tick, state) { engine.interrupted() }
+        interrupted?.let { r ->
+            CheckCard(
+                state = CheckState.KO,
+                title = "Navigazione interrotta",
+                detail = "Android ha chiuso Jarvis durante una navigazione (${modeLabel(r.mode)}). Si può riprendere " +
+                    "per mezz'ora dall'avvio.",
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = {
+                        com.jarvis.voice.mobile.glasses.NavNotification.cancelInterrupted(ctx)
+                        engine.start(r.destination, r.mode)
+                    }) { Text("Riprendi") }
+                    TextButton(onClick = {
+                        engine.dismissInterrupted()
+                        com.jarvis.voice.mobile.glasses.NavNotification.cancelInterrupted(ctx)
+                        tick++
+                    }) { Text("Dimentica") }
                 }
             }
         }

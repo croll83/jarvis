@@ -8,9 +8,15 @@ import android.graphics.Bitmap
  * LensCard.Kind.NAV o NAV_STRIP.
  */
 
-/** Composizione: [FULL] = mappa a tutto schermo 600x600, [STRIP] = banda in alto 600x150. */
+/**
+ * Composizione: [FULL] = mappa a tutto schermo 600x600; [FULL_BUTTON] = la stessa alta 520 per
+ * lasciare sotto il tasto "Nascondi" (DESIGN 1.4: "600x520 con un pulsante sotto"), così la
+ * colonna immagine più tasto sta nei 600 px della lente senza scorrere; [STRIP] = banda in alto
+ * 600x150.
+ */
 enum class NavFrameMode(val width: Int, val height: Int) {
     FULL(600, 600),
+    FULL_BUTTON(600, 520),
     STRIP(600, 150),
 }
 
@@ -50,11 +56,11 @@ class NavFrame(val bitmap: Bitmap, val info: NavFrameInfo)
 /**
  * Disegna la navigazione. Implementazione: [NavMapRenderer], istanza unica da [Nav.renderer].
  *
- * Contratto dei buffer: il renderer tiene [BUFFERS] bitmap per modo e le usa a rotazione; la
- * bitmap restituita resta intatta per le successive [BUFFERS] - 1 chiamate di [render] con lo
- * stesso modo. Il DAT legge la bitmap in modo asincrono durante `sendContent` (la comprime su un
- * suo dispatcher): chi manda non deve avere in volo più di [BUFFERS] - 1 fotogrammi dello stesso
- * modo (il pilota della lente ne ha al più uno).
+ * Contratto dei buffer: il renderer tiene [BUFFERS] bitmap per modo. Non ridisegna mai la bitmap
+ * dell'ultimo fotogramma adottato ([adopt]: la card di navigazione corrente) né quella
+ * dell'ultimo mandato ([markSent]: la card sulla lente, che il pilota può rimandare); i fotogrammi
+ * non adottati si riusano subito. Il DAT legge la bitmap in modo asincrono durante `sendContent`
+ * (la comprime su un suo dispatcher): il pilota manda solo card adottate, una per volta.
  *
  * Thread: [render] e [markSent] da un solo thread alla volta, mai il principale (disegno fino a
  * decine di ms); i tile mancanti si scaricano in background ([MapTileSource]) e compaiono al
@@ -76,11 +82,23 @@ interface NavFrameSource {
      */
     fun markSent(info: NavFrameInfo)
 
+    /**
+     * Il fotogramma [info] è diventato la card di navigazione corrente: la sua bitmap non si
+     * ridisegna finché non ne viene adottato un altro dello stesso modo.
+     */
+    fun adopt(info: NavFrameInfo)
+
+    /**
+     * Come [render] ma restituisce una COPIA della bitmap, fatta sotto lo stesso lock del disegno
+     * (anteprima della schermata di debug a servizio spento). Mai dal thread principale.
+     */
+    fun snapshot(state: NavState, fix: NavFix?, mode: NavFrameMode, nowMs: Long): NavFrame?
+
     /** Libera le bitmap (fine navigazione). Il [render] successivo le ricrea. */
     fun release()
 
     companion object {
-        /** Bitmap per modo a rotazione (doppio buffer più una di margine). */
+        /** Bitmap per modo: adottata, mandata, più una libera per disegnare. */
         const val BUFFERS = 3
     }
 }

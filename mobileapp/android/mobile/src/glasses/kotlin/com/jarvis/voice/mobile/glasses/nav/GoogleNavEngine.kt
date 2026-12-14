@@ -72,7 +72,9 @@ class GoogleNavEngine(private val app: Application) : NavEngine {
     }
 
     private var navigator: Navigator? = null
-    private var keySet = false
+    @Volatile private var keySet = false
+    /** Controlli di fila con `isGuidanceRunning` falso in guida (routeTick, ogni [ROUTE_REFRESH_MS]). */
+    private var guidanceOffTicks = 0
     private var gen = 0
     private var session: Session? = null
     private var retryAttempt = 0
@@ -80,6 +82,8 @@ class GoogleNavEngine(private val app: Application) : NavEngine {
     private var startedAtMs = 0L
     private var routeVersion = 0
     private var fullRoute: List<GeoPoint> = emptyList()
+    /** Tratto del percorso trovato all'ultima lettura: la ricerca riparte da lì in avanti. */
+    private var routeHint = 0
     private var route: NavRoute? = null
     private var roadSnapped: RoadSnappedLocationProvider? = null
     private var audio: NavAudioPolicy? = null
@@ -88,7 +92,11 @@ class GoogleNavEngine(private val app: Application) : NavEngine {
 
     override fun hasApiKey(): Boolean = NavKeys.hasMapsApiKey(app)
 
-    override fun termsAccepted(): Boolean = runCatching { NavigationApi.areTermsAccepted(app) }.getOrDefault(false)
+    /** La chiave prima del controllo: non è detto che la 7.9.1 risponda senza. */
+    override fun termsAccepted(): Boolean = runCatching {
+        ensureKey()
+        NavigationApi.areTermsAccepted(app)
+    }.getOrDefault(false)
 
     override fun showTerms(activity: Activity, onResult: (accepted: Boolean) -> Unit) {
         onMain {
@@ -99,7 +107,7 @@ class GoogleNavEngine(private val app: Application) : NavEngine {
             try {
                 NavigationApi.showTermsAndConditionsDialog(activity, COMPANY) { accepted ->
                     main.post {
-                        Log.i(TAG, "termini Google: ${if (accepted) "accettati" else "rifiutati"}")
+                        NavLog.i(TAG, "termini Google: ${if (accepted) "accettati" else "rifiutati"}")
                         onResult(accepted)
                     }
                 }
@@ -120,9 +128,10 @@ class GoogleNavEngine(private val app: Application) : NavEngine {
         val was = _state.value
         gen++
         session = null
+        clearResume()
         teardown()
         _state.value = NavState.Idle
-        if (was !is NavState.Idle) Log.i(TAG, "navigazione fermata")
+        if (was !is NavState.Idle) NavLog.i(TAG, "navigazione fermata")
     }
 
     // ── avvio ─────────────────────────────────────────────────────────────
@@ -136,7 +145,16 @@ class GoogleNavEngine(private val app: Application) : NavEngine {
         if (!termsAccepted()) return fail(NavError.TERMS_NOT_ACCEPTED, "Termini Google da accettare nella schermata Navigazione")
         if (!hasLocationPermission()) return fail(NavError.LOCATION_PERMISSION, "Permesso di posizione precisa mancante")
         _state.value = NavState.Routing(s.label, s.mode, simulated = s.simulation != null)
-        Log.i(TAG, "navigazione avviata: modo ${s.mode.name.lowercase()}" +
+        // Navigazione reale: si ricorda per "Navigazione interrotta" se il processo muore (1.8)
+        if (s.simulation == null) saveResume(s) else clearResume()
+        // Calcolo del percorso senza risposta (rete appesa senza NETWORK_ERROR): non resta per sempre
+        main.postAtTime({
+            if (g == gen && _state.value is NavState.Routing) {
+                Log.w(TAG, "percorso non calcolato in ${NavGuidance.ROUTING_TIMEOUT_MS / 1000} s")
+                fail(NavError.NETWORK, "Percorso non calcolato: rete lenta o assente")
+            }
+        }, timers, SystemClock.uptimeMillis() + NavGuidance.ROUTING_TIMEOUT_MS)
+        NavLog.i(TAG, "navigazione avviata: modo ${s.mode.name.lowercase()}" +
             (s.simulation?.let { ", simulata x${it.speedMultiplier}" } ?: "") +
             ", destinazione ${if (s.destination is NavDestination.Place) "place id" else "coordinate"}")
         // Il nostro servizio resta acceso e prende il tipo location, se può (compito 12)
@@ -192,7 +210,7 @@ class GoogleNavEngine(private val app: Application) : NavEngine {
     private fun configure(n: Navigator) {
         runCatching { n.setHeadsUpNotificationEnabled(false) }
             .onFailure { Log.w(TAG, "heads-up non spente: ${it.javaClass.simpleName}") }
-        Log.i(TAG, "navigator pronto (Navigation SDK ${runCatching { NavigationApi.getNavSDKVersion() }.getOrDefault("?")})")
+        NavLog.i(TAG, "navigator pronto (Navigation SDK ${runCatching { NavigationApi.getNavSDKVersion() }.getOrDefault("?")})")
     }
 
     private fun onNavigator(g: Int, s: Session, n: Navigator) {
@@ -222,7 +240,7 @@ class GoogleNavEngine(private val app: Application) : NavEngine {
 
     private fun onRoute(g: Int, s: Session, n: Navigator, status: Navigator.RouteStatus) {
         if (status == Navigator.RouteStatus.ROUTE_CANCELED) {
-            Log.i(TAG, "percorso annullato da una richiesta più nuova")
+            NavLog.i(TAG, "percorso annullato da una richiesta più nuova")
             return
         }
         NavGuidance.routeStatus(status.name)?.let { f ->
@@ -266,7 +284,7 @@ class GoogleNavEngine(private val app: Application) : NavEngine {
         _state.value = NavGuidance.guidingStarted(_state.value, startedAtMs, route)
         NavMetrics.start(app, voice)
         main.postAtTime(routeTick, timers, SystemClock.uptimeMillis() + ROUTE_REFRESH_MS)
-        Log.i(TAG, "guida avviata: ${fullRoute.size} punti di percorso, servizio NavInfo ${if (registered) "registrato" else "assente"}")
+        NavLog.i(TAG, "guida avviata: ${fullRoute.size} punti di percorso, servizio NavInfo ${if (registered) "registrato" else "assente"}")
     }
 
     // ── durante la guida ──────────────────────────────────────────────────
@@ -276,22 +294,49 @@ class GoogleNavEngine(private val app: Application) : NavEngine {
         NavMetrics.onNavInfo()
         val prev = _state.value
         val next = NavGuidance.onNavInfo(prev, snap, SystemClock.elapsedRealtime(), System.currentTimeMillis(), startedAtMs, route)
+        if (snap.navState == NavGuidance.SDK_STOPPED && prev is NavState.Guiding) {
+            // Lo stop lo decide il controllo di routeTick (isGuidanceRunning): qui solo il log
+            if (!stoppedSeen) NavLog.i(TAG, "NavInfo: guida STOPPED secondo l'SDK")
+            stoppedSeen = true
+        } else {
+            stoppedSeen = false
+        }
         if (next === prev) return
         val p = prev as? NavState.Guiding
         val n = next as? NavState.Guiding
         if (n != null && (p == null || p.step?.stepNumber != n.step?.stepNumber || p.rerouting != n.rerouting)) {
-            Log.i(TAG, "passo ${n.step?.stepNumber ?: "-"}: ${n.step?.maneuver ?: "-"} " +
+            NavLog.i(TAG, "passo ${n.step?.stepNumber ?: "-"}: ${n.step?.maneuver ?: "-"} " +
                 "fra ${n.distanceToStepM ?: "-"} m / ${n.timeToStepS ?: "-"} s, rimasti ${n.remainingDistanceM ?: "-"} m" +
                 if (n.rerouting) " (ricalcolo)" else "")
         }
         _state.value = next
-        if (snap.routeChanged) navigator?.let(::refreshRoute)
+        if (snap.routeChanged) {
+            routeHint = 0
+            navigator?.let(::refreshRoute)
+        }
     }
 
+    private var stoppedSeen = false
+
+    /**
+     * Ogni [ROUTE_REFRESH_MS] in guida: percorso riletto e controllo che l'SDK guidi ancora. Se
+     * `isGuidanceRunning` resta falso per [NavGuidance.GUIDANCE_OFF_TICKS] controlli di fila
+     * (l'SDK ha fermato la guida da sé), la navigazione finisce con un errore invece di restare
+     * "attiva" con dati vecchi, servizio acceso e lente sulla mappa ferma.
+     */
     private val routeTick = object : Runnable {
         override fun run() {
             val n = navigator ?: return
             if (_state.value !is NavState.Guiding) return
+            val running = runCatching { n.isGuidanceRunning }.getOrDefault(true)
+            guidanceOffTicks = if (running) 0 else guidanceOffTicks + 1
+            if (NavGuidance.guidanceLost(guidanceOffTicks)) {
+                Log.w(TAG, "guida fermata dall'SDK da ${guidanceOffTicks * ROUTE_REFRESH_MS / 1000} s: navigazione chiusa")
+                gen++
+                session = null
+                fail(NavError.SDK, "Guida interrotta dal navigatore")
+                return
+            }
             refreshRoute(n)
             main.postAtTime(this, timers, SystemClock.uptimeMillis() + ROUTE_REFRESH_MS)
         }
@@ -307,7 +352,9 @@ class GoogleNavEngine(private val app: Application) : NavEngine {
             fullRoute = n.routeSegments.orEmpty().flatMap { seg -> seg.latLngs.orEmpty().map { GeoPoint(it.latitude, it.longitude) } }
             val traveled = n.traveledRoute.orEmpty().map { GeoPoint(it.latitude, it.longitude) }
             routeVersion++
-            route = NavRoute(routeVersion, NavGuidance.remainingFrom(fullRoute, _location.value?.point), traveled)
+            val (remaining, seg) = NavGuidance.remainingAhead(fullRoute, _location.value?.point, routeHint, _location.value?.bearingDeg)
+            routeHint = seg
+            route = NavRoute(routeVersion, remaining, traveled)
             route?.let { r -> _state.value = NavGuidance.withRoute(_state.value, r) }
         }.onFailure { Log.w(TAG, "percorso non letto: ${it.javaClass.simpleName}") }
     }
@@ -321,7 +368,8 @@ class GoogleNavEngine(private val app: Application) : NavEngine {
         val s = session ?: return
         if (!final) return
         val now = SystemClock.elapsedRealtime()
-        Log.i(TAG, "arrivati dopo ${(now - startedAtMs) / 1000} s")
+        NavLog.i(TAG, "arrivati dopo ${(now - startedAtMs) / 1000} s")
+        clearResume()
         _state.value = NavState.Arrived(s.label, now)
         main.removeCallbacks(routeTick)
         main.postAtTime({
@@ -330,19 +378,24 @@ class GoogleNavEngine(private val app: Application) : NavEngine {
                 session = null
                 teardown()
                 _state.value = NavState.Idle
-                Log.i(TAG, "arrivo chiuso: navigazione finita")
+                NavLog.i(TAG, "arrivo chiuso: navigazione finita")
             }
         }, timers, SystemClock.uptimeMillis() + NavGuidance.ARRIVED_HOLD_MS)
     }
 
     private val rerouting = Navigator.ReroutingListener {
         main.post {
-            Log.i(TAG, "ricalcolo: fuori percorso")
+            NavLog.i(TAG, "ricalcolo: fuori percorso")
             (_state.value as? NavState.Guiding)?.let { _state.value = it.copy(rerouting = true) }
         }
     }
 
-    private val routeChanged = Navigator.RouteChangedListener { main.post { navigator?.let(::refreshRoute) } }
+    private val routeChanged = Navigator.RouteChangedListener {
+        main.post {
+            routeHint = 0
+            navigator?.let(::refreshRoute)
+        }
+    }
 
     private val traffic = Navigator.TrafficUpdatedListener { main.post { navigator?.let(::refreshRoute) } }
 
@@ -423,6 +476,8 @@ class GoogleNavEngine(private val app: Application) : NavEngine {
     // ── fine ──────────────────────────────────────────────────────────────
 
     private fun fail(error: NavError, message: String) {
+        // Un errore Marco lo vede (lente, notifica): niente "Navigazione interrotta" dopo
+        clearResume()
         teardown()
         _state.value = NavState.Error(error, message)
         Log.w(TAG, "navigazione non disponibile: $error")
@@ -431,6 +486,8 @@ class GoogleNavEngine(private val app: Application) : NavEngine {
     /** Ferma guida, simulatore, servizio, listener, voce e metriche. Lo stato lo decide chi chiama. */
     private fun teardown() {
         main.removeCallbacksAndMessages(timers)
+        guidanceOffTicks = 0
+        stoppedSeen = false
         NavUpdatesService.sink = null
         navigator?.let { n ->
             runCatching { n.unregisterServiceForNavUpdates() }
@@ -445,6 +502,7 @@ class GoogleNavEngine(private val app: Application) : NavEngine {
         NavMetrics.stop()
         route = null
         fullRoute = emptyList()
+        routeHint = 0
     }
 
     private fun ensureKey(): Boolean {
@@ -455,6 +513,27 @@ class GoogleNavEngine(private val app: Application) : NavEngine {
             .onFailure { Log.w(TAG, "setApiKey: ${it.javaClass.simpleName}") }
             .isSuccess.also { keySet = it }
     }
+
+    private fun saveResume(s: Session) {
+        runCatching { prefs.resumeJson = NavResume.toJson(NavResumeRecord(s.destination, s.mode, System.currentTimeMillis())) }
+            .onFailure { Log.w(TAG, "navigazione non ricordata: ${it.javaClass.simpleName}") }
+    }
+
+    private fun clearResume() {
+        runCatching { if (prefs.resumeJson != null) prefs.resumeJson = null }
+    }
+
+    override fun interrupted(): NavResumeRecord? {
+        if (_state.value !is NavState.Idle) return null
+        val r = NavResume.parse(prefs.resumeJson) ?: return null
+        if (!NavResume.fresh(r, System.currentTimeMillis())) {
+            clearResume()
+            return null
+        }
+        return r
+    }
+
+    override fun dismissInterrupted() = clearResume()
 
     private fun hasLocationPermission(): Boolean =
         app.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED

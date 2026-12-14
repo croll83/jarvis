@@ -54,4 +54,14 @@ interface NavEngine {
      * listener. Torna [NavState.Idle]. Idempotente.
      */
     fun stop()
+
+    /**
+     * Navigazione reale interrotta dalla morte del processo e ancora da offrire (al più
+     * [NavResume.MAX_AGE_MS] dall'avvio), per la notifica "Navigazione interrotta, tocca per
+     * riprendere" (DESIGN 1.8). null se non ce n'è o se una navigazione è già in corso.
+     */
+    fun interrupted(): NavResumeRecord?
+
+    /** Dimentica la navigazione interrotta (ripresa fatta o rifiutata). */
+    fun dismissInterrupted()
 }

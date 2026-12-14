@@ -19,6 +19,12 @@ enum class LensLossCause {
     OTHER_SESSION,
     /** Errore della sessione o del collegamento. */
     ERROR,
+    /**
+     * Solo la lente spenta da fuori (Display STOPPED) con la sessione ancora avviata: la sessione
+     * resta (fotocamera pronta, comandi), si toglie e si riaggiunge solo il Display. Conta per la
+     * contesa come un'altra sessione.
+     */
+    DISPLAY,
 }
 
 /** Perché non si riapre adesso. */

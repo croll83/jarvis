@@ -96,6 +96,8 @@ class HttpMapTileSource(private val app: Application) : MapTileSource {
         return null
     }
 
+    override fun peek(key: TileKey): Bitmap? = cachedQuiet(key)
+
     override suspend fun fetch(key: TileKey): Bitmap? = withContext(Dispatchers.IO) {
         cachedQuiet(key) ?: run {
             download(key, generation.get())
@@ -194,7 +196,8 @@ class HttpMapTileSource(private val app: Application) : MapTileSource {
                         continue
                     }
                     failed.incrementAndGet()
-                    failedUntil[key] = now + FAILED_PAUSE_MS
+                    // Rete (code -1): pausa breve, il buco nero non resta un minuto; 4xx/5xx: lunga
+                    failedUntil[key] = now + failurePauseMs(res.code)
                     noteStatus()
                     return
                 }
@@ -214,8 +217,10 @@ class HttpMapTileSource(private val app: Application) : MapTileSource {
         val s = status()
         if (s == lastStatus) return
         lastStatus = s
-        Log.i(TAG, "Map Tiles: stato $s, ${stats()}")
+        NavLog.i(TAG, "Map Tiles: stato $s, ${stats()}")
     }
+
+    private fun failurePauseMs(code: Int): Long = if (code < 0) NETWORK_FAILED_PAUSE_MS else FAILED_PAUSE_MS
 
     private fun ttlMs(maxAgeS: Long?): Long = (maxAgeS ?: DEFAULT_TTL_S).coerceIn(60L, 7 * 86_400L) * 1000L
 
@@ -263,6 +268,8 @@ class HttpMapTileSource(private val app: Application) : MapTileSource {
         const val MAX_DECODED = 24
         const val MAX_IN_FLIGHT = 32
         const val FAILED_PAUSE_MS = 60_000L
+        /** Tile fallito per rete (timeout, nessuna connessione): si riprova presto. */
+        const val NETWORK_FAILED_PAUSE_MS = 8_000L
         const val DEFAULT_TTL_S = 86_400L
 
         val DECODE_OPTIONS = BitmapFactory.Options().apply {

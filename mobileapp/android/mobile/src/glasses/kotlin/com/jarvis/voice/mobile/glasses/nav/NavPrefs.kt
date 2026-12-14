@@ -73,6 +73,17 @@ class NavPrefs(context: Context) {
         get() = prefs.getString(KEY_FAVORITES, "") ?: ""
         set(v) = prefs.edit().putString(KEY_FAVORITES, v).apply()
 
+    /**
+     * Navigazione reale in corso ([NavResume]): JSON con la destinazione, per offrire la ripresa
+     * dopo la morte del processo. MAI nei log. null = nessuna.
+     */
+    var resumeJson: String?
+        get() = prefs.getString(KEY_RESUME, null)
+        // commit: il processo può morire subito dopo l'avvio, apply potrebbe non arrivare su disco
+        set(v) {
+            prefs.edit().apply { if (v == null) remove(KEY_RESUME) else putString(KEY_RESUME, v) }.commit()
+        }
+
     companion object {
         /** Nome del file delle preferenze, escluso dal backup. */
         const val FILE = "jarvis_nav"
@@ -84,5 +95,6 @@ class NavPrefs(context: Context) {
         private const val KEY_TRAVEL_MODE = "travel_mode"
         private const val KEY_SIM_SPEED = "simulation_speed"
         private const val KEY_FAVORITES = "favorites"
+        private const val KEY_RESUME = "resume_session"
     }
 }

@@ -125,7 +125,7 @@ class NavDestinations(
                         return@withContext NavSearchResult.Failed(httpMessage(resp.code), resp.code)
                     }
                     val places = parsePlaces(text)
-                    Log.i(TAG, "ricerca Places: ${places.size} risultati")
+                    NavLog.i(TAG, "ricerca Places: ${places.size} risultati")
                     NavSearchResult.Found(places)
                 }
             } catch (e: Exception) {

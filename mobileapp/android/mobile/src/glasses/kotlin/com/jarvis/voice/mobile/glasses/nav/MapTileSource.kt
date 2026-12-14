@@ -57,6 +57,12 @@ interface MapTileSource {
      */
     fun cached(key: TileKey): Bitmap?
 
+    /**
+     * Tile dalla cache di memoria e basta: niente download, niente contatori. Per coprire un tile
+     * mancante con il padre o i figli già scaricati. Thread-safe.
+     */
+    fun peek(key: TileKey): Bitmap?
+
     /** Scarica [key] (o lo prende dalla cache); null su errore. Per la schermata di debug e i test. */
     suspend fun fetch(key: TileKey): Bitmap?
 

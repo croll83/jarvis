@@ -13,8 +13,9 @@ import java.util.EnumMap
  * provata nei test JVM); qui ci sono le bitmap, i tempi e l'attribuzione.
  *
  * Bitmap: ARGB_8888 opache (`setHasAlpha(false)`, fondo nero pieno), così il DAT le manda in JPEG
- * 85 e non in PNG; [NavFrameSource.BUFFERS] per modo a rotazione, create una volta sola e
- * ridisegnate, mai quella appena restituita (il DAT la comprime in modo asincrono).
+ * 85 e non in PNG; [NavFrameSource.BUFFERS] per modo, create una volta sola e ridisegnate, mai
+ * quella del fotogramma adottato o dell'ultimo mandato (il DAT la comprime in modo asincrono e il
+ * pilota può rimandarla).
  *
  * Thread: [render] e [markSent] da un solo thread alla volta (sincronizzati comunque, per la
  * schermata di debug che disegna l'anteprima). Mai coordinate nei log.
@@ -25,13 +26,18 @@ class NavMapRenderer(
 ) : NavFrameSource {
 
     private val painter = AndroidNavPainter()
-    private val composer = NavMapComposer<Bitmap>(tiles.tileSizePx, tiles::cached)
+    private val composer = NavMapComposer<Bitmap>(tiles.tileSizePx, tiles::cached, peek = tiles::peek)
     private val tracker = NavViewTracker()
     private val attribution = NavAttributionPolicy()
 
     private val buffers = EnumMap<NavFrameMode, Array<Bitmap?>>(NavFrameMode::class.java)
     private val canvases = EnumMap<NavFrameMode, Array<Canvas?>>(NavFrameMode::class.java)
     private val nextIndex = EnumMap<NavFrameMode, Int>(NavFrameMode::class.java)
+    /** Fotogramma disegnato in ogni buffer, per modo (0 = nessuno). */
+    private val bufferSeq = EnumMap<NavFrameMode, LongArray>(NavFrameMode::class.java)
+    /** Ultimo fotogramma adottato e ultimo mandato, per modo: i loro buffer non si toccano. */
+    private val adoptedSeq = EnumMap<NavFrameMode, Long>(NavFrameMode::class.java)
+    private val sentSeq = EnumMap<NavFrameMode, Long>(NavFrameMode::class.java)
     private var seq = 0L
     private var lastLogMs = 0L
 
@@ -42,7 +48,7 @@ class NavMapRenderer(
             attribution.reset()
             return null
         }
-        val i = nextIndex[mode] ?: 0
+        val i = freeIndex(mode)
         nextIndex[mode] = (i + 1) % NavFrameSource.BUFFERS
         val bitmap = bitmap(mode, i)
         painter.attach(canvases.getValue(mode)[i]!!, mode.width, mode.height)
@@ -52,6 +58,7 @@ class NavMapRenderer(
         val drawMs = (System.nanoTime() - t0) / 1_000_000L
 
         seq++
+        bufferSeq.getOrPut(mode) { LongArray(NavFrameSource.BUFFERS) }[i] = seq
         tracker.record(seq, mode, comp.view)
         val (shift, rotation) = tracker.since(mode, comp.view)
         val z = comp.tileZ
@@ -63,7 +70,7 @@ class NavMapRenderer(
         if (nowMs - lastLogMs >= LOG_EVERY_MS) {
             lastLogMs = nowMs
             // Solo tempi e contatori: niente coordinate, niente testo della via
-            Log.i(TAG, "fotogramma $seq ${mode.name}: disegno $drawMs ms, tile mancanti ${comp.tilesMissing}, " +
+            NavLog.i(TAG, "fotogramma $seq ${mode.name}: disegno $drawMs ms, tile mancanti ${comp.tilesMissing}, " +
                 "zoom ${view?.viewZoom?.let { "%.2f".format(it) } ?: "-"}, ${tiles.stats()}")
         }
         val info = NavFrameInfo(
@@ -80,7 +87,38 @@ class NavMapRenderer(
     }
 
     @Synchronized
-    override fun markSent(info: NavFrameInfo) = tracker.markSent(info.seq, info.mode)
+    override fun markSent(info: NavFrameInfo) {
+        sentSeq[info.mode] = info.seq
+        tracker.markSent(info.seq, info.mode)
+    }
+
+    @Synchronized
+    override fun adopt(info: NavFrameInfo) {
+        adoptedSeq[info.mode] = info.seq
+    }
+
+    @Synchronized
+    override fun snapshot(state: NavState, fix: NavFix?, mode: NavFrameMode, nowMs: Long): NavFrame? {
+        val f = render(state, fix, mode, nowMs) ?: return null
+        return NavFrame(f.bitmap.copy(Bitmap.Config.ARGB_8888, false), f.info)
+    }
+
+    /**
+     * Buffer da ridisegnare: il primo, a partire dal giro, che non tiene il fotogramma adottato
+     * né l'ultimo mandato (con [NavFrameSource.BUFFERS] = 3 ce n'è sempre uno).
+     */
+    private fun freeIndex(mode: NavFrameMode): Int {
+        val start = nextIndex[mode] ?: 0
+        val seqs = bufferSeq[mode] ?: return start
+        val keep1 = adoptedSeq[mode]
+        val keep2 = sentSeq[mode]
+        for (k in 0 until NavFrameSource.BUFFERS) {
+            val i = (start + k) % NavFrameSource.BUFFERS
+            val held = seqs[i]
+            if (held == 0L || (held != keep1 && held != keep2)) return i
+        }
+        return start
+    }
 
     /**
      * Fine navigazione: lascia le bitmap al GC (niente `recycle()`: una potrebbe essere ancora in
@@ -91,6 +129,9 @@ class NavMapRenderer(
         buffers.clear()
         canvases.clear()
         nextIndex.clear()
+        bufferSeq.clear()
+        adoptedSeq.clear()
+        sentSeq.clear()
         tracker.reset()
         composer.reset()
         attribution.reset()

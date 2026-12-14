@@ -91,6 +91,49 @@ class NavMapComposerTest {
     }
 
     @Test
+    fun tileMancanteCopertoDalPadreInCache() {
+        // Nessun tile del livello giusto, ma il padre (livello di prima) c'è: niente buchi neri
+        val parent = Any()
+        val composer = NavMapComposer<Any>(512, { null }, rome, peek = { k -> if (k.z == 15) parent else null })
+        val (p, c) = render(scene("01"), composer = composer)
+        assertTrue(c.tilesMissing in 2..16)
+        val images = p.ops.filterIsInstance<RecordingNavPainter.Image>()
+        assertEquals(c.tilesMissing, images.size)
+        // Il padre è disegnato al doppio del lato
+        assertTrue(images.all { it.size == 1024f })
+    }
+
+    @Test
+    fun tileMancanteCopertoDaiFigliSeIlPadreManca() {
+        val child = Any()
+        val composer = NavMapComposer<Any>(512, { null }, rome, peek = { k -> if (k.z == 17) child else null })
+        val (p, c) = render(scene("01"), composer = composer)
+        val images = p.ops.filterIsInstance<RecordingNavPainter.Image>()
+        assertEquals(c.tilesMissing * 4, images.size)
+        assertTrue(images.all { it.size < 300f })
+    }
+
+    @Test
+    fun mappaConTasto_alta520ConLaBandaInBassoSopraIlTasto() {
+        val s = scene("01").copy(mode = NavFrameMode.FULL_BUTTON)
+        val (p, c) = render(s)
+        assertNotNull(c.view)
+        val bottom = NavMapComposer.mapBottom(NavFrameMode.FULL_BUTTON)
+        assertEquals(456f, bottom, 0.01f)
+        val rects = p.ops.filterIsInstance<RecordingNavPainter.Rect>()
+        assertTrue(rects.any { it.top == bottom && it.bottom == 520f && it.color == NavMapComposer.BLACK })
+        for (t in p.texts()) assertTrue(t.text, t.y <= 520f)
+        // Attribuzione leggibile: 20 px chiari
+        val attr = p.texts().first { it.text == "Dati mappa ©2026 Google" }
+        assertEquals(NavMapComposer.ATTRIBUTION_PX, attr.size, 0.01f)
+        assertEquals(NavMapComposer.LIGHT, attr.color)
+        // Posizione 116 px sopra la banda in basso
+        val marker = p.ops.filterIsInstance<RecordingNavPainter.Polygon>()
+            .last { it.color == NavMapComposer.WHITE && it.xs.size == 4 }
+        assertTrue(marker.ys[0] < bottom - 116f)
+    }
+
+    @Test
     fun attribuzioneDiRiservaFinchéNonArrivaQuellaVera() {
         val (p, _) = render(scene("01"), attribution = "")
         assertTrue(p.texts().any { it.text == NavMapComposer.ATTRIBUTION_FALLBACK })

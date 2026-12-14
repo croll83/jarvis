@@ -16,6 +16,8 @@ import kotlin.math.min
  *   150-200  corsie, se l'SDK le dà (sopra la mappa)
  *   150-536  mappa ruotata nella direzione di marcia, posizione fissa al 70% dell'altezza (y 420)
  *   536-600  banda in basso: "Google Maps", arrivo e km, attribuzione, sempre dritti
+ * FULL_BUTTON 600x520: come FULL con la mappa più bassa di 80 px, per il tasto "Nascondi" sotto
+ *   l'immagine (la colonna resta nei 600 px della lente); posizione fissa 116 px sopra la banda.
  * STRIP 600x150: solo la banda in alto (sopra la live).
  *
  * Il nero è trasparente sul display additivo: fondo nero pieno, bande nere opache sopra la mappa.
@@ -40,6 +42,11 @@ class NavMapComposer<I>(
     private val tileSize: Int,
     private val tile: (TileKey) -> I?,
     private val zone: TimeZone = TimeZone.getDefault(),
+    /**
+     * Tile già in cache senza scaricare niente (né contare richieste): per coprire un tile che
+     * manca con il padre o i figli, invece di lasciarlo nero (cambio di livello a cache fredda).
+     */
+    private val peek: (TileKey) -> I? = { null },
 ) {
 
     private val zoom = NavMapZoom()
@@ -109,13 +116,14 @@ class NavMapComposer<I>(
         val speed = freshFix?.speedMps
         val moving = (speed ?: 0f) > MOVING_MPS
         var map: MapResult? = null
-        if (mode == NavFrameMode.FULL) {
+        if (mode != NavFrameMode.STRIP) {
             val lanes = g.step?.lanes.orEmpty()
             val mapTop = if (lanes.isNotEmpty()) LANES_BOTTOM else BAND_H
-            map = drawMap(p, g, fix, speed, weak, nowMs, mapTop)
+            val bottom = mapBottom(mode)
+            map = drawMap(p, g, fix, speed, weak, nowMs, mapTop, bottom)
             if (map == null) key.append("|nomap")
             if (lanes.isNotEmpty()) drawLanes(p, lanes, key)
-            drawBottomBand(p, g, attribution, key)
+            drawBottomBand(p, g, attribution, key, bottom, mode.height.toFloat())
         }
         drawTopBand(p, g, weak, key)
         return NavComposition(
@@ -134,7 +142,7 @@ class NavMapComposer<I>(
 
     private fun drawMap(
         p: NavPainter<I>, g: NavState.Guiding, fix: NavFix?, speed: Float?, weak: Boolean,
-        nowMs: Long, top: Float,
+        nowMs: Long, top: Float, bottom: Float,
     ): MapResult? {
         val route = g.route
         val remaining = route?.remaining.orEmpty()
@@ -156,16 +164,17 @@ class NavMapComposer<I>(
         val worldPx = TileMath.worldSizePx(level.z, tileSize)
         val scale = level.scale.toFloat()
         val c = TileMath.world(here)
-        val anchor = PxPoint(ANCHOR_X.toDouble(), ANCHOR_Y.toDouble())
+        val anchorY = bottom - (MAP_BOTTOM - ANCHOR_Y)
+        val anchor = PxPoint(ANCHOR_X.toDouble(), anchorY.toDouble())
         val rot = -bearing
         val pxPerWorld = worldPx * level.scale
         val keys = TileMath.coveringTiles(
-            level.z, c, anchor, rot, pxPerWorld, 0.0, top.toDouble(), W.toDouble(), MAP_BOTTOM.toDouble(),
+            level.z, c, anchor, rot, pxPerWorld, 0.0, top.toDouble(), W.toDouble(), bottom.toDouble(),
         )
 
         p.save()
-        p.clipRect(0f, top, W.toFloat(), MAP_BOTTOM)
-        p.translate(ANCHOR_X, ANCHOR_Y)
+        p.clipRect(0f, top, W.toFloat(), bottom)
+        p.translate(ANCHOR_X, anchorY)
         p.rotate(rot.toFloat())
         p.scale(scale)
         val cx = c.x * worldPx
@@ -174,14 +183,17 @@ class NavMapComposer<I>(
         // Mezzo pixel di sovrapposizione: niente fessure fra i tile scalati
         val overlap = 0.75f / scale
         for (k in keys) {
-            val img = tile(k)
-            if (img == null) {
-                missing++
-                continue
-            }
             var dx = k.x.toDouble() * tileSize - cx
             if (dx > worldPx / 2) dx -= worldPx else if (dx < -worldPx / 2) dx += worldPx
             val dy = k.y.toDouble() * tileSize - cy
+            val img = tile(k)
+            if (img == null) {
+                // Conta come mancante (la cadenza rimanda il fotogramma quando arriva), ma intanto
+                // il padre o i figli già in cache coprono il buco
+                missing++
+                drawStandIn(p, k, dx.toFloat(), dy.toFloat(), overlap)
+                continue
+            }
             p.image(img, dx.toFloat() - overlap, dy.toFloat() - overlap, tileSize + 2 * overlap)
         }
         if (route != null) {
@@ -189,15 +201,45 @@ class NavMapComposer<I>(
             // Raggio utile in unità locali: dall'ancora all'angolo più lontano della mappa
             val radius = (hypot(ANCHOR_X.toDouble(), (ANCHOR_Y - top).toDouble()) * 1.3 / level.scale).toFloat()
             drawLine(p, travX, travY, c, worldPx, radius, 1.5f / scale, TRAVELED_W / scale, TRAVELED)
-            drawLine(p, remX, remY, c, worldPx, radius, 1.5f / scale, ROUTE_EDGE_W / scale, BLACK)
-            drawLine(p, remX, remY, c, worldPx, radius, 1.5f / scale, ROUTE_W / scale, ROUTE)
+            // Il rimanente si taglia alla posizione di questo fotogramma: il taglio del motore è di
+            // qualche secondo fa e lascerebbe una coda ciano dietro la freccia
+            val head = located?.let { (i, off) -> TileMath.pointAlong(remaining, i, off)?.first?.let { i + 1 to it } }
+            val start = head?.first ?: 0
+            val hx = head?.second?.let { TileMath.worldX(it.lng) } ?: Double.NaN
+            val hy = head?.second?.let { TileMath.worldY(it.lat) } ?: Double.NaN
+            drawLine(p, remX, remY, c, worldPx, radius, 1.5f / scale, ROUTE_EDGE_W / scale, BLACK, start, hx, hy)
+            drawLine(p, remX, remY, c, worldPx, radius, 1.5f / scale, ROUTE_W / scale, ROUTE, start, hx, hy)
             if (located != null) drawManeuverOnRoute(p, g, remaining, located, c, worldPx, scale, speed)
         }
         p.restore()
 
-        drawPosition(p, fix != null && !weak)
-        val bounds = TileMath.screenBounds(c, anchor, rot, pxPerWorld, 0.0, top.toDouble(), W.toDouble(), MAP_BOTTOM.toDouble())
+        drawPosition(p, fix != null && !weak, anchorY)
+        val bounds = TileMath.screenBounds(c, anchor, rot, pxPerWorld, 0.0, top.toDouble(), W.toDouble(), bottom.toDouble())
         return MapResult(NavMapView(c, rot, viewZoom), missing, level.z, bounds)
+    }
+
+    /**
+     * Tile [k] mancante disegnato col padre (livello z-1, il quarto giusto ingrandito) o, se manca
+     * anche quello, con i figli (z+1) presenti. Solo cache: [peek] non scarica niente.
+     */
+    private fun drawStandIn(p: NavPainter<I>, k: TileKey, dx: Float, dy: Float, overlap: Float) {
+        val size = tileSize.toFloat()
+        if (k.z > 0) {
+            val parent = peek(TileKey(k.z - 1, k.x shr 1, k.y shr 1))
+            if (parent != null) {
+                p.save()
+                p.clipRect(dx - overlap, dy - overlap, dx + size + overlap, dy + size + overlap)
+                p.image(parent, dx - (k.x and 1) * size, dy - (k.y and 1) * size, 2 * size)
+                p.restore()
+                return
+            }
+        }
+        if (k.z >= MAX_TILE_Z) return
+        val half = size / 2f
+        for (cy in 0..1) for (cx in 0..1) {
+            val child = peek(TileKey(k.z + 1, 2 * k.x + cx, 2 * k.y + cy)) ?: continue
+            p.image(child, dx + cx * half - overlap, dy + cy * half - overlap, half + 2 * overlap)
+        }
     }
 
     private fun projectRoute(route: NavRoute) {
@@ -211,13 +253,20 @@ class NavMapComposer<I>(
 
     /**
      * Linea del mondo in coordinate locali (pixel del livello intorno al centro), solo i tratti
-     * entro [radius], saltando i vertici più vicini di [minStep] al precedente.
+     * entro [radius], saltando i vertici più vicini di [minStep] al precedente. Con [headX] e
+     * [headY] (mondo normalizzato) la linea parte da quel punto e poi dal vertice [start].
      */
     private fun drawLine(
-        p: NavPainter<I>, wx: DoubleArray, wy: DoubleArray, c: PxPoint, worldPx: Double,
+        p: NavPainter<I>, lx: DoubleArray, ly: DoubleArray, c: PxPoint, worldPx: Double,
         radius: Float, minStep: Float, width: Float, color: Int,
+        start: Int = 0, headX: Double = Double.NaN, headY: Double = Double.NaN,
     ) {
-        if (wx.size < 2) return
+        val hasHead = !headX.isNaN() && !headY.isNaN()
+        val from = start.coerceIn(0, lx.size)
+        val count = lx.size - from + (if (hasHead) 1 else 0)
+        if (count < 2) return
+        val wx = DoubleArray(count) { k -> if (hasHead) (if (k == 0) headX else lx[from + k - 1]) else lx[from + k] }
+        val wy = DoubleArray(count) { k -> if (hasHead) (if (k == 0) headY else ly[from + k - 1]) else ly[from + k] }
         ensure(wx.size)
         var n = 0
         var prevIn = false
@@ -260,6 +309,8 @@ class NavMapComposer<I>(
         val d = g.distanceToStepM ?: return
         val step = g.step ?: return
         if (step.maneuver == NavManeuver.STRAIGHT || step.maneuver == NavManeuver.NAME_CHANGE) return
+        // Rotonde: 28 m dopo il punto la freccia seguirebbe l'anello, non l'uscita; basta l'icona
+        if (step.maneuver.name.startsWith("ROUNDABOUT")) return
         val fast = (speed ?: 0f) * 3.6f >= 50f
         if (d > (if (fast) MANEUVER_ARROW_FAST_M else MANEUVER_ARROW_M)) return
         val (i, off) = located
@@ -295,9 +346,8 @@ class NavMapComposer<I>(
     }
 
     /** Freccia della posizione, fissa e verso l'alto (la mappa gira sotto). */
-    private fun drawPosition(p: NavPainter<I>, good: Boolean) {
+    private fun drawPosition(p: NavPainter<I>, good: Boolean, y: Float) {
         val x = ANCHOR_X
-        val y = ANCHOR_Y
         val outline = floatArrayOf(x, x - 20f, x, x + 20f) to floatArrayOf(y - 28f, y + 20f, y + 10f, y + 20f)
         val inner = floatArrayOf(x, x - 14f, x, x + 14f) to floatArrayOf(y - 20f, y + 13f, y + 5f, y + 13f)
         p.polygon(outline.first, outline.second, 4, BLACK)
@@ -368,13 +418,16 @@ class NavMapComposer<I>(
         }
     }
 
-    private fun drawBottomBand(p: NavPainter<I>, g: NavState.Guiding, attribution: String, key: StringBuilder) {
-        p.rect(0f, MAP_BOTTOM, W.toFloat(), H_FULL.toFloat(), BLACK)
-        p.text(LOGO, 12f, MAP_BOTTOM + 28f, 22f, WHITE, true, NavTextAlign.LEFT)
+    private fun drawBottomBand(
+        p: NavPainter<I>, g: NavState.Guiding, attribution: String, key: StringBuilder, top: Float, height: Float,
+    ) {
+        p.rect(0f, top, W.toFloat(), height, BLACK)
+        p.text(LOGO, 12f, top + 28f, 22f, WHITE, true, NavTextAlign.LEFT)
         val arrival = NavMapText.arrivalLine(g.etaEpochMs, g.remainingTimeS, g.remainingDistanceM, zone)
-        if (arrival.isNotEmpty()) p.text(arrival, W - 12f, MAP_BOTTOM + 28f, 24f, WHITE, true, NavTextAlign.RIGHT)
-        val attr = NavMapText.ellipsize(attribution.ifBlank { ATTRIBUTION_FALLBACK }, W - 24f) { p.textWidth(it, 16f, false) }
-        p.text(attr, 12f, MAP_BOTTOM + 55f, 16f, GREY, false, NavTextAlign.LEFT)
+        if (arrival.isNotEmpty()) p.text(arrival, W - 12f, top + 28f, 24f, WHITE, true, NavTextAlign.RIGHT)
+        // Attribuzione leggibile (policy di Map Tiles): 20 px chiari, non grigio piccolo
+        val attr = NavMapText.ellipsize(attribution.ifBlank { ATTRIBUTION_FALLBACK }, W - 24f) { p.textWidth(it, ATTRIBUTION_PX, false) }
+        p.text(attr, 12f, top + 56f, ATTRIBUTION_PX, LIGHT, false, NavTextAlign.LEFT)
         key.append('|').append(arrival).append('|').append(attr)
     }
 
@@ -413,7 +466,7 @@ class NavMapComposer<I>(
             y = 320f
         }
         val lines = NavMapText.wrap(title, W - 60f, titleLines) { p.textWidth(it, titleSize, true) }
-        if (glyph == null && subtitle.isEmpty()) y = (H_FULL - lines.size * (titleSize + 10f)) / 2f + titleSize
+        if (glyph == null && subtitle.isEmpty()) y = (mode.height - lines.size * (titleSize + 10f)) / 2f + titleSize
         for (l in lines) {
             p.text(l, W / 2f, y, titleSize, WHITE, true, NavTextAlign.CENTER)
             y += titleSize + 10f
@@ -440,7 +493,16 @@ class NavMapComposer<I>(
         const val BAND_H = 150f
         const val LANE_CELL = 52f
         const val LANES_BOTTOM = BAND_H + LANE_CELL + 4f
+        /** Fine della mappa in FULL; in FULL_BUTTON la banda in basso sale con l'immagine. */
         const val MAP_BOTTOM = 536f
+        /** Banda in basso: logo, arrivo, attribuzione. */
+        const val BOTTOM_BAND_H = H_FULL - MAP_BOTTOM
+        const val ATTRIBUTION_PX = 20f
+        /** Livello massimo dei tile (figli per coprire un buco solo sotto questo). */
+        const val MAX_TILE_Z = 21
+
+        /** Fine della mappa (inizio della banda in basso) per [mode]. */
+        fun mapBottom(mode: NavFrameMode): Float = mode.height - BOTTOM_BAND_H
         const val ANCHOR_X = 300f
         /** Posizione fissa al 70% dell'altezza (DESIGN 1.3). */
         const val ANCHOR_Y = 420f

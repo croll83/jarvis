@@ -20,7 +20,10 @@ package com.jarvis.voice.glasses
  *
  * Durata massima: aperta di fila per [Config.maxOpenMs], la FM si "rilascia" per
  * [Config.releaseMs] anche se la manovra successiva è vicina, così contenuti e conferme in coda
- * passano. L'arrivo non si rilascia (dura 8 s).
+ * passano. Solo se qualcosa è davvero in coda (`queued`): senza, rilasciarla toglierebbe la mappa
+ * per niente e in "solo manovre" chiuderebbe la sessione ogni minuto in coda al semaforo. E mai a
+ * manovra imminente ([Config.imminentS] o [Config.imminentM]): il rilascio non deve cadere proprio
+ * sulla svolta. L'arrivo non si rilascia (dura 8 s).
  *
  * Soglie [NON VERIFICATO], da tarare in P2 e P3. Tempi in `SystemClock.elapsedRealtime()`.
  */
@@ -37,6 +40,8 @@ class ManeuverWindow(private val config: Config = Config()) {
         val maxOpenMs: Long = 60_000L,
         val releaseMs: Long = 10_000L,
         val exitFactor: Float = 1.2f,
+        val imminentS: Int = 10,
+        val imminentM: Int = 60,
     )
 
     /** Perché la FM è aperta (per i log). */
@@ -61,6 +66,7 @@ class ManeuverWindow(private val config: Config = Config()) {
         reroutedAtMs: Long?,
         rerouting: Boolean,
         arrived: Boolean,
+        queued: Boolean = false,
     ): State {
         if (speedMps != null) {
             if (speedMps >= config.fastMps) fastRoad = true
@@ -83,9 +89,10 @@ class ManeuverWindow(private val config: Config = Config()) {
             openSince = null
             return State(false, reason)
         }
-        if (nowMs < releaseUntil) return State(false, reason, released = true)
+        val imminent = imminent(distanceToStepM, timeToStepS)
+        if (nowMs < releaseUntil && !imminent) return State(false, reason, released = true)
         val since = openSince ?: nowMs.also { openSince = it }
-        if (nowMs - since >= config.maxOpenMs) {
+        if (nowMs - since >= config.maxOpenMs && queued && !imminent) {
             openSince = null
             releaseUntil = nowMs + config.releaseMs
             return State(false, reason, released = true)
@@ -107,6 +114,10 @@ class ManeuverWindow(private val config: Config = Config()) {
         fastRoad -> config.fastM
         else -> config.townM
     }
+
+    /** Svolta a pochi secondi o metri: la FM non si rilascia (e un rilascio in corso finisce). */
+    private fun imminent(distanceM: Int?, timeS: Int?): Boolean =
+        (timeS != null && timeS in 0..config.imminentS) || (distanceM != null && distanceM in 0..config.imminentM)
 
     private fun nearManeuver(distanceM: Int?, timeS: Int?, walking: Boolean): Boolean {
         val limitM = thresholdM(walking)
