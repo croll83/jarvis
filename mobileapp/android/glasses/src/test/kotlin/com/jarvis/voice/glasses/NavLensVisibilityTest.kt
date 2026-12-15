@@ -87,4 +87,15 @@ class NavLensVisibilityTest {
         assertFalse(v.mapNow())
         assertFalse(v.mapRecently(2_100, lookback))
     }
+
+    @Test fun otherCard_isNotTheMap_butIsOther() {
+        val v = NavLensVisibility()
+        v.onShown(0, NavLensVisibility.Shown.OTHER)
+        assertTrue(v.otherNow())
+        assertFalse(v.mapNow())
+        v.onShown(1_000, NavLensVisibility.Shown.MAP)
+        assertFalse(v.otherNow())
+        v.onLensDown(2_000, mapStillWanted = true)
+        assertFalse(v.otherNow())
+    }
 }

@@ -43,6 +43,8 @@ object NavMetrics {
     /** Contatori di una finestra di 10 s (logica pura, testata in JVM). */
     class Window {
         var navInfos = 0
+        /** Posizioni agganciate arrivate dall'SDK (simulatore compreso) nella finestra. */
+        var fixes = 0
         var maxGapMs = 0L
         var lastNavInfoMs = 0L
         val sendMs = ArrayList<Long>()
@@ -74,6 +76,7 @@ object NavMetrics {
         /** Nuova finestra: i contatori ripartono, l'ultimo NavInfo resta (età e buchi a cavallo). */
         fun roll() {
             navInfos = 0
+            fixes = 0
             maxGapMs = 0L
             sendMs.clear()
             sendFailed = 0
@@ -125,7 +128,7 @@ object NavMetrics {
      * della posizione (pura, testata).
      */
     fun windowFields(w: Window): String = buildString {
-        append("navinfo=${w.navInfos} buco_max=${w.maxGapMs / 100 / 10.0}s")
+        append("navinfo=${w.navInfos} fix_n=${w.fixes} buco_max=${w.maxGapMs / 100 / 10.0}s")
         append(" lente=${w.sendMs.size}/${w.sendFailed}ko")
         val all = w.sendMs + w.failedMs
         append(" p50=${percentile(all, 50) ?: "-"}ms p95=${percentile(all, 95) ?: "-"}ms")
@@ -188,6 +191,8 @@ object NavMetrics {
     private var running = false
     /** Rimanente all'ultima riga (thread principale), per [progressFields]. */
     private var lastProgress: Progress? = null
+    /** Tempo di CPU del processo all'ultima riga (ms), per [cpuField]. */
+    private var lastCpuMs = -1L
     private val stamp = SimpleDateFormat("HH:mm:ss", Locale.ITALY)
 
     private val tick = object : Runnable {
@@ -205,6 +210,7 @@ object NavMetrics {
         if (running) return
         running = true
         lastProgress = null
+        lastCpuMs = -1L
         synchronized(lock) {
             window.roll()
             window.lastNavInfoMs = 0L
@@ -220,6 +226,17 @@ object NavMetrics {
         main.removeCallbacks(tick)
         voice = null
     }
+
+    /** Una posizione agganciata arrivata dall'SDK (thread qualsiasi). */
+    fun onFix() = synchronized(lock) { window.fixes++ }
+
+    /**
+     * Tempo di CPU del processo nella finestra (0.7.4, review punto 3): `cpu=Nms` su 10 s. Con il
+     * ciclo stretto del pilota della 0.7.3 sarebbe vicino a 10.000 (un core pieno) o oltre; normale
+     * qualche centinaio. Pura, testata: [nowCpuMs] e [prevCpuMs] da `Process.getElapsedCpuTime`.
+     */
+    fun cpuField(prevCpuMs: Long, nowCpuMs: Long): String =
+        if (prevCpuMs < 0 || nowCpuMs < prevCpuMs) " cpu=-" else " cpu=${nowCpuMs - prevCpuMs}ms"
 
     /** Un NavInfo arrivato (thread principale). */
     fun onNavInfo(nowMs: Long = SystemClock.elapsedRealtime()) = synchronized(lock) { window.navInfo(nowMs) }
@@ -250,6 +267,9 @@ object NavMetrics {
             append(stateFields(st, engine.location.value, now))
             append(progressFields(lastProgress, st, now))
             lastProgress = (st as? NavState.Guiding)?.remainingDistanceM?.let { Progress(it, now) }
+            val cpu = runCatching { android.os.Process.getElapsedCpuTime() }.getOrDefault(-1L)
+            append(cpuField(lastCpuMs, cpu))
+            lastCpuMs = cpu
             append(' ')
             synchronized(lock) {
                 append(windowFields(window))

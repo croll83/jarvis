@@ -49,6 +49,10 @@ class NavLensVisibility {
     @Synchronized
     fun darkNow(): Boolean = shown == Shown.DARK
 
+    /** Sulla lente un'altra card (domanda, conferma, avviso), sessione aperta. */
+    @Synchronized
+    fun otherNow(): Boolean = shown == Shown.OTHER
+
     /** La mappa è sulla lente, o l'ha tolta qualcun altro da al più [lookbackMs]. */
     @Synchronized
     fun mapRecently(nowMs: Long, lookbackMs: Long): Boolean =
