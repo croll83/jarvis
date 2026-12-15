@@ -24,6 +24,15 @@ interface NavPainter<I> {
     fun scale(s: Float)
     fun clipRect(left: Float, top: Float, right: Float, bottom: Float)
     fun image(image: I, left: Float, top: Float, size: Float)
+
+    /**
+     * Come [image], ma solo la parte dentro il poligono convesso [xs], [ys] ([count] vertici, unità
+     * correnti). Vista 3D: i tile vicini che passerebbero dietro la camera si tagliano sul suolo
+     * PRIMA della prospettiva, così nessun vertice arriva a w <= 0 (Skia con la matrice prospettica
+     * e un vertice dietro la camera disegna strisce o triangoli; review della 0.7.1, punto 14).
+     */
+    fun imageClipped(image: I, left: Float, top: Float, size: Float, xs: FloatArray, ys: FloatArray, count: Int) =
+        image(image, left, top, size)
     /** Linea spezzata con estremi e giunzioni arrotondati. */
     fun polyline(xs: FloatArray, ys: FloatArray, count: Int, width: Float, color: Int)
     fun polygon(xs: FloatArray, ys: FloatArray, count: Int, color: Int)

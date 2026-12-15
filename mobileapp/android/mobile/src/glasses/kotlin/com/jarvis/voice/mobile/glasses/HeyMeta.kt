@@ -244,6 +244,11 @@ object HeyMeta {
     private suspend fun execute(a: VoiceAttempts.Attempt, mode: GlassesLink.Mode): VoiceOutcome {
         var wakeTried = false
         var lastStep: Step? = null
+        // Mappa nascosta o no si decide una volta, al primo segnale: subito dopo Meta AI prende la
+        // lente e la sessione si chiude, e uno stato riletto ogni 100 ms direbbe "nascosta" anche
+        // con la mappa che Marco stava guardando (review della 0.7.1, punto 1)
+        val navHidden = GlassesLink.navMapHidden()
+        if (navHidden) Log.i(TAG, "tentativo ${a.id}: navigazione con la mappa nascosta, \"Hey Meta\" la riporta")
         while (true) {
             val c = GlassesLink.controller
             val f = VoiceStartPolicy.Facts(
@@ -258,7 +263,7 @@ object HeyMeta {
                 launchSeen = a.invocationSeen,
                 intentUnlocked = a.intentUnlocked,
                 channelListening = GlassesVoice.state.value == VoiceChannelState.LISTENING,
-                navMapHidden = GlassesLink.navMapHidden(),
+                navMapHidden = navHidden,
             )
             val step = VoiceStartPolicy.decide(f, mode)
             if (step != lastStep) {

@@ -31,6 +31,13 @@ object GlassesLinkBoost {
     /** Ultimo stato della richiesta dal DAT (ACTIVE, TERMINATED), null se nessuna. */
     val requestState: String? get() = leaseState
 
+    /**
+     * La richiesta è aperta ma il DAT l'ha chiusa (TERMINATED: occhiali scollegati, Meta AI che la
+     * revoca): non vale più, va rilasciata e chiesta di nuovo dopo una pausa (il chiamante decide
+     * quando). Review della 0.7.1: prima restava "attiva" per sempre senza collegamento veloce.
+     */
+    val terminated: Boolean get() = lease != null && leaseState == STATE_TERMINATED
+
     /** Da quando è aperta la richiesta (`elapsedRealtime`), 0 se nessuna. */
     val activeSinceMs: Long get() = since
 
@@ -69,6 +76,9 @@ object GlassesLinkBoost {
         val id = deviceId ?: return false
         return GlassesSdk.firstGlasses()?.id != id
     }
+
+    /** Stato `LeaseState.TERMINATED` del DAT. */
+    const val STATE_TERMINATED = "TERMINATED"
 
     /** Livello MEDIUM di `createLinkLease` (0 LOW, 1 MEDIUM, 2 HIGH). */
     const val LEVEL_MEDIUM = 1

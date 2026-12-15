@@ -12,6 +12,8 @@ class RecordingNavPainter(override val width: Int, override val height: Int) : N
     data class Clear(val color: Int) : Op
     /** [gain] = guadagno di luminosità in vigore; [perspective] = disegnata dentro una [concat]. */
     data class Image(val left: Float, val top: Float, val size: Float, val gain: Float = 1f, val perspective: Boolean = false) : Op
+    /** Immagine tagliata dal poligono [xs], [ys] (unità correnti). */
+    data class ClippedImage(val left: Float, val top: Float, val size: Float, val xs: List<Float>, val ys: List<Float>) : Op
     data class Concat(val m: List<Float>) : Op
     data class Gradient(val top: Float, val bottom: Float, val topColor: Int, val bottomColor: Int) : Op
     data class Line(val count: Int, val width: Float, val color: Int, val perspective: Boolean = false) : Op
@@ -65,6 +67,10 @@ class RecordingNavPainter(override val width: Int, override val height: Int) : N
 
     override fun image(image: Any, left: Float, top: Float, size: Float) {
         ops += Image(left, top, size, gain, inPerspective)
+    }
+
+    override fun imageClipped(image: Any, left: Float, top: Float, size: Float, xs: FloatArray, ys: FloatArray, count: Int) {
+        ops += ClippedImage(left, top, size, xs.take(count), ys.take(count))
     }
 
     override fun polyline(xs: FloatArray, ys: FloatArray, count: Int, width: Float, color: Int) {

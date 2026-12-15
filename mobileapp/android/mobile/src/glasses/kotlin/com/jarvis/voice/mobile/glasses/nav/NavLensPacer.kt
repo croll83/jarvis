@@ -9,9 +9,10 @@ package com.jarvis.voice.mobile.glasses.nav
  * la coda del DAT non si svuotava mai (il fotogramma scaduto a 5 s viene trasmesso lo stesso) e la
  * lente mostrava 300 m mentre il telefono ne diceva 80. Qui:
  *  - cadenza dalla mediana degli ultimi [Config.window] invii, timeout compresi: sotto
- *    [Config.fastP50Ms] due al secondo, sotto [Config.okP50Ms] uno al secondo, altrimenti uno ogni
- *    [Config.slowIntervalMs]; comunque mai meno di [Config.gapFactor] volte la mediana, contato
- *    dall'inizio dell'invio, e mai uno appena finito l'altro ([minGapMs]);
+ *    [Config.fastP50Ms] due al secondo (solo con [fastAllowed], cioè vicino alle manovre: batteria
+ *    degli occhiali), sotto [Config.okP50Ms] uno al secondo, altrimenti uno ogni
+ *    [Config.slowIntervalMs] (anche in modalità ridotta); comunque mai meno di [Config.gapFactor]
+ *    volte la mediana, contato dall'inizio dell'invio, e mai uno appena finito l'altro ([minGapMs]);
  *  - dopo un timeout (invio fallito dopo almeno [Config.timeoutMs]) [Config.pauseAfterTimeoutMs]
  *    senza invii, poi solo il fotogramma più recente (lo sceglie il pilota);
  *  - modalità ridotta ([reduced]) con [Config.reducedTimeouts] timeout di fila o mediana sopra
@@ -19,9 +20,18 @@ package com.jarvis.voice.mobile.glasses.nav
  *    [Config.reducedExitP50Ms] senza timeout;
  *  - ritardo stimato [latencyMs] (mediana degli invii riusciti, al più [Config.leadMaxMs]) per
  *    disegnare la posizione dove sarà quando il fotogramma arriva ([leadMs]);
+ *  - fotogrammi leggeri ([light]: vista 2D invece della 3D, che pesa il 20-50% in più) col
+ *    collegamento lento o con la mediana sopra [Config.lightEnterP50Ms]; si torna alla 3D sotto
+ *    [Config.lightExitP50Ms], misurata (review della 0.7.1: la 3D da 42-67 KiB sul collegamento di
+ *    P1 starebbe oltre i 5 s del timeout del DAT);
  *  - sessione da ricreare ([shouldRecreate]) se la mediana resta sopra [Config.recreateP50Ms] per
  *    [Config.recreateAfterMs], al più [Config.recreateMax] volte e non più spesso di
  *    [Config.recreateCooldownMs].
+ *
+ * Un cambio di collegamento azzera solo le misure: pausa dopo un timeout, ultimo invio, modalità
+ * ridotta e fotogrammi leggeri restano finché le misure nuove non dicono altro (un collegamento che
+ * salta avanti e indietro non fa partire un fotogramma dietro un timeout né cambia ogni volta la
+ * misura della bitmap).
  *
  * Soglie [NON VERIFICATO] fuori da P1, da tarare in P2. Un thread solo (il pilota della lente).
  */
@@ -50,6 +60,9 @@ class NavLensPacer(private val config: Config = Config()) {
         val recreateAfterMs: Long = 20_000,
         val recreateCooldownMs: Long = 120_000,
         val recreateMax: Int = 3,
+        /** Fotogrammi leggeri sopra questa mediana, di nuovo pieni sotto [lightExitP50Ms]. */
+        val lightEnterP50Ms: Long = 1_200,
+        val lightExitP50Ms: Long = 800,
         /** Misure minime per decidere ridotta o ricreazione. */
         val minSamples: Int = 3,
     )
@@ -74,6 +87,20 @@ class NavLensPacer(private val config: Config = Config()) {
     /** Modalità ridotta in corso. */
     var reduced = false
         private set
+
+    /**
+     * Fotogrammi leggeri (vista 2D anche con la 3D scelta): collegamento lento, modalità ridotta o
+     * invii sopra [Config.lightEnterP50Ms]; via sotto [Config.lightExitP50Ms] senza ridotta.
+     */
+    var light = false
+        private set
+
+    /**
+     * Due fotogrammi al secondo permessi (finestra di manovra, arrivo, calcolo): fuori resta uno al
+     * secondo anche col collegamento veloce (batteria degli occhiali, review della 0.7.1). Lo
+     * aggiorna il pilota a ogni giro.
+     */
+    var fastAllowed = true
 
     /** Timeout di fila (per i log). */
     val timeouts: Int get() = timeoutsInRow
@@ -106,6 +133,12 @@ class NavLensPacer(private val config: Config = Config()) {
             reduced && (p >= config.reducedExitP50Ms || timeoutsInRow > 0) -> true
             else -> false
         }
+        if (p != null && recent.size >= config.minSamples) {
+            if (reduced || p > config.lightEnterP50Ms) light = true
+            else if (p < config.lightExitP50Ms) light = false
+        } else if (reduced) {
+            light = true
+        }
         return reduced != wasReduced
     }
 
@@ -114,9 +147,10 @@ class NavLensPacer(private val config: Config = Config()) {
 
     /** Periodo fra due fotogrammi, contato dall'inizio dell'invio. */
     fun intervalMs(): Long {
-        val p = p50() ?: return config.okIntervalMs
+        val p = p50() ?: return if (reduced) config.slowIntervalMs else config.okIntervalMs
         val target = when {
-            p < config.fastP50Ms -> config.fastIntervalMs
+            reduced -> config.slowIntervalMs
+            p < config.fastP50Ms && fastAllowed -> config.fastIntervalMs
             p < config.okP50Ms -> config.okIntervalMs
             else -> config.slowIntervalMs
         }
@@ -127,9 +161,16 @@ class NavLensPacer(private val config: Config = Config()) {
     fun minGapMs(): Long = maxOf(config.minGapMs, (lastDurationMs * (config.gapFactor - 1.0)).toLong())
 
     /** Primo istante in cui un fotogramma nuovo può partire (0 = subito, nessun invio finora). */
-    fun nextSendAt(): Long {
-        val start = lastStartMs ?: return 0L
-        return maxOf(start + intervalMs(), lastEndMs + minGapMs(), pauseUntil)
+    fun nextSendAt(): Long = nextSendAt(intervalMs())
+
+    /**
+     * Come [nextSendAt] ma con il periodo [intervalMs] dato dal chiamante (banda della live con un
+     * testo nuovo: il ritmo normale delle card, non quello della mappa). Pausa e distanza minima
+     * restano.
+     */
+    fun nextSendAt(intervalMs: Long): Long {
+        val start = lastStartMs ?: return pauseUntil
+        return maxOf(start + intervalMs, lastEndMs + minGapMs(), pauseUntil)
     }
 
     /** Ritardo stimato fra l'inizio dell'invio e il fotogramma sulla lente. */
@@ -140,6 +181,12 @@ class NavLensPacer(private val config: Config = Config()) {
      * tempo in cui resta sulla lente.
      */
     fun leadMs(): Long = latencyMs() + intervalMs() / 2
+
+    /**
+     * Come [leadMs], ma vicino alla manovra ([nearManeuver]) solo il ritardo: con mezzo periodo in
+     * più la stima porterebbe la posizione oltre la svolta prima che chi guida l'abbia fatta.
+     */
+    fun leadMs(nearManeuver: Boolean): Long = if (nearManeuver) latencyMs() else leadMs()
 
     /** Sessione da ricreare adesso? Il chiamante poi chiama [onRecreated]. */
     fun shouldRecreate(nowMs: Long): Boolean {
@@ -155,11 +202,15 @@ class NavLensPacer(private val config: Config = Config()) {
         lastRecreateAt = nowMs
         recreations++
         clearSamples()
+        clearTiming()
+        reduced = false
     }
 
     /**
      * Il collegamento è cambiato (veloce = MEDIUM o HIGH, lento = LOW, null = non si sa): le misure
-     * di prima non valgono più, il ritardo riparte da un valore per quel collegamento.
+     * di prima non valgono più, il ritardo riparte da un valore per quel collegamento. Pausa,
+     * ultimo invio e modalità ridotta restano (escono con le misure nuove); col collegamento lento
+     * fotogrammi leggeri finché le misure non dicono che si può.
      */
     fun onLinkChanged(fast: Boolean?) {
         defaultLatencyMs = when (fast) {
@@ -167,27 +218,36 @@ class NavLensPacer(private val config: Config = Config()) {
             false -> config.slowLinkLatencyMs
             null -> config.unknownLatencyMs
         }
+        if (fast == false) light = true
         clearSamples()
     }
 
     /** Fine navigazione. */
     fun reset() {
         clearSamples()
+        clearTiming()
+        reduced = false
+        light = false
+        fastAllowed = true
         lastRecreateAt = null
         recreations = 0
         defaultLatencyMs = config.unknownLatencyMs
     }
 
+    /** Solo le misure (cadenza, ritardo, timeout di fila, lentezza). */
     private fun clearSamples() {
         recent.clear()
         recentOk.clear()
+        timeoutsInRow = 0
+        slowSince = null
+    }
+
+    /** Ultimo invio e pausa dopo un timeout. */
+    private fun clearTiming() {
         lastStartMs = null
         lastEndMs = 0L
         lastDurationMs = 0L
         pauseUntil = 0L
-        timeoutsInRow = 0
-        slowSince = null
-        reduced = false
     }
 
     private fun push(q: ArrayDeque<Long>, v: Long) {

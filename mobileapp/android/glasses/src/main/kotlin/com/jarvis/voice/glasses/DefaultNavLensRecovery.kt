@@ -27,7 +27,9 @@ package com.jarvis.voice.glasses
  * 6. Arrivo: via nascosta e contesa, riapertura senza attesa ("Sei arrivato" dura 8 s).
  *
  * "Riprendi lente" ([onResumeRequested]) toglie contesa e nascosta e riapre appena non c'è un blocco
- * (con `force` anche durante il blocco "Hey Meta", per [FORCE_MS]); un turno o una live avviati da
+ * (con `force` anche durante il blocco "Hey Meta", per [FORCE_MS]: una caduta dentro quel tempo,
+ * cioè Meta AI che chiude la lente appena riaperta dopo "Hey Meta, avvia Jarvis", non annulla la
+ * riapertura e non conta per la contesa; la chiusura di chi indossa sì); un turno o una live avviati da
  * Marco ([onUserOpen]) riaprono subito senza togliere "nascosta". Una lente mai caduta (prima
  * apertura, "solo manovre" che la riaccende) si apre subito.
  *
@@ -56,6 +58,14 @@ class DefaultNavLensRecovery : NavLensRecovery {
     private var resumeNow = false
     /** Fino a quando il blocco "Hey Meta" non vale (richiesta da "Hey Meta, avvia Jarvis"). */
     private var forceUntil = 0L
+    private var lastReopenResumed = false
+
+    /**
+     * L'ultima [NavRecoveryAction.Reopen] veniva da una richiesta esplicita ("Riprendi lente", "Hey
+     * Meta", arrivo, turno o live): il chiamante non aspetta il collegamento veloce.
+     */
+    val reopenRequested: Boolean
+        @Synchronized get() = lastReopenResumed
 
     /** Lente nascosta fino alla prossima manovra (per [NavLensInput.hiddenUntilWindow]). */
     val hidden: Boolean
@@ -68,11 +78,19 @@ class DefaultNavLensRecovery : NavLensRecovery {
     @Synchronized
     override fun onLensLost(nowMs: Long, cause: LensLossCause) {
         val quick = shownAfterLoss && shownAt?.let { nowMs - it < QUICK_CLOSE_MS } == true
+        // Riapertura forzata ("Hey Meta, avvia Jarvis" con la mappa nascosta) ancora valida
+        val forced = nowMs < forceUntil
         when (cause) {
             LensLossCause.DEVICE -> strikes = 0
             // Chi indossa ha chiuso: nascosta fino alla manovra dopo, mai contesa
-            LensLossCause.WEARER -> hide()
-            else -> if (quick) {
+            LensLossCause.WEARER -> {
+                hide()
+                forceUntil = 0L
+            }
+            // Meta AI che riprende la lente subito dopo la riapertura forzata: non è una contesa
+            else -> if (forced) {
+                strikes = 0
+            } else if (quick) {
                 strikes++
                 if (strikes >= STRIKES_TO_CONTEST) {
                     contestedUntil = nowMs + CONTESTED_MS
@@ -85,7 +103,7 @@ class DefaultNavLensRecovery : NavLensRecovery {
         lostAt = nowMs
         shownAt = null
         shownAfterLoss = false
-        resumeNow = false
+        resumeNow = forced && cause != LensLossCause.WEARER
     }
 
     @Synchronized
@@ -95,7 +113,7 @@ class DefaultNavLensRecovery : NavLensRecovery {
         lostAt = null
         lastBlockAt = null
         resumeNow = false
-        forceUntil = 0L
+        // forceUntil resta: Meta AI può chiudere la lente appena riaperta (vedi onLensLost)
     }
 
     @Synchronized
@@ -123,6 +141,7 @@ class DefaultNavLensRecovery : NavLensRecovery {
     override fun onHideRequested(nowMs: Long) {
         hide()
         resumeNow = false
+        forceUntil = 0L
     }
 
     /**
@@ -163,6 +182,7 @@ class DefaultNavLensRecovery : NavLensRecovery {
 
     @Synchronized
     override fun next(input: NavRecoveryInput): NavRecoveryAction {
+        lastReopenResumed = false
         if (!input.navActive) return NavRecoveryAction.None
         val now = input.nowMs
         onManeuver(now, input.maneuverKey, input.maneuverWindow, input.arrived)
@@ -179,6 +199,7 @@ class DefaultNavLensRecovery : NavLensRecovery {
         }
         if (resumeNow) {
             resumeNow = false
+            lastReopenResumed = true
             return NavRecoveryAction.Reopen
         }
         val afterBlock = lastBlockAt?.plus(AFTER_BLOCK_MS) ?: 0L
@@ -205,6 +226,7 @@ class DefaultNavLensRecovery : NavLensRecovery {
         lastBlockAt = null
         resumeNow = false
         forceUntil = 0L
+        lastReopenResumed = false
     }
 
     private fun hide() {

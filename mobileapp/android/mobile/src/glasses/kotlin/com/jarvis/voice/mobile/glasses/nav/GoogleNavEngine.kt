@@ -37,7 +37,8 @@ import kotlinx.coroutines.flow.asStateFlow
  * ([NavAudioPolicy]), `startGuidance`, simulatore se chiesto, posizione agganciata alla strada
  * ([location]), righe di [NavMetrics].
  *
- * Arrivo: [NavState.Arrived] per [NavGuidance.ARRIVED_HOLD_MS], poi pulizia (`stopGuidance`,
+ * Arrivo: [NavState.Arrived] per [NavGuidance.ARRIVED_HOLD_MS] (o fino a 8 s dalla comparsa sulla
+ * lente, [extendArrival], al più [NavGuidance.ARRIVED_MAX_HOLD_MS]), poi pulizia (`stopGuidance`,
  * `clearDestinations`, `unregisterServiceForNavUpdates`, listener) e [NavState.Idle]. Il navigator
  * è un singleton dell'SDK e resta per tutto il processo: niente `cleanup()`, che lo renderebbe
  * inutilizzabile per la navigazione successiva (stop e pulizia dei servizi bastano, doc di
@@ -87,6 +88,9 @@ class GoogleNavEngine(private val app: Application) : NavEngine {
     private var route: NavRoute? = null
     private var roadSnapped: RoadSnappedLocationProvider? = null
     private var audio: NavAudioPolicy? = null
+    /** Arrivo tenuto fino a qui dalla lente ([extendArrival]), `elapsedRealtime`. */
+    @Volatile private var arrivalExtendedUntil = 0L
+
     /** Token dei postDelayed di questo motore (nuovi tentativi, percorso, arrivo). */
     private val timers = Any()
 
@@ -370,17 +374,32 @@ class GoogleNavEngine(private val app: Application) : NavEngine {
         val now = SystemClock.elapsedRealtime()
         NavLog.i(TAG, "arrivati dopo ${(now - startedAtMs) / 1000} s")
         clearResume()
+        arrivalExtendedUntil = 0L
         _state.value = NavState.Arrived(s.label, now)
         main.removeCallbacks(routeTick)
+        postArrivalEnd(g, now)
+    }
+
+    /** Fine dell'arrivo: alla scadenza ([NavGuidance.arrivalEndAt]), che la lente può spostare in avanti. */
+    private fun postArrivalEnd(g: Int, arrivedAt: Long) {
+        val wait = NavGuidance.arrivalEndAt(arrivedAt, arrivalExtendedUntil) - SystemClock.elapsedRealtime()
         main.postAtTime({
-            if (g == gen && _state.value is NavState.Arrived) {
+            if (g == gen && _state.value is NavState.Arrived &&
+                SystemClock.elapsedRealtime() < NavGuidance.arrivalEndAt(arrivedAt, arrivalExtendedUntil)
+            ) {
+                postArrivalEnd(g, arrivedAt)
+            } else if (g == gen && _state.value is NavState.Arrived) {
                 gen++
                 session = null
                 teardown()
                 _state.value = NavState.Idle
-                NavLog.i(TAG, "arrivo chiuso: navigazione finita")
+                NavLog.i(TAG, "arrivo chiuso: navigazione finita dopo ${(SystemClock.elapsedRealtime() - arrivedAt) / 1000} s")
             }
-        }, timers, SystemClock.uptimeMillis() + NavGuidance.ARRIVED_HOLD_MS)
+        }, timers, SystemClock.uptimeMillis() + wait.coerceAtLeast(0))
+    }
+
+    override fun extendArrival(untilMs: Long) {
+        if (untilMs > arrivalExtendedUntil) arrivalExtendedUntil = untilMs
     }
 
     private val rerouting = Navigator.ReroutingListener {

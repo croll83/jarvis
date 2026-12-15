@@ -43,8 +43,23 @@ object NavGuidance {
     const val ERR_NETWORK = 3
     const val ERR_LOCATION_PERMISSION = 4
 
-    /** Arrivo: la card "Sei arrivato" resta tanto, poi pulizia e [NavState.Idle] (DESIGN 1.8). */
+    /**
+     * Arrivo: la card "Sei arrivato" resta tanto, poi pulizia e [NavState.Idle] (DESIGN 1.8). Con
+     * la lente da riaprire (P1: mappa chiusa all'arrivo) il conto parte dalla comparsa sulla lente
+     * ([arrivalEndAt]).
+     */
     const val ARRIVED_HOLD_MS = 8_000L
+
+    /** Al più tanto dall'arrivo, anche se la lente non arriva mai a mostrarlo. */
+    const val ARRIVED_MAX_HOLD_MS = 20_000L
+
+    /**
+     * Fine dell'arrivo partito ad [arrivedAtMs]: [ARRIVED_HOLD_MS] dopo, o più tardi fino a
+     * [extendedUntilMs] (chiesto dalla lente: "Sei arrivato" per 8 s da quando compare), mai oltre
+     * [ARRIVED_MAX_HOLD_MS] dall'arrivo.
+     */
+    fun arrivalEndAt(arrivedAtMs: Long, extendedUntilMs: Long): Long =
+        minOf(maxOf(arrivedAtMs + ARRIVED_HOLD_MS, extendedUntilMs), arrivedAtMs + ARRIVED_MAX_HOLD_MS)
 
     /**
      * Attese dei nuovi tentativi di `getNavigator` su `NETWORK_ERROR` (e sul `TERMS_NOT_ACCEPTED`

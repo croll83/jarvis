@@ -277,6 +277,38 @@ class NavMapComposerTest {
     }
 
     @Test
+    fun vista3d_tileTagliatiDavantiAllaCamera() {
+        // Review della 0.7.1, punto 14: i tile vicini che passano dietro la camera arrivano alla
+        // prospettiva già tagliati sul suolo (niente vertici a w <= 0 per Skia)
+        val (p, _) = render(scene("17"))
+        val clipped = p.ops.filterIsInstance<RecordingNavPainter.ClippedImage>()
+        assertTrue(clipped.isNotEmpty())
+        assertTrue(clipped.all { it.xs.size in 3..5 })
+        // In 2D niente taglio
+        val (p2, _) = render(scene("23"))
+        assertTrue(p2.ops.none { it is RecordingNavPainter.ClippedImage })
+    }
+
+    @Test
+    fun semipiano_tagliaIlQuadrato() {
+        val cut = HalfPlane(1f, 0f, 5f)               // x <= 5
+        val xs = FloatArray(8)
+        val ys = FloatArray(8)
+        assertTrue(cut.containsSquare(0f, 0f, 4f, 4f))
+        assertFalse(cut.containsSquare(0f, 0f, 10f, 10f))
+        val n = cut.clipSquare(0f, 0f, 10f, 10f, xs, ys)
+        assertEquals(4, n)
+        for (i in 0 until n) assertTrue(xs[i] <= 5f + 1e-4f)
+        assertEquals(5f, xs.take(n).maxOrNull()!!, 1e-4f)
+        // Tutto fuori: niente
+        assertEquals(0, cut.clipSquare(6f, 0f, 10f, 10f, xs, ys))
+        // Taglio in diagonale: un angolo via, cinque vertici
+        val diag = HalfPlane(1f, 1f, 15f)             // x + y <= 15
+        assertEquals(5, diag.clipSquare(0f, 0f, 10f, 10f, xs, ys))
+        for (i in 0 until 5) assertTrue(xs[i] + ys[i] <= 15f + 1e-4f)
+    }
+
+    @Test
     fun vista3d_lontanoUnLivelloInMeno() {
         val (p, c) = render(scene("17"))
         val z = c.tileZ!!

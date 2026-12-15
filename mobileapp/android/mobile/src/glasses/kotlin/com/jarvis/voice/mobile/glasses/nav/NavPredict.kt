@@ -12,8 +12,10 @@ import kotlin.math.min
  * obiettivo, al più [MAX_LEAD_MS] e [MAX_ADVANCE_M]. Nessun avanzamento sotto [MIN_SPEED_MPS], durante
  * un ricalcolo, con un fix non agganciato alla strada o meno preciso di [MAX_ACCURACY_M]. La
  * posizione si sposta sulla polilinea e la direzione segue il tratto; distanza alla manovra,
- * rimanente e tempi calano dello stesso avanzamento (mai sotto zero). Superata la manovra si mostra
- * già quella dopo, se il motore la conosce.
+ * rimanente e tempi calano dello stesso avanzamento (mai sotto zero). Mai oltre la manovra
+ * corrente: la posizione si ferma al punto della svolta e la distanza a 0 ("Ora") finché il motore
+ * non passa al passo dopo (review della 0.7.1: con la direzione in alto la mappa girava sulla via
+ * nuova prima che chi guida avesse girato, e chi frena prima della svolta peggiora la stima).
  */
 object NavPredict {
 
@@ -35,8 +37,12 @@ object NavPredict {
         val remaining = g.route?.remaining.orEmpty()
         if (remaining.size < 2) return none
 
+        // Mai oltre la manovra: quanto mancava alla svolta all'istante del fix (stimato dal NavInfo)
+        val toTurnAtFix = g.distanceToStepM?.let { d ->
+            (d - v * (fix.atMs - g.updatedAtMs).coerceAtLeast(0) / 1000.0).coerceAtLeast(0.0)
+        }
         // Posizione: dall'età del fix
-        val sFix = advance(v, targetMs - fix.atMs)
+        val sFix = advance(v, targetMs - fix.atMs).let { s -> toTurnAtFix?.let { min(s, it) } ?: s }
         val (i, off) = TileMath.locate(remaining, fix.point)
         val moved = TileMath.pointAlong(remaining, i, off + sFix)
         val newFix = if (moved != null) {
@@ -49,26 +55,11 @@ object NavPredict {
 
         // Distanze: dall'età del NavInfo
         val dtNav = (targetMs - g.updatedAtMs).coerceIn(0, MAX_LEAD_MS)
-        val sNav = advance(v, dtNav)
+        val sNav = advance(v, dtNav).let { s -> g.distanceToStepM?.let { min(s, it.toDouble().coerceAtLeast(0.0)) } ?: s }
         val dtS = (dtNav / 1000.0).toInt()
-        var step = g.step
-        var next = g.next
-        var toStep = g.distanceToStepM?.let { it - sNav.toInt() }
-        var timeToStep = g.timeToStepS?.let { (it - dtS).coerceAtLeast(0) }
-        if (toStep != null && toStep < 0) {
-            val gap = next?.distanceFromPrevM
-            if (next != null && gap != null) {
-                step = next
-                toStep = (gap + toStep).coerceAtLeast(0)
-                next = null
-                timeToStep = null
-            } else {
-                toStep = 0
-            }
-        }
+        val toStep = g.distanceToStepM?.let { (it - sNav.toInt()).coerceAtLeast(0) }
+        val timeToStep = g.timeToStepS?.let { (it - dtS).coerceAtLeast(0) }
         val predicted = g.copy(
-            step = step,
-            next = next,
             distanceToStepM = toStep,
             timeToStepS = timeToStep,
             remainingDistanceM = g.remainingDistanceM?.let { (it - sNav.toInt()).coerceAtLeast(0) },

@@ -1,6 +1,7 @@
 package com.jarvis.voice.mobile.glasses.nav
 
 import android.graphics.Bitmap
+import android.graphics.BitmapShader
 import android.graphics.Canvas
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
@@ -35,6 +36,8 @@ class AndroidNavPainter : NavPainter<Bitmap> {
     private val dst = RectF()
 
     private val matrix = Matrix()
+    private val shaderMatrix = Matrix()
+    private val shaderPaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val gradientPaint = Paint().apply { style = Paint.Style.FILL }
     private var gain = 1f
 
@@ -67,6 +70,23 @@ class AndroidNavPainter : NavPainter<Bitmap> {
     override fun image(image: Bitmap, left: Float, top: Float, size: Float) {
         dst.set(left, top, left + size, top + size)
         c.drawBitmap(image, null, dst, bitmapPaint)
+    }
+
+    override fun imageClipped(image: Bitmap, left: Float, top: Float, size: Float, xs: FloatArray, ys: FloatArray, count: Int) {
+        if (count < 3) return
+        // La bitmap come shader sul poligono: la geometria che arriva a Skia è solo il poligono
+        val shader = BitmapShader(image, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+        shaderMatrix.setScale(size / image.width, size / image.height)
+        shaderMatrix.postTranslate(left, top)
+        shader.setLocalMatrix(shaderMatrix)
+        shaderPaint.shader = shader
+        shaderPaint.colorFilter = bitmapPaint.colorFilter
+        path.rewind()
+        path.moveTo(xs[0], ys[0])
+        for (i in 1 until count) path.lineTo(xs[i], ys[i])
+        path.close()
+        c.drawPath(path, shaderPaint)
+        shaderPaint.shader = null
     }
 
     override fun polyline(xs: FloatArray, ys: FloatArray, count: Int, width: Float, color: Int) {
