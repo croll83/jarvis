@@ -11,27 +11,35 @@ import android.graphics.Bitmap
 /**
  * Composizione: [FULL] = mappa a tutto schermo 600x600; [FULL_BUTTON] = la stessa alta 520 per
  * lasciare sotto il tasto "Nascondi" (DESIGN 1.4: "600x520 con un pulsante sotto"), così la
- * colonna immagine più tasto sta nei 600 px della lente senza scorrere; [BAND] = mappa piccola dei
- * tratti dritti 600x300 (decisione di Marco del 15/12, come la mappa nativa di Meta: la stessa
- * banda in alto, una striscia bassa di mappa e una riga con logo, attribuzione e arrivo; sotto,
- * se c'è, il tasto); [STRIP] = banda in alto 600x150 (sopra la live).
+ * colonna immagine più tasto sta nei 600 px della lente senza scorrere; [BAND] e [BAND_BUTTON] =
+ * mappa piccola dei tratti dritti (decisione di Marco del 15/12, come la mappa nativa di Meta: la
+ * stessa banda in alto, una striscia bassa di mappa e una riga con logo, attribuzione e arrivo,
+ * nei primi [contentHeight] = 300 px); [STRIP] = banda in alto 600x150 (sopra la live).
+ *
+ * La mappa piccola ha la stessa bitmap della piena che sostituisce (600x600 o 600x520), nera sotto
+ * i 300 px (review di `e1b17576`, punto 3): il nero è trasparente sul display additivo, quindi sulla
+ * lente si vede piccola, ma la colonna immagine più tasto resta identica e il tasto "Nascondi" non
+ * salta a ogni cambio di misura; e non conta come il firmware mette una colonna più bassa di 600 px
+ * (in alto o al centro, non documentato). Costa 2-3 KiB di JPEG (anteprime: 36,0 contro 38,0 KiB).
  */
-enum class NavFrameMode(val width: Int, val height: Int) {
+enum class NavFrameMode(val width: Int, val height: Int, val contentHeight: Int = height) {
     FULL(600, 600),
     FULL_BUTTON(600, 520),
-    BAND(600, 300),
+    BAND(600, 600, 300),
+    BAND_BUTTON(600, 520, 300),
     STRIP(600, 150),
     ;
 
+    /** Mappa piccola dei tratti dritti ([BAND] o [BAND_BUTTON]). */
+    val small: Boolean get() = this == BAND || this == BAND_BUTTON
+
     companion object {
-        /**
-         * Una bitmap di [width] x [height] (anche ridotta) è la mappa piccola? Dal rapporto dei lati:
-         * la card della lente porta solo la bitmap, non il modo.
-         */
-        fun isBandSize(width: Int, height: Int): Boolean {
-            if (width <= 0) return false
-            val r = height.toFloat() / width
-            return r > 0.375f && r < 0.68f
+        /** Mappa piena o piccola, con o senza il tasto sotto. */
+        fun lens(small: Boolean, button: Boolean): NavFrameMode = when {
+            small && button -> BAND_BUTTON
+            small -> BAND
+            button -> FULL_BUTTON
+            else -> FULL
         }
     }
 }
@@ -70,7 +78,7 @@ data class NavFrameInfo(
  * Come disegnare un fotogramma (DESIGN-navigazione.md, sezione 9).
  *  - [leadMs]: ritardo da compensare, si disegna per `nowMs + leadMs` ([NavPredict]);
  *  - [style]: vista 3D e guadagno dei tile ([NavMapStyle]);
- *  - [scale]: bitmap più piccola (es. 0,8 = 480x416 per FULL_BUTTON, 480x240 per BAND) col
+ *  - [scale]: bitmap più piccola (es. 0,8 = 480x416 per FULL_BUTTON e BAND_BUTTON) col
  *    collegamento lento.
  */
 data class NavRenderOptions(

@@ -1033,8 +1033,9 @@ class GlassesSession(private val scope: CoroutineScope) {
      *  - [LensCard.Kind.NAV_STRIP]: la banda in alto, sotto titolo (stato), testo e meta della live e
  *    i suoi tasti.
  *  La mappa con il tasto arriva già alta 520 (NavFrameMode.FULL_BUTTON): immagine più tasto nei 600 px.
- *  Nei tratti dritti la mappa piccola è alta 300 (NavFrameMode.BAND): stessa colonna, il resto
- *  della lente resta nero (trasparente sul display additivo).
+ *  Nei tratti dritti la mappa piccola (NavFrameMode.BAND, BAND_BUTTON) ha la stessa misura, con
+ *  il disegno nei primi 300 px e nero sotto (trasparente sul display additivo): la colonna non
+ *  cambia e il tasto non si sposta quando la mappa si allarga o si stringe.
      */
     private fun ContentScope.renderNav(card: LensCard, frame: Bitmap) {
         val close = LensStatus.closeLabelOf(card)

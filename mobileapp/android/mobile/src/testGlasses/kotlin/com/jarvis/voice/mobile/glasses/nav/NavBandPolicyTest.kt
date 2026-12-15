@@ -80,14 +80,39 @@ class NavBandPolicyTest {
         assertEquals(1, p.changes)
     }
 
-    @Test fun rilascioDellaFinestraPerUnContenuto_restaPiena() {
-        // ManeuverWindow si rilascia 10 s dopo 60 s aperta, se un contenuto è in coda: poi si riapre
+    @Test fun rilascioDellaFinestraPerUnContenuto_conManovraVicina_restaPiena() {
+        // ManeuverWindow si rilascia 10 s dopo 60 s aperta, se un contenuto è in coda; la manovra è
+        // ancora vicina (soon): la mappa resta piena e non si stringe a meno di 300 m dalla svolta
         val p = NavBandPolicy()
         p.run(t0, 5, window = false)
         p.run(t0 + 5_000, 60, window = true)
-        assertTrue(p.run(t0 + 65_000, 10, window = false))   // il contenuto è sulla lente intanto
+        for (i in 0 until 10) assertFalse(p.update(t0 + 65_000 + i * 1_000L, true, true, window = false, soon = true))
         assertFalse(p.update(t0 + 75_000, true, true, true))
-        assertEquals(3, p.changes)
+        assertEquals(1, p.changes)
+    }
+
+    @Test fun soloFinestraChiusa_eManovraLontana_tornaPiccola() {
+        // Senza manovra in arrivo la finestra chiusa (anche per un rilascio) torna piccola dopo 4 s
+        val p = NavBandPolicy()
+        p.run(t0, 5, window = false)
+        p.run(t0 + 5_000, 60, window = true)
+        assertTrue(p.run(t0 + 65_000, 10, window = false))
+        assertEquals(2, p.changes)
+    }
+
+    @Test fun manovraInArrivo_pienaPrimaDellaFinestra() {
+        // Review di e1b17576, punto 1: la piena parte con la manovra in arrivo (40 s, 450 m), prima
+        // che la finestra si apra (25 s, 300 m), così la lente riaperta lì non mostra la piccola
+        val p = NavBandPolicy()
+        p.run(t0, 30, window = false)
+        assertTrue(p.current)
+        assertFalse(p.update(t0 + 30_000, true, true, window = false, soon = true))
+        for (i in 1..15) assertFalse(p.update(t0 + 30_000 + i * 1_000L, true, true, window = false, soon = true))
+        assertFalse(p.update(t0 + 46_000, true, true, window = true, soon = true))
+        assertEquals(1, p.changes)
+        // Dopo la manovra: tutti e due chiusi, piccola dopo 4 s
+        for (i in 0 until 4) assertFalse(p.update(t0 + 60_000 + i * 1_000L, true, true, window = false, soon = false))
+        assertTrue(p.update(t0 + 64_000, true, true, window = false, soon = false))
     }
 
     @Test fun arrivoEErrore_semprePiena() {

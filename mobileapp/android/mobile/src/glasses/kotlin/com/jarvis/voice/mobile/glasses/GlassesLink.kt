@@ -420,7 +420,7 @@ object GlassesLink {
     private val navStripPacer = NavLensPacer()
     /** Mappa piccola nei tratti dritti, piena vicino alla manovra (decisione di Marco del 15/12). */
     private val navBand = NavBandPolicy()
-    /** Misura della mappa dell'ultimo giro: true = piccola ([NavFrameMode.BAND]). */
+    /** Misura della mappa dell'ultimo giro: true = piccola ([NavFrameMode.small]). */
     @Volatile private var navCompact = false
     /** Nuova richiesta del collegamento veloce non prima di qui (revocato o non disponibile). */
     private var navLinkRetryAt = 0L
@@ -2247,12 +2247,23 @@ object GlassesLink {
 
     /**
      * Misura della mappa piena (decisione di Marco del 15/12, [NavBandPolicy]): piccola nei tratti
-     * dritti, piena appena si apre la finestra di manovra (ultima decisione dell'arbitro), di nuovo
-     * piccola qualche secondo dopo la manovra. Calcolo, errore e arrivo sempre pieni. Il ritmo
-     * risponde per la misura scelta (misure separate in [NavLensPacer]).
+     * dritti, piena con la manovra in arrivo, di nuovo piccola qualche secondo dopo la manovra.
+     * Calcolo, errore e arrivo sempre pieni. Il ritmo risponde per la misura scelta (misure separate
+     * in [NavLensPacer]).
+     *
+     * Segnale: la finestra di manovra dell'ultima decisione dell'arbitro OPPURE [navManeuverSoon]
+     * (40 s o 450/1000/100 m, avvio e ricalcolo), che contiene la finestra e la anticipa di circa
+     * 15 s (review di `e1b17576`, punti 1 e 5). L'ultima decisione è del giro prima: col solo suo
+     * segnale la lente riaperta all'apertura della finestra ("Solo vicino alle manovre", mappa
+     * nascosta o contesa) partiva con la piccola già disegnata e si allargava un intervallo dopo;
+     * e il rilascio della finestra per un contenuto in coda la stringeva a meno di 300 m dalla
+     * svolta. Così il fotogramma pieno è già pronto quando la finestra si apre.
      */
     private fun navSizeTick(now: Long) {
-        val compact = navBand.update(now, navPrefs.smallBand, navState is NavState.Guiding, lastDecision?.maneuverWindow == true)
+        val compact = navBand.update(
+            now, navPrefs.smallBand, navState is NavState.Guiding,
+            window = lastDecision?.maneuverWindow == true, soon = navManeuverSoon(now),
+        )
         if (compact != navCompact) {
             navCompact = compact
             NavLog.i(NAV_TAG, if (compact) "mappa piccola (tratto dritto, p50 ${navPacer.p50(true) ?: "-"} ms)"
@@ -2342,7 +2353,9 @@ object GlassesLink {
         // vuoto). Con una live o un turno va sulla lente la banda: conta il suo ritmo
         val stripOn = isBusy() || autoOff.current() != null
         val paceAt = if (stripOn) navStripPacer.nextSendAt() else navPacer.nextSendAt()
-        val ready = if (stripOn) navStrip != null else navFull != null
+        // Pronto solo se della misura giusta: al cambio fra piccola e piena il fotogramma nuovo si
+        // disegna subito, non dopo un intervallo intero con quello vecchio (review, punto 1)
+        val ready = if (stripOn) navStrip != null else navFull != null && navFullInfo?.mode == navLensMode(navState)
         if (s.status.value == GlassesSession.Status.READY && ready && !navPreviewWanted &&
             now < paceAt - NAV_RENDER_AHEAD_MS && navState !is NavState.Arrived
         ) {
@@ -2363,7 +2376,10 @@ object GlassesLink {
         // (col collegamento lento la 3D da 42-67 KiB supererebbe i 5 s del DAT: 2D finché le misure
         // non dicono che si può); fotogramma ridotto solo in modalità ridotta
         val near = (st as? NavState.Guiding)?.distanceToStepM?.let { it <= NAV_LEAD_NEAR_M } == true
-        val view3d = navPrefs.view3d && !navPacer.light
+        // Una sola scelta della vista per piccola e piena (review di `e1b17576`, punto 4): leggera se
+        // lo è una delle due, così all'apertura della finestra non cambiano insieme misura e vista,
+        // né la vista torna 3D a metà manovra
+        val view3d = navPrefs.view3d && !(navPacer.lightOf(false) || (navPrefs.smallBand && navPacer.lightOf(true)))
         if (navPrefs.view3d && navView3dShown != view3d) {
             NavLog.i(NAV_TAG, if (view3d) "vista 3D (invii p50 ${navPacer.p50() ?: "-"} ms, collegamento ${navLink ?: "?"})"
             else "vista 2D al posto della 3D: invii lenti o collegamento lento (p50 ${navPacer.p50() ?: "-"} ms, collegamento ${navLink ?: "?"})")
@@ -2374,13 +2390,7 @@ object GlassesLink {
             style = NavMapStyle(view3d = view3d, roadGain = navPrefs.roadGain),
             scale = if (navPacer.reduced && navPrefs.reducedFrame) NAV_REDUCED_SCALE else 1f,
         )
-        // Mappa piccola nei tratti dritti (600x300, col tasto sotto se c'è); con il tasto "Nascondi"
-        // sotto la mappa piena il fotogramma è alto 520: immagine più tasto nei 600 px
-        val full = when {
-            navCompact -> NavFrameMode.BAND
-            navLensButton -> NavFrameMode.FULL_BUTTON
-            else -> NavFrameMode.FULL
-        }
+        val full = navLensMode(st)
         renderMode(r, st, fix, full, now, options)?.let { (card, info) -> navFull = card; navFullInfo = info }
         if (stripOn) {
             renderMode(r, st, fix, NavFrameMode.STRIP, now, options.copy(scale = 1f, leadMs = navStripPacer.leadMs(near)))?.let { (card, info) -> navStrip = card; navStripInfo = info }
@@ -2389,6 +2399,14 @@ object GlassesLink {
             navStripInfo = null
         }
     }
+
+    /**
+     * Modo del fotogramma della lente: mappa piccola nei tratti dritti solo in guida (con [st]
+     * letto una volta sola: "Sei arrivato" arrivato fra due letture andrebbe nella piccola, review
+     * punto 7), stessa misura della piena (600x520 col tasto "Nascondi", 600x600 senza).
+     */
+    private fun navLensMode(st: NavState): NavFrameMode =
+        NavFrameMode.lens(small = navCompact && st is NavState.Guiding, button = navLensButton)
 
     private fun renderMode(
         r: com.jarvis.voice.mobile.glasses.nav.NavFrameSource,
@@ -2418,6 +2436,7 @@ object GlassesLink {
             closeLabel = LensStatus.NAV_HIDE,
             navFrame = frame.bitmap,
             navSeq = frame.info.seq,
+            navSmall = frame.info.mode.small,
             tag = "nav",
         )
         return card to frame.info
@@ -2574,11 +2593,10 @@ object GlassesLink {
         if (card.kind == LensCard.Kind.NAV_STRIP) navStripPacer else navPacer
 
     /**
-     * La card è la mappa piccola? Dalla misura della bitmap (la card non porta il modo): per le
-     * misure del ritmo, che sono separate fra piccola e piena.
+     * La card è la mappa piccola? Dalla card mandata ([LensCard.navSmall]), non dalla misura scelta
+     * nel frattempo: per le misure del ritmo, che sono separate fra piccola e piena.
      */
-    private fun navSmallCard(card: LensCard): Boolean =
-        card.kind == LensCard.Kind.NAV && card.navFrame?.let { NavFrameMode.isBandSize(it.width, it.height) } == true
+    private fun navSmallCard(card: LensCard): Boolean = card.kind == LensCard.Kind.NAV && card.navSmall
 
     /**
      * Primo istante per mandare [card] dopo [shown]: la mappa al ritmo misurato, la banda della

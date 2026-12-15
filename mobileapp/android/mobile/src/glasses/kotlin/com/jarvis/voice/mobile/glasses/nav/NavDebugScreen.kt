@@ -458,7 +458,7 @@ fun NavDebugScreen(onClose: () -> Unit) {
         Toggle("Tasto \"Nascondi\" sotto la mappa", "Con i comandi degli occhiali lo preme il pinch. Spento = sola immagine toccabile (prova della flexBox).", hideButton) {
             hideButton = it; GlassesLink.navLensButton = it
         }
-        Toggle("Mappa piccola nei tratti dritti", "Come la mappa di Meta: 600x300 lontano dalle manovre, piena vicino alla svolta. Spenta = sempre piena.", smallBand) {
+        Toggle("Mappa piccola nei tratti dritti", "Come la mappa di Meta: piccola (alta metà) lontano dalle manovre, piena vicino alla svolta. Spenta = sempre piena.", smallBand) {
             smallBand = it; prefs.smallBand = it
         }
         Toggle("Vista 3D", "Mappa inclinata con la direzione in alto, come la guida di Google Maps. Spenta = 2D.", view3d) {

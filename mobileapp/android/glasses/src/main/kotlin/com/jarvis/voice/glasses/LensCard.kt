@@ -50,8 +50,8 @@ data class LensCard(
     /** Icona del contenuto, valore di [LensContent.ICONS]; vuoto = [icon]. */
     val iconKey: String = "",
     /**
-     * Fotogramma della navigazione, solo per [Kind.NAV] (600x600 o 600x520 col tasto; 600x300
-     * per la mappa piccola dei tratti dritti, in alto con il nero sotto) e
+     * Fotogramma della navigazione, solo per [Kind.NAV] (600x600 o 600x520 col tasto, anche per
+     * la mappa piccola dei tratti dritti, disegnata nei primi 300 px con il nero sotto) e
      * [Kind.NAV_STRIP] (600x150, banda in alto con sotto [body] e i pulsanti della live).
      * Bitmap OPACA (l'SDK DAT la manda in JPEG 85 se opaca, in PNG circa tre volte più pesante se
      * ha anche un solo pixel trasparente) e già della misura giusta: il renderer la passa al DAT
@@ -65,6 +65,11 @@ data class LensCard(
      * riusate due fotogrammi diversi risulterebbero uguali. È [navSeq] a farli diversi.
      */
     val navSeq: Long = 0,
+    /**
+     * [navFrame] è la mappa piccola dei tratti dritti (stessa misura della piena, nera sotto i
+     * 300 px): per le misure del ritmo, separate fra piccola e piena. Il renderer non lo usa.
+     */
+    val navSmall: Boolean = false,
 ) {
     /**
      * [NAV] e [NAV_STRIP] non passano da [LensEmphasis] (a 1 Hz il lampeggio sarebbe uno

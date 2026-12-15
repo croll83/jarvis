@@ -92,7 +92,7 @@ class NavPrefs(context: Context) {
 
     /**
      * "Mappa piccola nei tratti dritti" (decisione di Marco del 15/12, come la mappa nativa di
-     * Meta): 600x300 lontano dalle manovre, piena vicino alla svolta ([NavBandPolicy]). Accesa di
+     * Meta): piccola (nei primi 300 px) lontano dalle manovre, piena vicino alla svolta ([NavBandPolicy]). Accesa di
      * default; spenta = sempre la mappa piena.
      */
     var smallBand: Boolean

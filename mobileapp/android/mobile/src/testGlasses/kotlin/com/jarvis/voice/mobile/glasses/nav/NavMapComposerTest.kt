@@ -355,14 +355,15 @@ class NavMapComposerTest {
     // --- Mappa piccola nei tratti dritti (15/12) ---
 
     @Test
-    fun banda_600x300_bandaInAltoMappaERigaInBasso() {
+    fun banda_primi300px_bandaInAltoMappaERigaInBasso() {
         val s = scene("25")
-        assertEquals(NavFrameMode.BAND, s.mode)
+        assertEquals(NavFrameMode.BAND_BUTTON, s.mode)
         val (p, c) = render(s)
         assertNotNull(c.view)
         assertEquals(0, c.tilesMissing)
-        val bottom = NavMapComposer.mapBottom(NavFrameMode.BAND)
+        val bottom = NavMapComposer.mapBottom(NavFrameMode.BAND_BUTTON)
         assertEquals(264f, bottom, 0.01f)
+        assertEquals(bottom, NavMapComposer.mapBottom(NavFrameMode.BAND), 0.01f)
         // 3D con la proiezione della striscia
         assertTrue(p.ops.any { it is RecordingNavPainter.Concat })
         assertTrue(p.lines(NavMapComposer.ROUTE).isNotEmpty())
@@ -397,7 +398,7 @@ class NavMapComposerTest {
         // Il cambio di misura non sposta freccia, distanza e via: cambia solo la mappa sotto
         val band = scene("27")
         val full = scene("17")
-        assertEquals(NavFrameMode.BAND, band.mode)
+        assertEquals(NavFrameMode.BAND_BUTTON, band.mode)
         fun header(p: RecordingNavPainter) = p.texts().filter { it.y <= NavMapComposer.BAND_H }
         val (pb, _) = render(band)
         val (pf, _) = render(full)
@@ -421,18 +422,55 @@ class NavMapComposerTest {
         assertNotNull(c.view)
         assertTrue(p.ops.none { it is RecordingNavPainter.Concat })
         val marker = p.ops.filterIsInstance<RecordingNavPainter.Polygon>().last { it.xs.size == 4 && it.xs[0] == NavMapComposer.ANCHOR_X }
-        assertTrue(marker.ys.all { it > NavMapComposer.BAND_H && it < NavMapComposer.mapBottom(NavFrameMode.BAND) })
+        assertTrue(marker.ys.all { it > NavMapComposer.BAND_H && it < NavMapComposer.mapBottom(NavFrameMode.BAND_BUTTON) })
     }
 
     @Test
-    fun banda_gpsDeboleEAttribuzioneLunga() {
-        val (p, c) = render(scene("31"), attribution = "Dati mappa ©2026 Google, Immagini ©2026 Airbus, Maxar Technologies")
+    fun banda_gpsDeboleEAttribuzioneLunga_dueRighe() {
+        // Review di e1b17576, punto 6: l'attribuzione non si taglia più che nella piena né sparisce
+        val long = "Dati mappa ©2026 Google, Immagini ©2026 Airbus, Maxar Technologies"
+        val (p, c) = render(scene("31"), attribution = long)
         assertTrue(c.textKey.contains("|s:GPS debole"))
-        val attr = p.texts().single { it.color == NavMapComposer.LIGHT && it.size == NavMapComposer.ATTRIBUTION_PX && it.y > 264f }
-        // Tagliata col puntino solo quanto serve: non sotto l'arrivo
-        assertTrue(attr.text.endsWith("…"))
+        val attr = p.texts().single { it.color == NavMapComposer.LIGHT && it.size == NavMapComposer.ATTRIBUTION_PX && it.y > 240f }
+        // Su una riga sua, a sinistra, larga quanto nella piena (576 px)
+        assertEquals(12f, attr.x, 0.01f)
+        assertTrue(attr.text.isNotEmpty())
+        assertTrue(attr.text.length * 0.55f * attr.size <= 576f)
+        assertTrue(long.startsWith(attr.text.removeSuffix("…")))
+        val logo = p.texts().single { it.text == "Google Maps" }
         val arrival = p.texts().single { it.text == "17:49 · 2,4 km" }
-        assertTrue(attr.x + attr.text.length * 0.55f * attr.size <= 600f - 12f - arrival.text.length * 0.55f * arrival.size)
+        assertTrue(attr.y > logo.y && attr.y > arrival.y && attr.y < 300f)
+        // La striscia cede 18 px alla seconda riga
+        val bottom = 300f - NavMapComposer.BOTTOM_LINE2_H
+        assertTrue(p.ops.filterIsInstance<RecordingNavPainter.Rect>().any { it.top == bottom && it.bottom == 300f && it.color == NavMapComposer.BLACK })
+        assertTrue(logo.y > bottom)
+    }
+
+    @Test
+    fun banda_attribuzioneMedia_arrivoSoloOra() {
+        // Non ci sta con "17:49 · 2,4 km" ma sì con l'ora sola: una riga, attribuzione intera
+        val medium = "Dati mappa ©2026 Google, Inegi"
+        val (p, _) = render(scene("25"), attribution = medium)
+        val attr = p.texts().single { it.color == NavMapComposer.LIGHT && it.size == NavMapComposer.ATTRIBUTION_PX && it.y > 264f }
+        assertEquals(medium, attr.text)
+        assertTrue(p.texts().any { it.text == "17:49" })
+        assertFalse(p.texts().any { it.text == "17:49 · 2,4 km" })
+        val logo = p.texts().single { it.text == "Google Maps" }
+        assertEquals(logo.y, attr.y, 0.01f)
+    }
+
+    @Test
+    fun banda_nienteSottoI300px() {
+        // Stessa bitmap della piena (600x520 col tasto), il disegno nei primi 300 px e nero sotto
+        for (name in listOf("25", "27", "28", "29", "30", "31", "32")) {
+            val s = scene(name)
+            assertTrue(s.mode.small)
+            assertEquals(520, s.mode.height)
+            assertEquals(300, s.mode.contentHeight)
+            val (p, _) = render(s)
+            assertTrue(name, p.texts().all { it.y <= 300f })
+            assertTrue(name, p.ops.filterIsInstance<RecordingNavPainter.Rect>().all { it.bottom <= 300f })
+        }
     }
 
     @Test
@@ -444,13 +482,13 @@ class NavMapComposerTest {
     }
 
     @Test
-    fun misuraDellaBitmap_riconosceLaMappaPiccola() {
-        assertTrue(NavFrameMode.isBandSize(600, 300))
-        assertTrue(NavFrameMode.isBandSize(480, 240))
-        assertFalse(NavFrameMode.isBandSize(600, 520))
-        assertFalse(NavFrameMode.isBandSize(480, 416))
-        assertFalse(NavFrameMode.isBandSize(600, 600))
-        assertFalse(NavFrameMode.isBandSize(600, 150))
-        assertFalse(NavFrameMode.isBandSize(0, 0))
+    fun modiDellaLente_stessaMisuraFraPiccolaEPiena() {
+        assertEquals(NavFrameMode.BAND_BUTTON, NavFrameMode.lens(small = true, button = true))
+        assertEquals(NavFrameMode.BAND, NavFrameMode.lens(small = true, button = false))
+        assertEquals(NavFrameMode.FULL_BUTTON, NavFrameMode.lens(small = false, button = true))
+        assertEquals(NavFrameMode.FULL, NavFrameMode.lens(small = false, button = false))
+        assertEquals(NavFrameMode.FULL_BUTTON.height, NavFrameMode.BAND_BUTTON.height)
+        assertEquals(NavFrameMode.FULL.height, NavFrameMode.BAND.height)
+        assertFalse(NavFrameMode.FULL.small || NavFrameMode.FULL_BUTTON.small || NavFrameMode.STRIP.small)
     }
 }

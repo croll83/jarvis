@@ -2,12 +2,18 @@ package com.jarvis.voice.mobile.glasses.nav
 
 /**
  * Misura della mappa sulla lente (decisione di Marco del 15/12, come la mappa nativa di Meta): nei
- * tratti dritti la mappa piccola ([NavFrameMode.BAND], 600x300), vicino alla svolta la mappa piena.
+ * tratti dritti la mappa piccola ([NavFrameMode.small], disegnata nei primi 300 px), vicino alla
+ * svolta la mappa piena.
  * Logica pura, test JVM. Tempi in `SystemClock.elapsedRealtime()`.
  *
- * Il segnale è la finestra di manovra dell'arbitro (`ManeuverWindow`: 25 s o 60/300/800 m dalla
- * manovra, primi 10 s dopo avvio e ricalcolo, ricalcolo in corso), che ha già la sua isteresi:
- *  - finestra aperta: piena SUBITO (la svolta non aspetta);
+ * Due segnali, uno basta per la piena: la finestra di manovra dell'arbitro (`ManeuverWindow`: 25 s
+ * o 60/300/800 m dalla manovra, primi 10 s dopo avvio e ricalcolo, ricalcolo in corso; è quella
+ * dell'ultima decisione, cioè del giro prima) e la manovra in arrivo del pilota ([update] `soon`:
+ * 40 s o 450/1000/100 m, avvio e ricalcolo), che contiene la finestra e la anticipa di circa 15 s.
+ * Così il fotogramma pieno è già pronto quando la finestra si apre (la lente riaperta lì non
+ * mostra prima la piccola) e il rilascio della finestra per un contenuto in coda non stringe la
+ * mappa vicino alla svolta (review di `e1b17576`, punti 1 e 5):
+ *  - uno dei due: piena SUBITO (la svolta non aspetta);
  *  - finestra chiusa: piccola solo dopo [Config.shrinkAfterMs] di finestra chiusa di fila E almeno
  *    [Config.minFullMs] di mappa piena, così una finestra che si apre e si chiude per un secondo
  *    (distanza a cavallo della soglia, rilascio della finestra per un contenuto in coda) non fa
@@ -38,13 +44,15 @@ class NavBandPolicy(private val config: Config = Config()) {
 
     /**
      * true = mappa piccola adesso. [window] = finestra di manovra aperta (ultima decisione
-     * dell'arbitro); [guiding] = guida in corso (non calcolo, errore, arrivo).
+     * dell'arbitro); [soon] = manovra in arrivo (anticipa la finestra); [guiding] = guida in corso
+     * (non calcolo, errore, arrivo).
      */
-    fun update(nowMs: Long, enabled: Boolean, guiding: Boolean, window: Boolean): Boolean {
-        if (!window) closedSince = closedSince ?: nowMs else closedSince = null
+    fun update(nowMs: Long, enabled: Boolean, guiding: Boolean, window: Boolean, soon: Boolean = false): Boolean {
+        val near = window || soon
+        if (!near) closedSince = closedSince ?: nowMs else closedSince = null
         val before = small
         val now = when {
-            !enabled || !guiding || window -> false
+            !enabled || !guiding || near -> false
             before == null -> true
             before -> true
             else -> nowMs - (closedSince ?: nowMs) >= config.shrinkAfterMs && nowMs - fullSince >= config.minFullMs
