@@ -2,9 +2,14 @@ package com.jarvis.voice.mobile.glasses.nav
 
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.LinearGradient
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
+import android.graphics.Shader
 import android.graphics.Typeface
 
 /** [NavPainter] su un Canvas Android. Oggetti Paint e Path riusati: niente allocazioni per fotogramma. */
@@ -29,11 +34,22 @@ class AndroidNavPainter : NavPainter<Bitmap> {
     private val path = Path()
     private val dst = RectF()
 
-    /** Disegna su [target] da qui in avanti. */
-    fun attach(target: Canvas, w: Int, h: Int) {
+    private val matrix = Matrix()
+    private val gradientPaint = Paint().apply { style = Paint.Style.FILL }
+    private var gain = 1f
+
+    /**
+     * Disegna su [target] da qui in avanti, in coordinate logiche [w] x [h]: con [scale] sotto 1 la
+     * bitmap è più piccola (fotogramma ridotto, collegamento lento) e il disegno è lo stesso.
+     */
+    fun attach(target: Canvas, w: Int, h: Int, scale: Float = 1f) {
         canvas = target
         width = w
         height = h
+        // Il Canvas si riusa a ogni fotogramma: matrice da capo
+        target.setMatrix(null)
+        if (scale != 1f) target.scale(scale, scale)
+        imageGain(1f)
     }
 
     private val c: Canvas get() = checkNotNull(canvas) { "AndroidNavPainter senza Canvas" }
@@ -103,6 +119,22 @@ class AndroidNavPainter : NavPainter<Bitmap> {
     override fun textWidth(text: String, size: Float, bold: Boolean): Float {
         setupText(size, bold)
         return textPaint.measureText(text)
+    }
+
+    override fun concat(m: FloatArray) {
+        matrix.setValues(m)
+        c.concat(matrix)
+    }
+
+    override fun verticalGradient(left: Float, top: Float, right: Float, bottom: Float, topColor: Int, bottomColor: Int) {
+        gradientPaint.shader = LinearGradient(0f, top, 0f, bottom, topColor, bottomColor, Shader.TileMode.CLAMP)
+        c.drawRect(left, top, right, bottom, gradientPaint)
+    }
+
+    override fun imageGain(gain: Float) {
+        if (gain == this.gain) return
+        this.gain = gain
+        bitmapPaint.colorFilter = if (gain == 1f) null else ColorMatrixColorFilter(ColorMatrix().apply { setScale(gain, gain, gain, 1f) })
     }
 
     private fun setupText(size: Float, isBold: Boolean) {

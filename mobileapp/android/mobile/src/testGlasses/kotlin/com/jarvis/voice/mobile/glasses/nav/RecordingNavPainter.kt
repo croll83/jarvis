@@ -10,8 +10,11 @@ class RecordingNavPainter(override val width: Int, override val height: Int) : N
 
     sealed interface Op
     data class Clear(val color: Int) : Op
-    data class Image(val left: Float, val top: Float, val size: Float) : Op
-    data class Line(val count: Int, val width: Float, val color: Int) : Op
+    /** [gain] = guadagno di luminosità in vigore; [perspective] = disegnata dentro una [concat]. */
+    data class Image(val left: Float, val top: Float, val size: Float, val gain: Float = 1f, val perspective: Boolean = false) : Op
+    data class Concat(val m: List<Float>) : Op
+    data class Gradient(val top: Float, val bottom: Float, val topColor: Int, val bottomColor: Int) : Op
+    data class Line(val count: Int, val width: Float, val color: Int, val perspective: Boolean = false) : Op
     data class Polygon(val xs: List<Float>, val ys: List<Float>, val color: Int) : Op
     data class Circle(val r: Float, val color: Int) : Op
     data class Rect(val left: Float, val top: Float, val right: Float, val bottom: Float, val color: Int) : Op
@@ -22,6 +25,10 @@ class RecordingNavPainter(override val width: Int, override val height: Int) : N
     private var ty = 0f
     private var depth = 0
     private val saved = ArrayDeque<Pair<Float, Float>>()
+    private var gain = 1f
+    /** Profondità della [concat] in corso (le operazioni dentro sono in prospettiva). */
+    private var perspectiveDepth = Int.MAX_VALUE
+    private val inPerspective: Boolean get() = depth >= perspectiveDepth
     /** Le operazioni registrate dentro una rotazione non hanno coordinate di schermo. */
     var rotated = 0
         private set
@@ -41,6 +48,7 @@ class RecordingNavPainter(override val width: Int, override val height: Int) : N
         ty = y
         depth--
         if (rotated > depth) rotated = depth
+        if (perspectiveDepth > depth) perspectiveDepth = Int.MAX_VALUE
     }
 
     override fun translate(dx: Float, dy: Float) {
@@ -56,11 +64,24 @@ class RecordingNavPainter(override val width: Int, override val height: Int) : N
     override fun clipRect(left: Float, top: Float, right: Float, bottom: Float) = Unit
 
     override fun image(image: Any, left: Float, top: Float, size: Float) {
-        ops += Image(left, top, size)
+        ops += Image(left, top, size, gain, inPerspective)
     }
 
     override fun polyline(xs: FloatArray, ys: FloatArray, count: Int, width: Float, color: Int) {
-        ops += Line(count, width, color)
+        ops += Line(count, width, color, inPerspective)
+    }
+
+    override fun concat(m: FloatArray) {
+        ops += Concat(m.toList())
+        if (perspectiveDepth > depth) perspectiveDepth = depth
+    }
+
+    override fun verticalGradient(left: Float, top: Float, right: Float, bottom: Float, topColor: Int, bottomColor: Int) {
+        ops += Gradient(top + ty, bottom + ty, topColor, bottomColor)
+    }
+
+    override fun imageGain(gain: Float) {
+        this.gain = gain
     }
 
     override fun polygon(xs: FloatArray, ys: FloatArray, count: Int, color: Int) {

@@ -47,6 +47,10 @@ object NavMetrics {
         var lastNavInfoMs = 0L
         val sendMs = ArrayList<Long>()
         var sendFailed = 0
+        /** Durata degli invii falliti (il timeout del DAT è 5 s): entrano nei percentili. */
+        val failedMs = ArrayList<Long>()
+        /** Scarto fra rimanente stimato e vero, in metri ([NavPredictionCheck]). */
+        val predErrM = ArrayList<Int>()
 
         fun navInfo(nowMs: Long) {
             if (lastNavInfoMs > 0) maxGapMs = maxOf(maxGapMs, nowMs - lastNavInfoMs)
@@ -55,7 +59,16 @@ object NavMetrics {
         }
 
         fun send(ms: Long, ok: Boolean) {
-            if (ok) sendMs.add(ms) else sendFailed++
+            if (ok) {
+                sendMs.add(ms)
+            } else {
+                sendFailed++
+                failedMs.add(ms)
+            }
+        }
+
+        fun predError(m: Int) {
+            predErrM.add(m)
         }
 
         /** Nuova finestra: i contatori ripartono, l'ultimo NavInfo resta (età e buchi a cavallo). */
@@ -64,6 +77,8 @@ object NavMetrics {
             maxGapMs = 0L
             sendMs.clear()
             sendFailed = 0
+            failedMs.clear()
+            predErrM.clear()
         }
     }
 
@@ -104,11 +119,20 @@ object NavMetrics {
         }
     }
 
-    /** Parte della riga della finestra: NavInfo e invii alla lente (pura, testata). */
+    /**
+     * Parte della riga della finestra: NavInfo, invii alla lente (p50 e p95 con i falliti dentro: un
+     * timeout vale i suoi 5 s, non sparisce dalla mediana come nel log di P1) e scarto della stima
+     * della posizione (pura, testata).
+     */
     fun windowFields(w: Window): String = buildString {
         append("navinfo=${w.navInfos} buco_max=${w.maxGapMs / 100 / 10.0}s")
         append(" lente=${w.sendMs.size}/${w.sendFailed}ko")
-        append(" p50=${percentile(w.sendMs, 50) ?: "-"}ms p95=${percentile(w.sendMs, 95) ?: "-"}ms")
+        val all = w.sendMs + w.failedMs
+        append(" p50=${percentile(all, 50) ?: "-"}ms p95=${percentile(all, 95) ?: "-"}ms")
+        if (w.predErrM.isNotEmpty()) {
+            val e = w.predErrM.map { it.toLong() }
+            append(" pred_err=${percentile(e, 50)}/${percentile(e, 95)}m")
+        }
     }
 
     /** Tipi del foreground service in breve: mic, dev, loc. */
@@ -132,6 +156,12 @@ object NavMetrics {
     @Volatile private var fgsType = 0
     @Volatile private var ctx: Context? = null
     @Volatile private var voice: NavAudioPolicy? = null
+
+    /**
+     * Stato della lente per la riga (GlassesLink): collegamento, cadenza, ritardo stimato, modalità
+     * ridotta. null = niente.
+     */
+    @Volatile var lensStatus: (() -> String?)? = null
     private var running = false
     private val stamp = SimpleDateFormat("HH:mm:ss", Locale.ITALY)
 
@@ -174,6 +204,9 @@ object NavMetrics {
      */
     fun recordLensSend(ms: Long, ok: Boolean) = synchronized(lock) { window.send(ms, ok) }
 
+    /** Scarto in metri fra il rimanente stimato per un istante e quello vero (renderer). */
+    fun recordPredError(m: Int) = synchronized(lock) { window.predError(m) }
+
     /** Tipo accettato dal foreground service (DatGlassesBridge.onForegroundType). */
     fun onForegroundType(type: Int) {
         fgsType = type
@@ -193,6 +226,7 @@ object NavMetrics {
                 append(windowFields(window))
                 window.roll()
             }
+            runCatching { lensStatus?.invoke() }.getOrNull()?.let { append(' ').append(it) }
             val t = runCatching { Nav.tiles(c).stats() }.getOrNull()
             if (t != null) append(" tile=${t.requests}r/${t.cacheHits}h/${t.downloaded}d/${t.failed}f/${t.bytes / 1024}KB/${t.sessions}s")
             val g = GlassesSdk.firstGlasses()

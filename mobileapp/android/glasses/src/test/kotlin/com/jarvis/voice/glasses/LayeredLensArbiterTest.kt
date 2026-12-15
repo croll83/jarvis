@@ -270,4 +270,31 @@ class LayeredLensArbiterTest {
         assertEquals(content, a.decide(input(now = t0 + 12_000, content = content)).card)
         assertFalse(a.isContentRetired(content.tag))
     }
+
+    // ── dopo P1 del 15/12 (sezione 9) ──
+
+    @Test fun peek_showsMapInManeuversOnlyOutsideWindow() {
+        val a = LayeredLensArbiter()
+        assertNull(a.decide(input(nav = far(LensNavMode.MANEUVERS_ONLY))).card)
+        val d = a.decide(input(nav = far(LensNavMode.MANEUVERS_ONLY).copy(peek = true)))
+        assertEquals(full, d.card)
+        assertEquals(LensLayer.NAV, d.layer)
+        // Finito il peek (il chiamante lo toglie): di nuovo niente
+        assertNull(a.decide(input(nav = far(LensNavMode.MANEUVERS_ONLY))).card)
+    }
+
+    @Test fun peek_doesNotOverrideHidden() {
+        val a = LayeredLensArbiter()
+        assertNull(a.decide(input(nav = far(hidden = true).copy(peek = true))).card)
+    }
+
+    @Test fun urgent_winsEverywhere_evenInsideWindow() {
+        val ask = LensStatus.navStop()
+        val a = LayeredLensArbiter()
+        val inWindow = a.decide(LensArbiterInput(t0, near(), alert = alert, confirm = confirm, content = content, urgent = ask))
+        assertEquals(ask, inWindow.card)
+        assertEquals(LensLayer.CONFIRM, inWindow.layer)
+        assertTrue(inWindow.maneuverWindow)
+        assertEquals(ask, a.decide(LensArbiterInput(t0, null, urgent = ask)).card)
+    }
 }

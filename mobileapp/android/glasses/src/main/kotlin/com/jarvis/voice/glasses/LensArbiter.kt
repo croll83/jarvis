@@ -49,6 +49,11 @@ data class NavLensInput(
     val hiddenUntilWindow: Boolean = false,
     /** Riga breve per la conferma fuori dalla finestra ("Tra 300 m a destra"). */
     val navLine: String = "",
+    /**
+     * Mappa chiesta adesso ("Hey Meta, avvia Jarvis" con la mappa nascosta): per un po' il livello
+     * 6 vale come [LensNavMode.ALWAYS] anche in "solo vicino alle manovre".
+     */
+    val peek: Boolean = false,
 )
 
 /** Ingressi dell'arbitro a un istante. Le card sono quelle che GlassesLink costruisce già oggi. */
@@ -77,6 +82,12 @@ data class LensArbiterInput(
     val live: LensCard? = null,
     /** Live o turno in corso, anche se [live] è null (silenzio): con la navigazione resta il NAV pieno. */
     val liveActive: Boolean = false,
+    /**
+     * Livello 0: domanda locale chiesta adesso da chi indossa ("Fermo la navigazione?" dopo lo
+     * swipe giù sulla mappa). Vince su tutto, anche dentro la finestra di manovra: l'ha appena
+     * chiesta lui. null = nessuna.
+     */
+    val urgent: LensCard? = null,
 )
 
 /** Livello che ha vinto (per i log e per chi deve rispondere "in coda"). */

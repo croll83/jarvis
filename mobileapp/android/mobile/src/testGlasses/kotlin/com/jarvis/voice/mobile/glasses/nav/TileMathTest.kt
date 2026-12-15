@@ -175,4 +175,40 @@ class TileMathTest {
         assertEquals(55.6, off, 1.0)
         assertNotNull(TileMath.pointAlong(line, seg, off + 10))
     }
+
+    @Test
+    fun coveringTilesQuad_trapezio() {
+        val n = 1 shl 10
+        val c = PxPoint(0.5 + 0.25 / n, 0.5 + 0.1 / n)
+        // Trapezio stretto vicino e largo lontano, verso nord (y che cala)
+        val q = listOf(
+            PxPoint(0.5 - 0.5 / n, 0.5 + 0.2 / n), PxPoint(0.5 + 0.5 / n, 0.5 + 0.2 / n),
+            PxPoint(0.5 + 2.5 / n, 0.5 - 3.0 / n), PxPoint(0.5 - 2.5 / n, 0.5 - 3.0 / n),
+        )
+        val keys = TileMath.coveringTilesQuad(10, q, c)
+        // Il primo è quello sotto il centro
+        assertEquals(TileKey(10, n / 2, n / 2), keys.first())
+        // Lontano più largo che vicino
+        val nearRow = keys.filter { it.y == n / 2 }.map { it.x }
+        val farRow = keys.filter { it.y == n / 2 - 3 }.map { it.x }
+        assertTrue(farRow.size > nearRow.size)
+        // Niente tile fuori dal trapezio
+        assertTrue(keys.none { it.y > n / 2 })
+        // Come coveringTiles per un rettangolo senza rotazione
+        val rect = TileMath.coveringTiles(10, c, PxPoint(300.0, 300.0), 0.0, 512.0 * n, 0.0, 0.0, 600.0, 600.0)
+        val corners = listOf(
+            TileMath.screenToWorld(0.0, 0.0, c, PxPoint(300.0, 300.0), 0.0, 512.0 * n),
+            TileMath.screenToWorld(600.0, 0.0, c, PxPoint(300.0, 300.0), 0.0, 512.0 * n),
+            TileMath.screenToWorld(600.0, 600.0, c, PxPoint(300.0, 300.0), 0.0, 512.0 * n),
+            TileMath.screenToWorld(0.0, 600.0, c, PxPoint(300.0, 300.0), 0.0, 512.0 * n),
+        )
+        assertEquals(rect, TileMath.coveringTilesQuad(10, corners, c))
+    }
+
+    @Test
+    fun boundsOf_ordine() {
+        val b = TileMath.boundsOf(listOf(PxPoint(0.4, 0.3), PxPoint(0.6, 0.35), PxPoint(0.5, 0.45)))
+        assertTrue(b.north > b.south)
+        assertTrue(b.east > b.west)
+    }
 }

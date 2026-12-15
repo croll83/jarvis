@@ -126,14 +126,24 @@ object TileMath {
         center: PxPoint, anchor: PxPoint, rotationDeg: Double, pxPerWorld: Double,
         left: Double, top: Double, right: Double, bottom: Double,
     ): List<TileKey> {
-        val n = 1 shl z
-        // Angoli del rettangolo in unità di tile
         val corners = listOf(
             screenToWorld(left, top, center, anchor, rotationDeg, pxPerWorld),
             screenToWorld(right, top, center, anchor, rotationDeg, pxPerWorld),
             screenToWorld(right, bottom, center, anchor, rotationDeg, pxPerWorld),
             screenToWorld(left, bottom, center, anchor, rotationDeg, pxPerWorld),
-        ).map { PxPoint(it.x * n, it.y * n) }
+        )
+        return coveringTilesQuad(z, corners, center)
+    }
+
+    /**
+     * Tile del livello [z] che toccano il quadrilatero convesso [worldCorners] (mondo normalizzato,
+     * in ordine lungo il bordo): la vista 3D copre un trapezio del suolo, non un rettangolo. Ordine:
+     * prima i più vicini a [center].
+     */
+    fun coveringTilesQuad(z: Int, worldCorners: List<PxPoint>, center: PxPoint): List<TileKey> {
+        val n = 1 shl z
+        // Angoli in unità di tile
+        val corners = worldCorners.map { PxPoint(it.x * n, it.y * n) }
         val minX = floor(corners.minOf { it.x }).toInt()
         val maxX = ceil(corners.maxOf { it.x }).toInt() - 1
         val minY = max(0, floor(corners.minOf { it.y }).toInt())
@@ -186,6 +196,14 @@ object TileMath {
         }
         return lo to hi
     }
+
+    /** Riquadro in gradi (nord, sud, est, ovest) di punti del mondo normalizzato, per `viewport`. */
+    fun boundsOf(worldCorners: List<PxPoint>): GeoBounds = GeoBounds(
+        north = latOf(worldCorners.minOf { it.y }.coerceIn(0.0, 1.0)),
+        south = latOf(worldCorners.maxOf { it.y }.coerceIn(0.0, 1.0)),
+        east = lngOf(worldCorners.maxOf { it.x }).coerceIn(-180.0, 180.0),
+        west = lngOf(worldCorners.minOf { it.x }).coerceIn(-180.0, 180.0),
+    )
 
     /** Riquadro in gradi (nord, sud, est, ovest) del rettangolo di schermo, per `viewport`. */
     fun screenBounds(

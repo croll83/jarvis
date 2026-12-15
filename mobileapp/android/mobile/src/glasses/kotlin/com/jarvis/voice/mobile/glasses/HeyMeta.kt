@@ -258,6 +258,7 @@ object HeyMeta {
                 launchSeen = a.invocationSeen,
                 intentUnlocked = a.intentUnlocked,
                 channelListening = GlassesVoice.state.value == VoiceChannelState.LISTENING,
+                navMapHidden = GlassesLink.navMapHidden(),
             )
             val step = VoiceStartPolicy.decide(f, mode)
             if (step != lastStep) {
@@ -278,6 +279,14 @@ object HeyMeta {
                         Log.w(TAG, "tentativo ${a.id}: GlassesLink.start rifiutato dopo la risposta a Meta AI")
                         VoiceOutcome.Failed(VoiceOutcome.Why.START_FAILED, mode)
                     }
+                }
+                Step.ShowMap -> {
+                    // Prima la risposta a Meta AI ("Mappa sulla lente"), poi la mappa: Meta AI tiene
+                    // gli occhiali finché non risponde
+                    attempts.finish(a, VoiceOutcome.NavMapShown)
+                    if (a.invocationSeen) withTimeoutOrNull(VoiceStartPolicy.ANSWER_FIRST_MS) { a.answered.await() }
+                    GlassesLink.showNavMap("hey_meta")
+                    return VoiceOutcome.NavMapShown
                 }
                 Step.Wait -> delay(VoiceStartPolicy.POLL_MS)
                 Step.Wake -> {

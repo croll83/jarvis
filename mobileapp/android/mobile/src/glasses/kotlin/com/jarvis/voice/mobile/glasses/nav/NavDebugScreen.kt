@@ -34,6 +34,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -177,6 +178,10 @@ fun NavDebugScreen(onClose: () -> Unit) {
     var favCoords by remember { mutableStateOf("") }
     var originName by remember { mutableStateOf<String?>(null) }
     var hideButton by remember { mutableStateOf(GlassesLink.navLensButton) }
+    var view3d by remember { mutableStateOf(prefs.view3d) }
+    var roadGain by remember { mutableStateOf(prefs.roadGain) }
+    var linkBoost by remember { mutableStateOf(prefs.linkBoost) }
+    var reducedFrame by remember { mutableStateOf(prefs.reducedFrame) }
     val attached by GlassesLink.attached.collectAsState()
     val linkPreview by GlassesLink.navPreview.collectAsState()
     val lensNote by GlassesLink.navLensNote.collectAsState()
@@ -223,7 +228,10 @@ fun NavDebugScreen(onClose: () -> Unit) {
             // lock del renderer, così un pilota della lente partito nel frattempo non la sporca
             val f = withContext(Dispatchers.Default) {
                 runCatching {
-                    renderer.snapshot(engine.state.value, engine.location.value, NavFrameMode.FULL, SystemClock.elapsedRealtime())
+                    renderer.snapshot(
+                        engine.state.value, engine.location.value, NavFrameMode.FULL, SystemClock.elapsedRealtime(),
+                        NavRenderOptions(style = NavMapStyle(view3d = prefs.view3d, roadGain = prefs.roadGain)),
+                    )
                 }.getOrNull()
             }
             frame = f?.bitmap
@@ -446,8 +454,24 @@ fun NavDebugScreen(onClose: () -> Unit) {
         Radio(lensMode == LensNavMode.MANEUVERS_ONLY, "Solo vicino alle manovre") {
             lensMode = LensNavMode.MANEUVERS_ONLY; prefs.lensMode = LensNavMode.MANEUVERS_ONLY
         }
-        Toggle("Tasto \"Nascondi\" sotto la mappa", "Spento = sola immagine toccabile (prova P1 della flexBox).", hideButton) {
+        Toggle("Tasto \"Nascondi\" sotto la mappa", "Con i comandi degli occhiali lo preme il pinch. Spento = sola immagine toccabile (prova della flexBox).", hideButton) {
             hideButton = it; GlassesLink.navLensButton = it
+        }
+        Toggle("Vista 3D", "Mappa inclinata con la direzione in alto, come la guida di Google Maps. Spenta = 2D.", view3d) {
+            view3d = it; prefs.view3d = it
+        }
+        Text("Strade più bianche: x${"%.1f".format(roadGain)}", color = JarvisColors.textPrimary, fontSize = 14.sp, modifier = Modifier.padding(top = 6.dp))
+        Slider(
+            value = roadGain,
+            onValueChange = { roadGain = (Math.round(it * 10f) / 10f) },
+            onValueChangeFinished = { prefs.roadGain = roadGain },
+            valueRange = NavMapStyle.MIN_GAIN..NavMapStyle.MAX_GAIN,
+        )
+        Toggle("Collegamento veloce", "Chiede al DAT il Bluetooth classico (come la fotocamera) finché la mappa serve.", linkBoost) {
+            linkBoost = it; prefs.linkBoost = it
+        }
+        Toggle("Fotogramma ridotto se lento", "480 px invece di 600 quando gli invii sono lenti (P2: la lente lo allarga?).", reducedFrame) {
+            reducedFrame = it; prefs.reducedFrame = it
         }
         if (state !is NavState.Idle) {
             Hint(when {

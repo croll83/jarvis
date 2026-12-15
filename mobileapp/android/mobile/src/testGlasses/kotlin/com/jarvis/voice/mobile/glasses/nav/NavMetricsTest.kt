@@ -68,4 +68,22 @@ class NavMetricsTest {
         assertEquals("mic+dev+loc", NavMetrics.fgsTypes(128 or 16 or 8))
         assertEquals("dev", NavMetrics.fgsTypes(16))
     }
+
+    @Test
+    fun window_failuresCountInPercentiles_andPredError() {
+        val w = NavMetrics.Window()
+        w.send(500, ok = true)
+        w.send(5_000, ok = false)
+        w.send(5_010, ok = false)
+        w.predError(4)
+        w.predError(12)
+        val f = NavMetrics.windowFields(w)
+        assertTrue(f, f.contains("lente=1/2ko"))
+        // Un timeout vale i suoi 5 s anche nella mediana
+        assertTrue(f, f.contains("p50=5000ms"))
+        assertTrue(f, f.contains("pred_err=4/12m"))
+        w.roll()
+        assertTrue(NavMetrics.windowFields(w).contains("p50=-ms"))
+        assertTrue(!NavMetrics.windowFields(w).contains("pred_err"))
+    }
 }

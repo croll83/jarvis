@@ -26,12 +26,53 @@ class VoiceStartTest {
         launchSeen: Boolean = true,
         intentUnlocked: Boolean = false,
         channelListening: Boolean = true,
+        navMapHidden: Boolean = false,
     ) = Facts(
         elapsedMs, micPermission, busy, live, ready, intentSeen, wakeTried, canDrawOverlays,
-        launchSeen, intentUnlocked, channelListening,
+        launchSeen, intentUnlocked, channelListening, navMapHidden,
     )
 
     // ── VoiceStartPolicy.decide ─────────────────────────────────────────────
+
+    // ── navigazione con la mappa nascosta (DESIGN-navigazione.md, sezione 9) ──
+
+    @Test fun navMapHidden_showsMap_evenWithoutMicOrService() {
+        assertEquals(Step.ShowMap, VoiceStartPolicy.decide(facts(navMapHidden = true), Mode.LIVE))
+        assertEquals(Step.ShowMap, VoiceStartPolicy.decide(facts(navMapHidden = true, micPermission = false), Mode.LIVE))
+        assertEquals(Step.ShowMap, VoiceStartPolicy.decide(facts(navMapHidden = true, ready = true), Mode.TURN))
+    }
+
+    @Test fun navMapVisible_startsTheLive() {
+        assertEquals(Step.StartNow, VoiceStartPolicy.decide(facts(navMapHidden = false, ready = true), Mode.LIVE))
+    }
+
+    @Test fun navMapHidden_withLive_alreadyActive() {
+        // GlassesLink.navMapHidden è falso con un turno o una live, ma la regola regge anche da sola
+        val step = VoiceStartPolicy.decide(facts(navMapHidden = true, busy = true, live = true, ready = true), Mode.LIVE)
+        assertEquals(Step.Done(VoiceOutcome.AlreadyActive(live = true)), step)
+    }
+
+    @Test fun navMapHidden_needsTheLaunchApp() {
+        assertEquals(Step.Wait, VoiceStartPolicy.decide(facts(navMapHidden = true, launchSeen = false, intentSeen = true), Mode.LIVE))
+        assertEquals(
+            Step.Done(VoiceOutcome.Failed(VoiceOutcome.Why.NO_LAUNCH, Mode.LIVE)),
+            VoiceStartPolicy.decide(facts(navMapHidden = true, launchSeen = false, intentSeen = true, elapsedMs = VoiceStartPolicy.LAUNCH_WAIT_MS), Mode.LIVE),
+        )
+        // Solo l'intent, alle sue condizioni (sbloccato, canale non in ascolto, attesa passata)
+        assertEquals(
+            Step.ShowMap,
+            VoiceStartPolicy.decide(
+                facts(navMapHidden = true, launchSeen = false, intentSeen = true, intentUnlocked = true,
+                    channelListening = false, elapsedMs = VoiceStartPolicy.INTENT_ONLY_WAIT_MS),
+                Mode.LIVE,
+            ),
+        )
+    }
+
+    @Test fun navMapShown_reply() {
+        assertEquals(VoiceReply(true, "Mappa sulla lente"), VoiceStartPolicy.reply(VoiceOutcome.NavMapShown))
+    }
+
 
     @Test fun ready_startsNow() {
         assertEquals(Step.StartNow, VoiceStartPolicy.decide(facts(ready = true), Mode.LIVE))

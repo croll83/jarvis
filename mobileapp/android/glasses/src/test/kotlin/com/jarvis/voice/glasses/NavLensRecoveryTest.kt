@@ -23,7 +23,9 @@ class NavLensRecoveryTest {
         heyMeta: Boolean = false,
         capturing: Boolean = false,
         window: Boolean = false,
-    ) = NavRecoveryInput(now, navActive, lensUp, wanted, open, donned, connected, call, heyMeta, capturing, window)
+        key: String? = null,
+        arrived: Boolean = false,
+    ) = NavRecoveryInput(now, navActive, lensUp, wanted, open, donned, connected, call, heyMeta, capturing, window, key, arrived)
 
     @Test fun notLost_opensAtOnce() {
         // Prima apertura, o "solo manovre" che riaccende la lente: niente attesa
@@ -204,6 +206,142 @@ class NavLensRecoveryTest {
         r.reset()
         assertFalse(r.hidden)
         assertEquals(NavRecoveryAction.Reopen, r.next(input(t0 + 1)))
+    }
+
+    // ── dopo P1 del 15/12 (DESIGN-navigazione.md, sezione 9) ──
+
+    @Test fun wearer_quickClosures_neverContested() {
+        // Il medio della Neural Band chiude l'app: due chiusure rapide non sono una lente contesa
+        val r = DefaultNavLensRecovery()
+        r.onManeuver(t0, "passo:13", true)
+        r.onResumeRequested(t0)
+        r.onLensShown(t0 + 3_000)
+        r.onLensLost(t0 + 11_000, LensLossCause.WEARER)
+        r.onManeuver(t0 + 300_000, "passo:14", true)
+        assertFalse(r.hidden)
+        r.onLensShown(t0 + 302_000)
+        r.onLensLost(t0 + 310_000, LensLossCause.WEARER)
+        assertFalse(r.contested(t0 + 310_000))
+        assertTrue(r.hidden)
+        assertEquals(NavRecoveryAction.HiddenUntilWindow, r.next(input(t0 + 311_000, wanted = false, window = true, key = "passo:14")))
+    }
+
+    @Test fun hiddenInWindow_nextStepWithWindowStillOpen_returns() {
+        val r = DefaultNavLensRecovery()
+        r.next(input(t0, window = true, key = "passo:14", lensUp = true))
+        r.onLensLost(t0 + 1_000, LensLossCause.WEARER)
+        // Stesso passo, finestra sempre aperta: resta nascosta
+        assertEquals(NavRecoveryAction.HiddenUntilWindow, r.next(input(t0 + 20_000, wanted = false, window = true, key = "passo:14")))
+        // Passo nuovo, finestra mai chiusa: torna (2 s dalla caduta già passati)
+        assertTrue(r.onManeuver(t0 + 26_000, "passo:15", true))
+        assertFalse(r.hidden)
+        assertEquals(NavRecoveryAction.Reopen, r.next(input(t0 + 26_000, window = true, key = "passo:15")))
+    }
+
+    @Test fun hiddenInWindow_sameStepWindowFlicker_staysHidden() {
+        val r = DefaultNavLensRecovery()
+        r.onManeuver(t0, "passo:5", true)
+        r.onHideRequested(t0 + 1_000)
+        assertFalse(r.onManeuver(t0 + 2_000, "passo:5", false))
+        assertFalse(r.onManeuver(t0 + 5_000, "passo:5", true))   // chiusa 3 s: oscillazione
+        assertTrue(r.hidden)
+        assertFalse(r.onManeuver(t0 + 6_000, "passo:5", false))
+        // Chiusa a lungo sullo stesso passo (tratto lungo) e poi riaperta: torna
+        assertTrue(r.onManeuver(t0 + 6_000 + DefaultNavLensRecovery.REARM_CLOSED_MS, "passo:5", true))
+    }
+
+    @Test fun hiddenOutsideWindow_returnsWhenWindowOpensSameStep() {
+        val r = DefaultNavLensRecovery()
+        r.onManeuver(t0, "passo:4", false)
+        r.onHideRequested(t0)
+        assertFalse(r.onManeuver(t0 + 30_000, "passo:4", false))
+        assertTrue(r.onManeuver(t0 + 60_000, "passo:4", true))
+    }
+
+    @Test fun arrival_clearsHiddenAndContest_reopensAtOnce() {
+        val r = contestedAt(t0)
+        r.onHideRequested(t0 + 1_000)
+        assertTrue(r.onManeuver(t0 + 2_000, NAV_ARRIVED, true, arrived = true))
+        assertFalse(r.contested(t0 + 2_000))
+        assertEquals(NavRecoveryAction.Reopen, r.next(input(t0 + 2_000, window = true, key = NAV_ARRIVED, arrived = true)))
+    }
+
+    @Test fun reroute_isANewManeuver() {
+        val r = DefaultNavLensRecovery()
+        r.onManeuver(t0, "passo:3", true)
+        r.onHideRequested(t0)
+        assertTrue(r.onManeuver(t0 + 5_000, "passo:3|ricalcolo", true))
+    }
+
+    @Test fun otherSession_quick_stillContested_endsAtNextStep() {
+        val r = DefaultNavLensRecovery()
+        r.onManeuver(t0 - 40_000, "passo:2", true)
+        r.onLensLost(t0 - 30_000, LensLossCause.OTHER_SESSION)
+        r.onLensShown(t0 - 28_000)
+        r.onLensLost(t0 - 25_000, LensLossCause.DISPLAY)
+        r.onLensShown(t0 - 5_000)
+        r.onLensLost(t0, LensLossCause.ERROR)
+        assertTrue(r.next(input(t0 + 1_000, window = true, key = "passo:2")) is NavRecoveryAction.Contested)
+        // Passo nuovo a finestra aperta: la contesa finisce
+        assertEquals(NavRecoveryAction.Reopen, r.next(input(t0 + 3_000, window = true, key = "passo:3")))
+    }
+
+    @Test fun force_skipsHeyMetaBlock_butNotPhysicalOnes() {
+        val r = DefaultNavLensRecovery()
+        r.onLensLost(t0, LensLossCause.WEARER)
+        r.onResumeRequested(t0 + 1_000, force = true)
+        assertFalse(r.hidden)
+        assertEquals(NavRecoveryAction.Blocked(LensBlock.FOLDED), r.next(input(t0 + 1_000, open = false, heyMeta = true)))
+        assertEquals(NavRecoveryAction.Blocked(LensBlock.DOFFED), r.next(input(t0 + 1_100, donned = false, heyMeta = true)))
+        assertEquals(NavRecoveryAction.Blocked(LensBlock.PHONE_CALL), r.next(input(t0 + 1_200, call = true, heyMeta = true)))
+        assertEquals(NavRecoveryAction.Reopen, r.next(input(t0 + 1_300, heyMeta = true)))
+        // Senza force il blocco "Hey Meta" vale
+        val plain = DefaultNavLensRecovery()
+        plain.onResumeRequested(t0)
+        assertEquals(NavRecoveryAction.Blocked(LensBlock.HEY_META), plain.next(input(t0, heyMeta = true)))
+    }
+
+    @Test fun force_expires() {
+        val r = DefaultNavLensRecovery()
+        r.onResumeRequested(t0, force = true)
+        assertEquals(NavRecoveryAction.Blocked(LensBlock.HEY_META), r.next(input(t0 + DefaultNavLensRecovery.FORCE_MS, heyMeta = true)))
+    }
+
+    /**
+     * P1 del 15/12, 00:42:22-00:50:41 (solo i tempi relativi): chiusure col medio, passo 14 lungo,
+     * poi passi 15, 16 e arrivo tutti dentro la finestra. Prima la mappa non è più tornata.
+     */
+    @Test fun p1Replay_mapComesBackAtNextStepsAndArrival() {
+        val r = DefaultNavLensRecovery()
+        val s = 0L                                     // 00:42:22
+        r.onManeuver(s, "passo:13", true)
+        r.onLensLost(s, LensLossCause.WEARER)          // medio
+        r.onManeuver(s + 1_000, "passo:14", false)     // passo 14: 3 km, finestra chiusa
+        // "Riprendi lente" (00:42:28)
+        r.onResumeRequested(s + 6_000)
+        assertEquals(NavRecoveryAction.Reopen, r.next(input(s + 6_000, key = "passo:14")))
+        r.onLensShown(s + 9_000)
+        r.onLensLost(s + 17_000, LensLossCause.WEARER) // 00:42:39 medio
+        assertEquals(NavRecoveryAction.HiddenUntilWindow, r.next(input(s + 60_000, wanted = false, key = "passo:14")))
+        // 00:48:07 la finestra si apre sul passo 14: torna
+        assertTrue(r.onManeuver(s + 345_000, "passo:14", true))
+        assertEquals(NavRecoveryAction.Reopen, r.next(input(s + 345_000, window = true, key = "passo:14")))
+        r.onLensShown(s + 347_000)
+        r.onLensLost(s + 357_000, LensLossCause.WEARER) // 00:48:19 medio, dentro la finestra
+        assertFalse(r.contested(s + 357_000))
+        assertEquals(NavRecoveryAction.HiddenUntilWindow, r.next(input(s + 360_000, wanted = false, window = true, key = "passo:14")))
+        // 00:48:45 passo 15 a 207 m, finestra sempre aperta: torna dopo 2 s
+        assertTrue(r.onManeuver(s + 383_000, "passo:15", true))
+        assertEquals(NavRecoveryAction.Reopen, r.next(input(s + 383_000, window = true, key = "passo:15")))
+        r.onLensShown(s + 385_000)
+        r.onLensLost(s + 390_000, LensLossCause.WEARER) // chiusa di nuovo
+        // 00:50:41 arrivo: torna subito, anche se nascosta
+        assertTrue(r.onManeuver(s + 499_000, NAV_ARRIVED, true, arrived = true))
+        assertEquals(NavRecoveryAction.Reopen, r.next(input(s + 499_000, window = true, key = NAV_ARRIVED, arrived = true)))
+    }
+
+    private companion object {
+        const val NAV_ARRIVED = "arrivato"
     }
 
     private fun contestedAt(t: Long): DefaultNavLensRecovery {

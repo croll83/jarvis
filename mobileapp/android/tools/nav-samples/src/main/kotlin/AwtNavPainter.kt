@@ -1,20 +1,33 @@
 package com.jarvis.voice.mobile.glasses.nav
 
+import java.awt.AlphaComposite
 import java.awt.BasicStroke
 import java.awt.Color
 import java.awt.Font
+import java.awt.GradientPaint
 import java.awt.Graphics2D
 import java.awt.RenderingHints
 import java.awt.Shape
 import java.awt.geom.AffineTransform
+import java.awt.geom.Area
 import java.awt.geom.Ellipse2D
 import java.awt.geom.Path2D
+import java.awt.geom.PathIterator
 import java.awt.geom.Rectangle2D
 import java.awt.image.BufferedImage
+import kotlin.math.ceil
+import kotlin.math.floor
+import kotlin.math.min
 
 /**
  * [NavPainter] su Graphics2D per il generatore delle anteprime PNG. I caratteri non sono quelli di
  * Android, la disposizione sì.
+ *
+ * Graphics2D non ha la prospettiva: la trasformazione corrente è una matrice 3x3 tenuta qui. Finché
+ * è affine si disegna con Graphics2D; con la prospettiva (vista 3D, [concat]) le forme si
+ * appiattiscono in poligoni nello spazio locale, si tagliano davanti alla camera, si proiettano e si
+ * riempiono, e le immagini si disegnano a ritroso pixel per pixel (bilineare). Basta per le
+ * anteprime; sul telefono lo fa il Canvas di Android.
  */
 class AwtNavPainter(private val image: BufferedImage) : NavPainter<BufferedImage> {
 
@@ -28,44 +41,75 @@ class AwtNavPainter(private val image: BufferedImage) : NavPainter<BufferedImage
         setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR)
         setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_PURE)
     }
-    private val stack = ArrayDeque<Pair<AffineTransform, Shape?>>()
+
+    /** Matrice corrente per righe (come `android.graphics.Matrix`) e ritaglio in pixel. */
+    private var m = doubleArrayOf(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+    private var clip: Shape? = null
+    private val stack = ArrayDeque<Pair<DoubleArray, Shape?>>()
+    private var gain = 1f
+    private val gained = HashMap<Pair<BufferedImage, Float>, BufferedImage>()
 
     override val width: Int get() = image.width
     override val height: Int get() = image.height
 
+    private val affine: Boolean get() = m[6] == 0.0 && m[7] == 0.0 && m[8] == 1.0
+
     override fun clear(color: Int) {
-        val t = g.transform
-        val c = g.clip
-        g.transform = AffineTransform()
+        device()
         g.clip = null
         g.color = Color(color, true)
         g.fillRect(0, 0, image.width, image.height)
-        g.transform = t
-        g.clip = c
     }
 
     override fun save() {
-        stack.addLast(g.transform to g.clip)
+        stack.addLast(m.copyOf() to clip)
     }
 
     override fun restore() {
-        val (t, c) = stack.removeLast()
-        g.transform = t
-        g.clip = c
+        val (mm, c) = stack.removeLast()
+        m = mm
+        clip = c
     }
 
-    override fun translate(dx: Float, dy: Float) = g.translate(dx.toDouble(), dy.toDouble())
-    override fun rotate(degrees: Float) = g.rotate(Math.toRadians(degrees.toDouble()))
-    override fun scale(s: Float) = g.scale(s.toDouble(), s.toDouble())
-    override fun clipRect(left: Float, top: Float, right: Float, bottom: Float) =
-        g.clip(Rectangle2D.Float(left, top, right - left, bottom - top))
+    override fun translate(dx: Float, dy: Float) = mul(doubleArrayOf(1.0, 0.0, dx.toDouble(), 0.0, 1.0, dy.toDouble(), 0.0, 0.0, 1.0))
+
+    override fun rotate(degrees: Float) {
+        val r = Math.toRadians(degrees.toDouble())
+        val c = Math.cos(r)
+        val s = Math.sin(r)
+        mul(doubleArrayOf(c, -s, 0.0, s, c, 0.0, 0.0, 0.0, 1.0))
+    }
+
+    override fun scale(s: Float) = mul(doubleArrayOf(s.toDouble(), 0.0, 0.0, 0.0, s.toDouble(), 0.0, 0.0, 0.0, 1.0))
+
+    override fun concat(m: FloatArray) = mul(DoubleArray(9) { m[it].toDouble() })
+
+    override fun clipRect(left: Float, top: Float, right: Float, bottom: Float) {
+        val r = Path2D.Double()
+        r.moveTo(left.toDouble(), top.toDouble())
+        r.lineTo(right.toDouble(), top.toDouble())
+        r.lineTo(right.toDouble(), bottom.toDouble())
+        r.lineTo(left.toDouble(), bottom.toDouble())
+        r.closePath()
+        val dev = Area(toDevice(r))
+        clip = clip?.let { Area(it).apply { intersect(dev) } } ?: dev
+    }
+
+    override fun imageGain(gain: Float) {
+        this.gain = gain
+    }
 
     override fun image(image: BufferedImage, left: Float, top: Float, size: Float) {
-        // drawImage concatena questa trasformazione con quella corrente del Graphics2D
-        val t = AffineTransform()
-        t.translate(left.toDouble(), top.toDouble())
-        t.scale(size.toDouble() / image.width, size.toDouble() / image.height)
-        g.drawImage(image, t, null)
+        val src = if (gain == 1f) image else gained.getOrPut(image to gain) { applyGain(image, gain) }
+        if (affine) {
+            user()
+            val t = AffineTransform()
+            t.translate(left.toDouble(), top.toDouble())
+            t.scale(size.toDouble() / src.width, size.toDouble() / src.height)
+            g.drawImage(src, t, null)
+            return
+        }
+        drawImagePerspective(src, left.toDouble(), top.toDouble(), size.toDouble())
     }
 
     override fun polyline(xs: FloatArray, ys: FloatArray, count: Int, width: Float, color: Int) {
@@ -73,9 +117,7 @@ class AwtNavPainter(private val image: BufferedImage) : NavPainter<BufferedImage
         val p = Path2D.Float()
         p.moveTo(xs[0], ys[0])
         for (i in 1 until count) p.lineTo(xs[i], ys[i])
-        g.stroke = BasicStroke(width, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
-        g.color = Color(color, true)
-        g.draw(p)
+        fill(BasicStroke(width, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND).createStrokedShape(p), color)
     }
 
     override fun polygon(xs: FloatArray, ys: FloatArray, count: Int, color: Int) {
@@ -84,24 +126,24 @@ class AwtNavPainter(private val image: BufferedImage) : NavPainter<BufferedImage
         p.moveTo(xs[0], ys[0])
         for (i in 1 until count) p.lineTo(xs[i], ys[i])
         p.closePath()
-        g.color = Color(color, true)
-        g.fill(p)
+        fill(p, color)
     }
 
     override fun circle(cx: Float, cy: Float, r: Float, strokeWidth: Float, color: Int) {
         val e = Ellipse2D.Float(cx - r, cy - r, 2 * r, 2 * r)
-        g.color = Color(color, true)
-        if (strokeWidth > 0f) {
-            g.stroke = BasicStroke(strokeWidth)
-            g.draw(e)
-        } else {
-            g.fill(e)
-        }
+        fill(if (strokeWidth > 0f) BasicStroke(strokeWidth).createStrokedShape(e) else e, color)
     }
 
     override fun rect(left: Float, top: Float, right: Float, bottom: Float, color: Int) {
-        g.color = Color(color, true)
+        fill(Rectangle2D.Float(left, top, right - left, bottom - top), color)
+    }
+
+    override fun verticalGradient(left: Float, top: Float, right: Float, bottom: Float, topColor: Int, bottomColor: Int) {
+        user()
+        val old = g.paint
+        g.paint = GradientPaint(0f, top, Color(topColor, true), 0f, bottom, Color(bottomColor, true))
         g.fill(Rectangle2D.Float(left, top, right - left, bottom - top))
+        g.paint = old
     }
 
     override fun text(text: String, x: Float, y: Float, size: Float, color: Int, bold: Boolean, align: NavTextAlign) {
@@ -113,7 +155,16 @@ class AwtNavPainter(private val image: BufferedImage) : NavPainter<BufferedImage
             NavTextAlign.CENTER -> x - w / 2f
             NavTextAlign.RIGHT -> x - w
         }
-        g.drawString(text, left, y)
+        if (affine) {
+            user()
+            g.drawString(text, left, y)
+        } else {
+            // Testo mai deformato: dritto nel punto proiettato
+            val p = project(left.toDouble(), y.toDouble()) ?: return
+            device()
+            g.clip = clip
+            g.drawString(text, p.first.toFloat(), p.second.toFloat())
+        }
     }
 
     override fun textWidth(text: String, size: Float, bold: Boolean): Float {
@@ -123,6 +174,189 @@ class AwtNavPainter(private val image: BufferedImage) : NavPainter<BufferedImage
 
     fun dispose() = g.dispose()
 
+    // --- interni -------------------------------------------------------------------------------
+
     private fun font(size: Float, bold: Boolean): Font =
         Font(Font.SANS_SERIF, if (bold) Font.BOLD else Font.PLAIN, 1).deriveFont(size)
+
+    /** m = m * b. */
+    private fun mul(b: DoubleArray) {
+        val a = m
+        val r = DoubleArray(9)
+        for (i in 0..2) for (j in 0..2) {
+            r[i * 3 + j] = a[i * 3] * b[j] + a[i * 3 + 1] * b[3 + j] + a[i * 3 + 2] * b[6 + j]
+        }
+        m = r
+    }
+
+    /** Graphics2D con la trasformazione affine corrente e il ritaglio. */
+    private fun user() {
+        device()
+        g.clip = clip
+        g.transform = AffineTransform(m[0], m[3], m[1], m[4], m[2], m[5])
+    }
+
+    private fun device() {
+        g.transform = AffineTransform()
+    }
+
+    private fun w(x: Double, y: Double) = m[6] * x + m[7] * y + m[8]
+
+    private fun project(x: Double, y: Double): Pair<Double, Double>? {
+        val w = w(x, y)
+        if (w <= EPS) return null
+        return (m[0] * x + m[1] * y + m[2]) / w to (m[3] * x + m[4] * y + m[5]) / w
+    }
+
+    private fun fill(shape: Shape, color: Int) {
+        if (affine) {
+            user()
+            g.color = Color(color, true)
+            g.fill(shape)
+            return
+        }
+        device()
+        g.clip = clip
+        g.color = Color(color, true)
+        g.fill(toDevice(shape))
+    }
+
+    /** Forma locale -> pixel, con prospettiva: appiattita, tagliata davanti alla camera, proiettata. */
+    private fun toDevice(shape: Shape): Shape {
+        if (affine) return AffineTransform(m[0], m[3], m[1], m[4], m[2], m[5]).createTransformedShape(shape)
+        val out = Path2D.Double()
+        val it = shape.getPathIterator(null, FLATNESS)
+        out.windingRule = if (it.windingRule == PathIterator.WIND_EVEN_ODD) Path2D.WIND_EVEN_ODD else Path2D.WIND_NON_ZERO
+        val c = DoubleArray(6)
+        val poly = ArrayList<DoubleArray>()
+        fun flush() {
+            if (poly.size >= 3) addClipped(out, poly)
+            poly.clear()
+        }
+        while (!it.isDone) {
+            when (it.currentSegment(c)) {
+                PathIterator.SEG_MOVETO -> { flush(); poly += doubleArrayOf(c[0], c[1]) }
+                PathIterator.SEG_LINETO -> poly += doubleArrayOf(c[0], c[1])
+                PathIterator.SEG_CLOSE -> flush()
+            }
+            it.next()
+        }
+        flush()
+        return out
+    }
+
+    /** Poligono locale tagliato a w >= EPS (Sutherland-Hodgman su un piano), proiettato in [out]. */
+    private fun addClipped(out: Path2D.Double, poly: List<DoubleArray>) {
+        val kept = ArrayList<DoubleArray>()
+        for (i in poly.indices) {
+            val a = poly[i]
+            val b = poly[(i + 1) % poly.size]
+            val wa = w(a[0], a[1]) - EPS
+            val wb = w(b[0], b[1]) - EPS
+            if (wa >= 0) kept += a
+            if ((wa >= 0) != (wb >= 0)) {
+                val t = wa / (wa - wb)
+                kept += doubleArrayOf(a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t)
+            }
+        }
+        if (kept.size < 3) return
+        var first = true
+        for (p in kept) {
+            val (x, y) = project(p[0], p[1]) ?: continue
+            if (first) out.moveTo(x, y) else out.lineTo(x, y)
+            first = false
+        }
+        out.closePath()
+    }
+
+    /** Immagine in prospettiva: per ogni pixel dell'ingombro, il punto locale e il campione bilineare. */
+    private fun drawImagePerspective(src: BufferedImage, left: Double, top: Double, size: Double) {
+        val quad = toDevice(Rectangle2D.Double(left, top, size, size))
+        var box = quad.bounds2D
+        clip?.let { box = box.createIntersection(it.bounds2D) }
+        box = box.createIntersection(Rectangle2D.Double(0.0, 0.0, image.width.toDouble(), image.height.toDouble()))
+        if (box.isEmpty) return
+        val x0 = floor(box.minX).toInt()
+        val y0 = floor(box.minY).toInt()
+        val x1 = ceil(box.maxX).toInt()
+        val y1 = ceil(box.maxY).toInt()
+        val w = x1 - x0
+        val h = y1 - y0
+        if (w <= 0 || h <= 0) return
+        val inv = invert(m) ?: return
+        val tmp = BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB)
+        val sw = src.width
+        val sh = src.height
+        val k = sw / size
+        for (py in 0 until h) for (px in 0 until w) {
+            val dx = x0 + px + 0.5
+            val dy = y0 + py + 0.5
+            val u = inv[0] * dx + inv[1] * dy + inv[2]
+            val v = inv[3] * dx + inv[4] * dy + inv[5]
+            val q = inv[6] * dx + inv[7] * dy + inv[8]
+            if (q == 0.0) continue
+            val lx = u / q
+            val ly = v / q
+            if (w(lx, ly) <= EPS) continue
+            val sx = (lx - left) * k - 0.5
+            val sy = (ly - top) * k - 0.5
+            if (sx < -0.5 || sy < -0.5 || sx > sw - 0.5 || sy > sh - 0.5) continue
+            tmp.setRGB(px, py, bilinear(src, sx, sy))
+        }
+        device()
+        g.clip = clip
+        val old = g.composite
+        g.composite = AlphaComposite.SrcOver
+        g.drawImage(tmp, x0, y0, null)
+        g.composite = old
+    }
+
+    private fun bilinear(src: BufferedImage, x: Double, y: Double): Int {
+        val xi = floor(x).toInt().coerceIn(0, src.width - 1)
+        val yi = floor(y).toInt().coerceIn(0, src.height - 1)
+        val xj = min(xi + 1, src.width - 1)
+        val yj = min(yi + 1, src.height - 1)
+        val fx = (x - floor(x)).coerceIn(0.0, 1.0)
+        val fy = (y - floor(y)).coerceIn(0.0, 1.0)
+        val c00 = src.getRGB(xi, yi)
+        val c10 = src.getRGB(xj, yi)
+        val c01 = src.getRGB(xi, yj)
+        val c11 = src.getRGB(xj, yj)
+        fun ch(c: Int, s: Int) = (c shr s) and 0xff
+        var out = 0xff shl 24
+        for (s in intArrayOf(16, 8, 0)) {
+            val top = ch(c00, s) * (1 - fx) + ch(c10, s) * fx
+            val bot = ch(c01, s) * (1 - fx) + ch(c11, s) * fx
+            out = out or ((top * (1 - fy) + bot * fy).toInt().coerceIn(0, 255) shl s)
+        }
+        return out
+    }
+
+    private fun applyGain(src: BufferedImage, gain: Float): BufferedImage {
+        val out = BufferedImage(src.width, src.height, BufferedImage.TYPE_INT_RGB)
+        for (y in 0 until src.height) for (x in 0 until src.width) {
+            val c = src.getRGB(x, y)
+            val r = (((c shr 16) and 0xff) * gain).toInt().coerceAtMost(255)
+            val gg = (((c shr 8) and 0xff) * gain).toInt().coerceAtMost(255)
+            val b = ((c and 0xff) * gain).toInt().coerceAtMost(255)
+            out.setRGB(x, y, (r shl 16) or (gg shl 8) or b)
+        }
+        return out
+    }
+
+    private fun invert(a: DoubleArray): DoubleArray? {
+        val det = a[0] * (a[4] * a[8] - a[5] * a[7]) - a[1] * (a[3] * a[8] - a[5] * a[6]) + a[2] * (a[3] * a[7] - a[4] * a[6])
+        if (Math.abs(det) < 1e-12) return null
+        val d = 1.0 / det
+        return doubleArrayOf(
+            (a[4] * a[8] - a[5] * a[7]) * d, (a[2] * a[7] - a[1] * a[8]) * d, (a[1] * a[5] - a[2] * a[4]) * d,
+            (a[5] * a[6] - a[3] * a[8]) * d, (a[0] * a[8] - a[2] * a[6]) * d, (a[2] * a[3] - a[0] * a[5]) * d,
+            (a[3] * a[7] - a[4] * a[6]) * d, (a[1] * a[6] - a[0] * a[7]) * d, (a[0] * a[4] - a[1] * a[3]) * d,
+        )
+    }
+
+    private companion object {
+        const val EPS = 1e-3
+        const val FLATNESS = 0.2
+    }
 }

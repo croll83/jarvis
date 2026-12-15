@@ -183,6 +183,27 @@ object LensStatus {
         tag = id,
     )
 
+    /** Tag della domanda locale "Fermo la navigazione?". */
+    const val NAV_STOP_TAG = "nav-stop"
+
+    /**
+     * Domanda locale dopo lo swipe giù sulla mappa (DESIGN-navigazione.md 1.8 e sezione 9): fuoco
+     * iniziale su Annulla, "Ferma" con un secondo gesto. [focus] come [ConfirmFocus].
+     */
+    fun navStop(focus: Int = ConfirmFocus.CANCEL): LensCard = LensCard(
+        title = "Fermo la navigazione?",
+        body = "La voce e la mappa si fermano.",
+        meta = "Pinch su Ferma per fermare, swipe per cambiare tasto",
+        icon = LensIcon.ERROR,
+        kind = LensCard.Kind.CONFIRM,
+        actionLabel = NAV_STOP_ACTION,
+        focus = focus,
+        tag = NAV_STOP_TAG,
+    )
+
+    /** Tasto di conferma della domanda "Fermo la navigazione?". */
+    const val NAV_STOP_ACTION = "Ferma"
+
     /** Tag della card della live per una frase del modello del turno [turn] (vedi [LensEmphasis]). */
     fun turnTag(turn: Int): String = "turn:$turn"
 
