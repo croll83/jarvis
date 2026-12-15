@@ -352,11 +352,16 @@ async def test_phone_get_unknown(phone_client):
 
 
 def test_clean_show_ack():
-    assert show.clean_show_ack({"ok": True, "lat_ms": 12}) == (True, "shown", None, 12)
-    assert show.clean_show_ack({"ok": True, "lat_ms": True}) == (True, "shown", None, None)
-    assert show.clean_show_ack({"ok": True, "lat_ms": -1}) == (True, "shown", None, None)
-    assert show.clean_show_ack({"ok": "true"}) == (False, None, "phone_error", None)
-    assert show.clean_show_ack({"ok": False, "reason": "folded"}) == (False, None, "folded", None)
+    assert show.clean_show_ack({"ok": True, "lat_ms": 12}) == (True, "shown", None, 12, None)
+    assert show.clean_show_ack({"ok": True, "lat_ms": True}) == (True, "shown", None, None, None)
+    assert show.clean_show_ack({"ok": True, "lat_ms": -1}) == (True, "shown", None, None, None)
+    assert show.clean_show_ack({"ok": "true"}) == (False, None, "phone_error", None, None)
+    assert show.clean_show_ack({"ok": False, "reason": "folded"}) == (False, None, "folded", None, None)
+    # navigazione: result deferred e done, motivo nav_failed
+    assert show.clean_show_ack({"ok": True, "result": "deferred"})[1] == "deferred"
+    assert show.clean_show_ack({"ok": True, "result": "done"})[1] == "done"
+    assert show.clean_show_ack({"ok": True, "result": "boh"})[1] == "shown"
+    assert show.clean_show_ack({"ok": False, "reason": "nav_failed"})[2] == "nav_failed"
 
 
 def test_image_size_reads_png_and_jpeg():
@@ -365,3 +370,210 @@ def test_image_size_reads_png_and_jpeg():
     assert image_size(_jpeg(640, 480), "image/jpeg") == (640, 480)
     assert image_size(_jpeg(4096, 4096), "image/jpeg") == (4096, 4096)
     assert image_size(b"\xff\xd8\xff\xd9", "image/jpeg") is None
+
+
+# ---- navigazione (ai-glasses/DESIGN-nav-voce.md 3.1 e 3.3) -----------------------------
+# Esempi copiati identici da DESIGN-nav-voce.md (3.1.2, 3.3.1, 3.3.2): stessi casi
+# dell'orchestrator (jarvis-orchestrator/tests/test_glasses_show.py) e dell'app.
+NAV_RESULTS = [
+    {"n": 1, "name": "Farmacia Centrale", "address": "Via Roma 3, Milano", "distance_m": 350,
+     "mode": "walking", "eta_min": 6, "place_id": "ChIJx..."},
+    {"n": 2, "name": "Farmacia Garibaldi", "address": "Corso Garibaldi 50, Milano", "distance_m": 820,
+     "mode": "driving", "eta_min": 4, "place_id": "ChIJy..."},
+]
+NAV_CONTENT = {"v": 1, "kind": "nav", "nav": {"op": "search", "query": "farmacia", "nearby": True, "open_now": True}, "ttl_s": 45}
+ACK_SHOWN = {"id": "<sid>", "ok": True, "result": "shown", "lat_ms": 2310, "prio": "high", "fcm_lat_ms": 180,
+             "nav": {"op": "search", "status": "ok", "stage": "list", "lens": "shown", "worn": True, "pick": "k3f9a2", "mode_why": "near", "results": NAV_RESULTS}}
+ACK_NOT_WORN = {"id": "<sid>", "ok": False, "reason": "not_worn", "nav": {"op": "search", "status": "ok", "stage": "none", "lens": "none", "worn": False, "pick": "k3f9a2", "results": NAV_RESULTS}}
+ACK_NAV_FAILED = {"id": "<sid>", "ok": False, "reason": "nav_failed", "nav": {"op": "search", "status": "no_location", "stage": "none", "lens": "none"}}
+STATE = {"state": "guiding", "destination": "Duomo di Milano", "mode": "walking",
+         "remaining_m": 1120, "remaining_s": 840, "eta": "18:42"}
+ACK_DONE = {"id": "<sid>", "ok": True, "result": "done", "nav": {"op": "status", "status": "ok", "stage": "none", "lens": "none", "state": STATE}}
+
+
+def nav_content(**nav):
+    return {"v": 1, "kind": "nav", "nav": nav}
+
+
+# place_id degli esempi ("ChIJx...") non passa la regex: nel giro completo si usano id veri
+PID1, PID2 = "ChIJx1Ab-_9", "ChIJy2Cd-_8"
+
+
+def results_with_ids():
+    return [dict(NAV_RESULTS[0], place_id=PID1), dict(NAV_RESULTS[1], place_id=PID2)]
+
+
+@pytest.mark.parametrize("content,expected_nav", [
+    (NAV_CONTENT, {"op": "search", "query": "farmacia", "nearby": True, "open_now": True}),
+    (nav_content(op="search", query="Duomo", mode="cycling"), {"op": "search", "query": "Duomo", "mode": "cycling"}),
+    (nav_content(op="search", query="x" * 120, nearby=False), {"op": "search", "query": "x" * 120, "nearby": False}),
+    (nav_content(op="choose", n=2, mode="cycling", pick="k3f9a2"), {"op": "choose", "n": 2, "mode": "cycling", "pick": "k3f9a2"}),
+    (nav_content(op="choose", mode="walking"), {"op": "choose", "mode": "walking"}),
+    (nav_content(op="choose", n=4), {"op": "choose", "n": 4}),
+    (nav_content(op="start", n=2, mode="walking", pick="k3f9a2"), {"op": "start", "n": 2, "mode": "walking", "pick": "k3f9a2"}),
+    (nav_content(op="start"), {"op": "start"}),
+    (nav_content(op="stop"), {"op": "stop"}),
+    (nav_content(op="status"), {"op": "status"}),
+])
+def test_validate_nav_ok(content, expected_nav):
+    out = validate_content(content)
+    assert out["kind"] == "nav" and out["nav"] == expected_nav
+    # ttl_s solo se dato (il default di 45 s lo applica l'app); niente icona né titolo
+    assert out.get("ttl_s") == content.get("ttl_s")
+    assert set(out) <= {"v", "kind", "nav", "ttl_s"}
+
+
+@pytest.mark.parametrize("content", [
+    {"v": 1, "kind": "nav"},                                          # nav obbligatorio
+    {**NAV_CONTENT, "title": "Farmacia"}, {**NAV_CONTENT, "body": "x"},  # chiavi vietate
+    {**NAV_CONTENT, "items": ["a"]}, {**NAV_CONTENT, "icon": "posto"},
+    {**NAV_CONTENT, "image": {"mime": "image/png", "b64": b64(PNG)}},
+    {**NAV_CONTENT, "ttl_s": 4}, {**NAV_CONTENT, "ttl_s": 121},
+    card(nav={"op": "stop"}),                                         # nav solo con kind nav
+    {"v": 1, "kind": "nav", "nav": "search"}, {"v": 1, "kind": "nav", "nav": None},
+    nav_content(op="naviga", query="x"), nav_content(query="x"),
+    nav_content(op="search"), nav_content(op="search", query=""),     # query vuota
+    nav_content(op="search", query="   "), nav_content(op="search", query="x" * 121),
+    nav_content(op="search", query="a\nb"), nav_content(op="search", query="a\x85b"),
+    nav_content(op="search", query=5),
+    nav_content(op="search", query="x", nearby="si"), nav_content(op="search", query="x", open_now=1),
+    nav_content(op="search", query="x", mode="bike"), nav_content(op="search", query="x", mode="DRIVING"),
+    nav_content(op="search", query="x", n=1), nav_content(op="search", query="x", pick="k3f9a2"),
+    nav_content(op="search", query="x", lat=45.46),                   # chiave sconosciuta
+    nav_content(op="choose", n=0), nav_content(op="choose", n=5),     # n fuori lista
+    nav_content(op="choose", n="2"), nav_content(op="choose", n=True), nav_content(op="choose", n=2.0),
+    nav_content(op="choose"), nav_content(op="choose", pick="k3f9a2"),  # choose senza n né mode
+    nav_content(op="choose", n=1, pick="K3F9A2"), nav_content(op="choose", n=1, pick="k3f9a"),
+    nav_content(op="start", query="x"), nav_content(op="start", nearby=True),
+    nav_content(op="stop", n=1), nav_content(op="stop", query="x"),   # stop con altri campi
+    nav_content(op="stop", mode="walking"), nav_content(op="status", pick="k3f9a2"),
+])
+def test_validate_nav_rejects(content):
+    with pytest.raises(ContentError):
+        validate_content(content)
+
+
+def test_describe_nav_never_has_query():
+    d = show.describe(validate_content(nav_content(op="search", query="via Segreta 12")))
+    assert d == "nav op=search query=14"
+    assert show.describe(validate_content(nav_content(op="stop"))) == "nav op=stop"
+
+
+def test_clean_nav_examples_pass_unchanged():
+    for ack in (ACK_NAV_FAILED, ACK_DONE):
+        assert show.clean_nav(ack["nav"]) == ack["nav"]
+    for ack in (ACK_SHOWN, ACK_NOT_WORN):
+        nav = dict(ack["nav"], results=results_with_ids())
+        assert show.clean_nav(nav) == nav
+        # gli id d'esempio del documento ("ChIJx...") non passano la regex: tolti, voce tenuta
+        doc = show.clean_nav(ack["nav"])
+        assert [r.get("place_id") for r in doc["results"]] == [None, None]
+        assert [r["name"] for r in doc["results"]] == ["Farmacia Centrale", "Farmacia Garibaldi"]
+    full = {"op": "start", "status": "ok", "stage": "replace", "lens": "shown", "worn": None,
+            "pick": "k3f9a2", "mode_why": "changed", "chosen": 2, "mode": "cycling",
+            "results": [dict(NAV_RESULTS[1], place_id=PID2)],
+            "current": {"destination": "Duomo di Milano", "mode": "walking"}}
+    assert show.clean_nav(full) == full
+    msg = {"op": "start", "status": "start_failed", "stage": "none", "lens": "none",
+           "message": "Navigatore non pronto"}
+    assert show.clean_nav(msg) == msg
+
+
+def test_clean_nav_trims_and_drops():
+    nav = {"op": "search", "status": "ok", "stage": "list", "lens": "shown", "worn": "yes",
+           "pick": "XYZ", "mode_why": "boh", "extra": {"lat": 45.4}, "lat": 45.4, "lng": 9.1,
+           "chosen": 9, "mode": "flying", "current": {"destination": ""}, "state": {"state": "boh"},
+           "message": 7,
+           "results": [
+               {"n": 1, "name": "N" * 200, "address": "A" * 300, "distance_m": 350, "mode": "walking",
+                "eta_min": 6, "place_id": "ChIJ x", "lat": 45.4, "lng": 9.1},
+               {"n": 2, "name": "Riga\ncon\x00controllo", "address": None, "distance_m": -1,
+                "eta_min": 99_999, "place_id": "a" * 257},
+               {"n": 3, "name": "", "address": "x"},                      # nome vuoto: scartata
+               {"n": 0, "name": "zero"}, {"n": "3", "name": "stringa"}, "voce", None,
+               {"n": 3, "name": "Terza", "distance_m": 20_000_001, "eta_min": True},
+               {"n": 4, "name": "Quarta"}, {"n": 4, "name": "Quinta valida, oltre il limite"},
+           ]}
+    out = show.clean_nav(nav)
+    assert out["op"] == "search" and out["stage"] == "list" and out["lens"] == "shown"
+    for key in ("worn", "pick", "mode_why", "extra", "lat", "lng", "chosen", "mode", "current",
+                "state", "message"):
+        assert key not in out, key
+    res = out["results"]
+    assert len(res) == 4 and [r["n"] for r in res] == [1, 2, 3, 4]
+    assert res[0]["name"] == "N" * 80 and res[0]["address"] == "A" * 120
+    assert "place_id" not in res[0] and "lat" not in res[0] and "lng" not in res[0]
+    assert res[1]["name"] == "Riga con controllo" and res[1]["address"] == ""
+    assert res[1]["distance_m"] is None and res[1]["eta_min"] is None and "place_id" not in res[1]
+    assert "mode" not in res[1]
+    assert res[2]["distance_m"] is None and res[2]["eta_min"] is None
+    assert res[3] == {"n": 4, "name": "Quarta", "address": "", "distance_m": None, "eta_min": None}
+
+
+@pytest.mark.parametrize("nav", [
+    None, "ok", [], 5, {}, {"op": "search"}, {"status": "ok"}, {"op": "naviga", "status": "ok"},
+    {"op": "search", "status": "boh"}, {"op": "search", "status": None},
+])
+def test_clean_nav_unreadable_block_is_none(nav):
+    assert show.clean_nav(nav) is None
+
+
+def test_clean_nav_state():
+    st = show.clean_nav({"op": "status", "status": "ok", "state": {
+        **STATE, "eta": "25:99", "remaining_s": 360_001, "next_street": "via Torino", "lat": 45.4}})
+    assert st["state"] == {"state": "guiding", "destination": "Duomo di Milano", "mode": "walking",
+                           "remaining_m": 1120}
+    err = show.clean_nav({"op": "status", "status": "ok", "state": {"state": "error", "message": "m" * 200}})
+    assert err["state"] == {"state": "error", "message": "m" * 120}
+
+
+def nav_ack(ack, results=None):
+    """Ack del telefono finto: gli esempi del documento senza id né prio (li mette ShowPhone)."""
+    body = {k: v for k, v in ack.items() if k not in ("id", "prio")}
+    if results is not None:
+        body["nav"] = dict(body["nav"], results=results)
+    return body
+
+
+async def test_nav_roundtrip_shown_with_results(svc, phone_client, fake_fcm):
+    await register_phone(phone_client)
+    sim = ShowPhone(phone_client, fake_fcm, ack=nav_ack(ACK_SHOWN, results_with_ids()))
+    r = await post_show(svc, NAV_CONTENT, source="hermes-marco:glasses-display")
+    assert r.status == 200
+    assert await r.json() == {"delivered": True, "result": "shown", "lat_ms": 2310,
+                              "nav": dict(ACK_SHOWN["nav"], results=results_with_ids())}
+    # il telefono ha scaricato il blocco nav normalizzato
+    assert sim.fetched[0][1]["content"] == validate_content(NAV_CONTENT)
+
+
+@pytest.mark.parametrize("ack,expected", [
+    (dict(ACK_NOT_WORN, nav=dict(ACK_NOT_WORN["nav"], results=results_with_ids())),
+     {"delivered": False, "reason": "not_worn", "nav": dict(ACK_NOT_WORN["nav"], results=results_with_ids())}),
+    (ACK_NAV_FAILED, {"delivered": False, "reason": "nav_failed", "nav": ACK_NAV_FAILED["nav"]}),
+    (ACK_DONE, {"delivered": True, "result": "done", "lat_ms": None, "nav": ACK_DONE["nav"]}),
+    ({"ok": True, "result": "deferred", "lat_ms": 900, "nav": dict(ACK_SHOWN["nav"], lens="pending", results=[])},
+     {"delivered": True, "result": "deferred", "lat_ms": 900, "nav": dict(ACK_SHOWN["nav"], lens="pending", results=[])}),
+    # blocco illeggibile: tolto, l'ack vale lo stesso
+    ({"ok": True, "result": "shown", "lat_ms": 5, "nav": {"op": "search", "status": "boh", "query": "segreta"}},
+     {"delivered": True, "result": "shown", "lat_ms": 5}),
+    ({"ok": False, "reason": "not_worn", "nav": "rotto"}, {"delivered": False, "reason": "not_worn"}),
+])
+async def test_nav_ack_outcomes(svc, phone_client, fake_fcm, ack, expected):
+    await register_phone(phone_client)
+    ShowPhone(phone_client, fake_fcm, ack=nav_ack(ack))
+    r = await post_show(svc, NAV_CONTENT)
+    assert r.status == 200 and await r.json() == expected
+
+
+async def test_nav_logs_never_have_query_or_names(svc, phone_client, fake_fcm, caplog):
+    await register_phone(phone_client)
+    ack = nav_ack(ACK_SHOWN, results_with_ids())
+    ShowPhone(phone_client, fake_fcm, ack=ack)
+    caplog.set_level("DEBUG")
+    content = {"v": 1, "kind": "nav", "nav": {"op": "search", "query": "via Segreta 12"}}
+    r = await post_show(svc, content, source="hermes-marco:glasses-display")
+    assert (await r.json())["delivered"] is True
+    text = caplog.text
+    assert "nav op=search status=ok stage=list lens=shown results=2" in text
+    for secret in ("Segreta", "Farmacia", "Via Roma", "Garibaldi", PID1, PID2):
+        assert secret not in text, secret

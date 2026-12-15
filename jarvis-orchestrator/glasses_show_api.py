@@ -6,8 +6,10 @@ glasses_show.py; qui solo l'I/O verso glasses-remote (127.0.0.1:5013, l'orchestr
 gira con la rete dell'host).
 
 Risposte:
-- 200 {"delivered":true,"result":"shown","device_id","lat_ms"}
-- 200 {"delivered":false,"reason","device_id"}  (il ripiego su Telegram lo decide Hermes)
+- 200 {"delivered":true,"result":"shown|deferred|done","device_id","lat_ms","nav"?}
+- 200 {"delivered":false,"reason","device_id","nav"?}  (il ripiego su Telegram lo decide Hermes)
+  `nav` c'è solo con `content.kind:"nav"` (ai-glasses/DESIGN-nav-voce.md 3.3): l'esito della
+  navigazione con i risultati della ricerca fatta dal telefono, ripulito, mai coordinate.
 - 400 contenuto non valido, 401/403 token (403 anche per un profilo Hermes diverso da hermes-marco), 404 device fuori elenco, 429 troppi invii,
   503 funzione non configurata (GLASSES_DEVICE_IDS o GLASSES_SHOW_TOKEN vuoti).
 """
@@ -35,7 +37,8 @@ _rate = gs.RateLimiter()
 
 class ShowOnDeviceRequest(BaseModel):
     content: Any = Field(..., description="LensContent v1: {v:1, kind: card|list|text, title, body, "
-                                          "items, icon, image:{mime,b64}, ttl_s}")
+                                          "items, icon, image:{mime,b64}, ttl_s} oppure "
+                                          "{v:1, kind: nav, nav:{op, ...}, ttl_s}")
     device_id: Optional[str] = Field(default=None, description="MAC del device (AABBCCDDEEFF); "
                                                                "senza, il primo di GLASSES_DEVICE_IDS")
     source: Optional[str] = Field(default=None, description="Chi chiama, per i log "
@@ -44,10 +47,11 @@ class ShowOnDeviceRequest(BaseModel):
 
 class ShowOnDeviceResponse(BaseModel):
     delivered: bool
-    result: Optional[str] = None
+    result: Optional[str] = None          # shown, deferred, done (solo con delivered true)
     reason: Optional[str] = None
     device_id: str
     lat_ms: Optional[int] = None
+    nav: Optional[Dict[str, Any]] = None  # esito della navigazione (gs.clean_nav)
 
 
 async def _post_glasses_remote(url: str, token: str, payload: Dict[str, Any],
@@ -112,10 +116,17 @@ async def tool_show_on_device(req: ShowOnDeviceRequest,
             logger.error("show_on_device: glasses-remote rifiuta GLASSES_SHOW_TOKEN (diverso da SHOW_TOKEN?)")
         res = gs.translate(status, body, device_id)
 
+    # nav: solo op, stato, fase, lente e numero di risultati, mai la query né i nomi
+    nav_desc = gs.nav_log(res.get("nav"))
+    nav_tail = f", {nav_desc}" if nav_desc else ""
     if res["delivered"]:
-        logger.info(f"show_on_device {desc} da {source} per {device_id}: mostrato, lat_ms={res.get('lat_ms')}")
+        logger.info(f"show_on_device {desc} da {source} per {device_id}: {res['result']}, "
+                    f"lat_ms={res.get('lat_ms')}{nav_tail}")
+        outcome = "mostrato" if res["result"] == "shown" else res["result"]
     else:
-        logger.warning(f"show_on_device {desc} da {source} per {device_id}: NON mostrato, {res['reason']}")
-    _audit(f"{source} → occhiali {device_id}: {desc} "
-           f"{'mostrato' if res['delivered'] else 'non mostrato (' + res['reason'] + ')'}")
+        logger.warning(f"show_on_device {desc} da {source} per {device_id}: NON mostrato, "
+                       f"{res['reason']}{nav_tail}")
+        outcome = f"non mostrato ({res['reason']})"
+    _audit(f"{source} → occhiali {device_id}: {desc} {outcome}"
+           + (f" [{nav_desc}]" if nav_desc else ""))
     return res

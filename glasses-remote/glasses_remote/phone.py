@@ -32,7 +32,7 @@ from .auth import Alerts, b64u, tokens_equal
 from .diary import DIARY_MAX_BODY, Diary
 from .fcm import FcmSender
 from .pairing import Pairing
-from .show import clean_show_ack
+from .show import clean_show_ack, nav_log
 from .store import PhoneStore, Store
 
 log = logging.getLogger("glasses_remote.phone")
@@ -425,12 +425,15 @@ class PhoneHub:
         if not isinstance(sid, str) or not RE_ID.match(sid) or self.shows is None:
             log.info("telefono: ack della lente senza id valido")
             return web.json_response({"ok": True})
-        ok, result, reason, lat = clean_show_ack(m)
+        ok, result, reason, lat, nav = clean_show_ack(m)
         fcm_lat = m.get("fcm_lat_ms")
         fcm_lat = fcm_lat if isinstance(fcm_lat, int) and not isinstance(fcm_lat, bool) and fcm_lat >= 0 else None
-        waited = self.shows.ack(sid, ok, result, reason, lat)
-        log.info("telefono: ack della lente %s %s prio=%s fcm_lat_ms=%s lat_ms=%s%s",
+        waited = self.shows.ack(sid, ok, result, reason, lat, nav)
+        # navigazione: solo op, stato, fase, lente e numero di risultati (mai query né nomi)
+        nav_desc = nav_log(nav)
+        log.info("telefono: ack della lente %s %s prio=%s fcm_lat_ms=%s lat_ms=%s%s%s",
                  "ok" if ok else "ko", result or reason, prio, fcm_lat, lat,
+                 f" {nav_desc}" if nav_desc else "",
                  "" if waited else " (nessuno in attesa)")
         if prio == "normal":
             log.warning("telefono: contenuto della lente consegnato con priorità normale "

@@ -390,7 +390,7 @@ HTTP semplice dentro Tailscale, sempre con `Authorization: Bearer <PHONE_TOKEN>`
 | `GET /phone/devices` | | `{"list":[{"device_id","name","created","last_used"}]}` |
 | `POST /phone/devices/revoke` | `{"device_id"}` | `{"list":[...]}` |
 | `GET /phone/show/<id>` | | `{"id","content":LensContent}` oppure 404 `{"err":"gone"}` (scaduto, già confermato o sconosciuto) |
-| `POST /phone/show/ack` | `{"id","ok":true,"result":"shown","lat_ms","prio"}` o `{"id","ok":false,"reason"}` | sempre `{"ok":true}`, anche in ritardo |
+| `POST /phone/show/ack` | `{"id","ok":true,"result":"shown\|deferred\|done","lat_ms","prio","nav"?}` o `{"id","ok":false,"reason","nav"?}` | sempre `{"ok":true}`, anche in ritardo |
 | `POST /phone/test` | `{}` | `{"ok":true}` se Google ha accettato il messaggio `test`, altrimenti `{"ok":false,"err":"no_phone\|push_failed"}` |
 | `POST /phone/diary` | `{"v":1,"app","events":[{"t","seq","k","d"}]}` (vedi sotto) | `{"ok":true,"n","last_seq"}`, 400 `{"err":"bad_request","why"}`, 413 `too_large`, 429 `{"err":"rate","retry_s"}` |
 
@@ -502,3 +502,41 @@ messaggio FCM, così di norma risponde prima; dopo `phone_timeout` il contenuto 
 scaricabile fino ai 60 s, e un telefono che riceve il messaggio molto in ritardo può ancora
 mostrarlo (il suo ack riceve `{"ok":true}`). L'ack del telefono porta anche `prio` (come FCM
 ha consegnato il messaggio) e `fcm_lat_ms`, che finiscono nel log.
+
+#### Navigazione (`kind:"nav"`, dal 15/12/2026)
+
+Hermes avvia la navigazione sugli occhiali con lo stesso canale (ai-glasses/DESIGN-nav-voce.md
+3.3). Il contenuto ha solo `nav` e, facoltativo, `ttl_s` (TTL della lista, default 45 s
+applicato dall'app); `title`, `body`, `items`, `icon` e `image` sono vietati, e `nav` è vietato
+con gli altri `kind`:
+
+```json
+{"v":1,"kind":"nav","nav":{"op":"search","query":"farmacia","nearby":true,"open_now":true},"ttl_s":45}
+```
+
+| `op` | campi ammessi |
+|:-|:-|
+| `search` | `query` (1-120 caratteri, obbligatoria, nessun carattere di controllo), `mode`, `nearby`, `open_now` (booleani) |
+| `choose` | `n` (1-4), `mode`, `pick` (`^[a-z0-9]{6}$`); almeno uno tra `n` e `mode` |
+| `start` | `n`, `mode`, `pick` |
+| `stop`, `status` | nessuno |
+
+`mode` è `driving`, `walking` o `cycling`. Il telefono fa la ricerca Places prima di guardare
+gli occhiali e risponde nell'ack con il blocco `nav` (esito, fase, risultati con nome,
+indirizzo, distanza, mezzo, minuti stimati e `place_id`, mai coordinate). Il servizio lo
+ripulisce (`clean_nav`: chiavi note, tipi controllati, stringhe tagliate a 80/120 caratteri,
+al più 4 risultati validi, `place_id` con la sua regex; un blocco illeggibile si toglie senza
+rifiutare l'ack) e lo restituisce:
+
+```json
+{"delivered":true,"result":"shown","lat_ms":2310,"nav":{"op":"search","status":"ok","stage":"list","lens":"shown","pick":"k3f9a2","results":[...]}}
+{"delivered":false,"reason":"not_worn","nav":{"op":"search","status":"ok","stage":"none","lens":"none","results":[...]}}
+{"delivered":false,"reason":"nav_failed","nav":{"op":"search","status":"no_location","stage":"none","lens":"none"}}
+{"delivered":true,"result":"done","lat_ms":40,"nav":{"op":"status","status":"ok","stage":"none","lens":"none","state":{...}}}
+```
+
+`result` vale `shown` (lista, conferma o "Cambio destinazione?" sulla lente), `deferred` (in
+coda dietro una manovra della navigazione in corso) o `done` (`start`, `stop`, `status`
+eseguiti, senza lente). Motivo nuovo del telefono: `nav_failed` (`nav.status` diverso da `ok`).
+Nei log solo `nav op=... query=<lunghezza>` per il contenuto e `op`, `status`, `stage`, `lens`
+e numero di risultati per l'esito: mai la query, i nomi o gli indirizzi.

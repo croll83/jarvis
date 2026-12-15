@@ -156,6 +156,145 @@ class Translate(unittest.TestCase):
             self.assertEqual(gs.translate(st, body, d)["reason"], "push_failed")
 
 
+# ---- navigazione (ai-glasses/DESIGN-nav-voce.md 3.1 e 3.3) -------------------------------
+# Esempi copiati identici da DESIGN-nav-voce.md (3.1.2, 3.3.1, 3.3.2): stessi casi di
+# glasses-remote (glasses-remote/tests/test_show.py) e dell'app.
+NAV_RESULTS = [
+    {"n": 1, "name": "Farmacia Centrale", "address": "Via Roma 3, Milano", "distance_m": 350,
+     "mode": "walking", "eta_min": 6, "place_id": "ChIJx..."},
+    {"n": 2, "name": "Farmacia Garibaldi", "address": "Corso Garibaldi 50, Milano", "distance_m": 820,
+     "mode": "driving", "eta_min": 4, "place_id": "ChIJy..."},
+]
+NAV_CONTENT = {"v": 1, "kind": "nav", "nav": {"op": "search", "query": "farmacia", "nearby": True, "open_now": True}, "ttl_s": 45}
+ACK_SHOWN_NAV = {"op": "search", "status": "ok", "stage": "list", "lens": "shown", "worn": True, "pick": "k3f9a2", "mode_why": "near", "results": NAV_RESULTS}
+ACK_NOT_WORN_NAV = {"op": "search", "status": "ok", "stage": "none", "lens": "none", "worn": False, "pick": "k3f9a2", "results": NAV_RESULTS}
+ACK_NAV_FAILED_NAV = {"op": "search", "status": "no_location", "stage": "none", "lens": "none"}
+STATE = {"state": "guiding", "destination": "Duomo di Milano", "mode": "walking",
+         "remaining_m": 1120, "remaining_s": 840, "eta": "18:42"}
+ACK_DONE_NAV = {"op": "status", "status": "ok", "stage": "none", "lens": "none", "state": STATE}
+# gli id d'esempio ("ChIJx...") non passano la regex di place_id: nelle prove del giro si
+# usano id veri
+PID1, PID2 = "ChIJx1Ab-_9", "ChIJy2Cd-_8"
+
+
+def results_with_ids():
+    return [dict(NAV_RESULTS[0], place_id=PID1), dict(NAV_RESULTS[1], place_id=PID2)]
+
+
+def nav_content(**nav):
+    return {"v": 1, "kind": "nav", "nav": nav}
+
+
+NAV_VALID = [
+    (NAV_CONTENT, {"op": "search", "query": "farmacia", "nearby": True, "open_now": True}),
+    (nav_content(op="search", query="Duomo", mode="cycling"), {"op": "search", "query": "Duomo", "mode": "cycling"}),
+    (nav_content(op="search", query="x" * 120, nearby=False), {"op": "search", "query": "x" * 120, "nearby": False}),
+    (nav_content(op="choose", n=2, mode="cycling", pick="k3f9a2"), {"op": "choose", "n": 2, "mode": "cycling", "pick": "k3f9a2"}),
+    (nav_content(op="choose", mode="walking"), {"op": "choose", "mode": "walking"}),
+    (nav_content(op="choose", n=4), {"op": "choose", "n": 4}),
+    (nav_content(op="start", n=2, mode="walking", pick="k3f9a2"), {"op": "start", "n": 2, "mode": "walking", "pick": "k3f9a2"}),
+    (nav_content(op="start"), {"op": "start"}),
+    (nav_content(op="stop"), {"op": "stop"}),
+    (nav_content(op="status"), {"op": "status"}),
+]
+
+NAV_INVALID = [
+    {"v": 1, "kind": "nav"},
+    {**NAV_CONTENT, "title": "Farmacia"}, {**NAV_CONTENT, "body": "x"},
+    {**NAV_CONTENT, "items": ["a"]}, {**NAV_CONTENT, "icon": "posto"},
+    {**NAV_CONTENT, "image": {"mime": "image/png", "b64": b64(PNG)}},
+    {**NAV_CONTENT, "ttl_s": 4}, {**NAV_CONTENT, "ttl_s": 121},
+    card(nav={"op": "stop"}),
+    {"v": 1, "kind": "nav", "nav": "search"}, {"v": 1, "kind": "nav", "nav": None},
+    nav_content(op="naviga", query="x"), nav_content(query="x"),
+    nav_content(op="search"), nav_content(op="search", query=""),
+    nav_content(op="search", query="   "), nav_content(op="search", query="x" * 121),
+    nav_content(op="search", query="a\nb"), nav_content(op="search", query="a\x85b"),
+    nav_content(op="search", query=5),
+    nav_content(op="search", query="x", nearby="si"), nav_content(op="search", query="x", open_now=1),
+    nav_content(op="search", query="x", mode="bike"), nav_content(op="search", query="x", mode="DRIVING"),
+    nav_content(op="search", query="x", n=1), nav_content(op="search", query="x", pick="k3f9a2"),
+    nav_content(op="search", query="x", lat=45.46),
+    nav_content(op="choose", n=0), nav_content(op="choose", n=5),
+    nav_content(op="choose", n="2"), nav_content(op="choose", n=True), nav_content(op="choose", n=2.0),
+    nav_content(op="choose"), nav_content(op="choose", pick="k3f9a2"),
+    nav_content(op="choose", n=1, pick="K3F9A2"), nav_content(op="choose", n=1, pick="k3f9a"),
+    nav_content(op="start", query="x"), nav_content(op="start", nearby=True),
+    nav_content(op="stop", n=1), nav_content(op="stop", query="x"),
+    nav_content(op="stop", mode="walking"), nav_content(op="status", pick="k3f9a2"),
+]
+
+
+class Nav(unittest.TestCase):
+    def test_valid(self):
+        for content, expected in NAV_VALID:
+            with self.subTest(c=str(content)[:80]):
+                out = gs.validate_content(content)
+                self.assertEqual(out["nav"], expected)
+                self.assertEqual(out.get("ttl_s"), content.get("ttl_s"))  # solo se dato
+                self.assertLessEqual(set(out), {"v", "kind", "nav", "ttl_s"})
+
+    def test_invalid(self):
+        for content in NAV_INVALID:
+            with self.subTest(c=str(content)[:80]):
+                with self.assertRaises(gs.ShowError) as e:
+                    gs.validate_content(content)
+                self.assertEqual(e.exception.status, 400)
+
+    def test_describe_never_has_query(self):
+        d = gs.describe(gs.validate_content(nav_content(op="search", query="via Segreta 12")))
+        self.assertEqual(d, "nav op=search query=14")
+
+    def test_clean_nav_examples(self):
+        for nav in (ACK_NAV_FAILED_NAV, ACK_DONE_NAV):
+            self.assertEqual(gs.clean_nav(nav), nav)
+        for nav in (ACK_SHOWN_NAV, ACK_NOT_WORN_NAV):
+            with_ids = dict(nav, results=results_with_ids())
+            self.assertEqual(gs.clean_nav(with_ids), with_ids)
+            doc = gs.clean_nav(nav)   # id d'esempio non validi: tolti, voci tenute
+            self.assertEqual([r.get("place_id") for r in doc["results"]], [None, None])
+
+    def test_clean_nav_trims_and_drops(self):
+        out = gs.clean_nav({
+            "op": "search", "status": "ok", "lat": 45.4, "worn": "si", "pick": "XYZ",
+            "results": [
+                {"n": 1, "name": "N" * 200, "address": "A" * 300, "distance_m": 350,
+                 "place_id": "ChIJ x", "lng": 9.1},
+                {"n": 2, "name": "a\nb", "distance_m": -3, "eta_min": 10_001},
+                {"n": 9, "name": "fuori"}, "voce",
+                {"n": 3, "name": "c"}, {"n": 4, "name": "d"}, {"n": 4, "name": "quinta"},
+            ]})
+        self.assertNotIn("lat", out)
+        self.assertNotIn("worn", out)
+        self.assertNotIn("pick", out)
+        res = out["results"]
+        self.assertEqual([r["n"] for r in res], [1, 2, 3, 4])
+        self.assertEqual((res[0]["name"], res[0]["address"]), ("N" * 80, "A" * 120))
+        self.assertNotIn("place_id", res[0])
+        self.assertNotIn("lng", res[0])
+        self.assertEqual((res[1]["name"], res[1]["distance_m"], res[1]["eta_min"]), ("a b", None, None))
+        for bad in (None, "x", {}, {"op": "search"}, {"op": "search", "status": "boh"}):
+            self.assertIsNone(gs.clean_nav(bad))
+
+    def test_translate_with_nav(self):
+        d = "E24D32F67CCE"
+        shown = dict(ACK_SHOWN_NAV, results=results_with_ids())
+        self.assertEqual(gs.translate(200, {"delivered": True, "result": "shown", "lat_ms": 2310, "nav": shown}, d),
+                         {"delivered": True, "result": "shown", "device_id": d, "lat_ms": 2310, "nav": shown})
+        self.assertEqual(gs.translate(200, {"delivered": True, "result": "deferred", "nav": shown}, d)["result"],
+                         "deferred")
+        self.assertEqual(gs.translate(200, {"delivered": True, "result": "done", "lat_ms": None, "nav": ACK_DONE_NAV}, d),
+                         {"delivered": True, "result": "done", "device_id": d, "nav": ACK_DONE_NAV})
+        self.assertEqual(gs.translate(200, {"delivered": True, "result": "boh"}, d)["result"], "shown")
+        self.assertEqual(gs.translate(200, {"delivered": False, "reason": "nav_failed", "nav": ACK_NAV_FAILED_NAV}, d),
+                         {"delivered": False, "reason": "nav_failed", "device_id": d, "nav": ACK_NAV_FAILED_NAV})
+        nw = gs.translate(200, {"delivered": False, "reason": "not_worn", "nav": ACK_NOT_WORN_NAV}, d)
+        self.assertEqual((nw["reason"], len(nw["nav"]["results"])), ("not_worn", 2))
+        # blocco illeggibile: tolto, l'esito resta
+        self.assertEqual(gs.translate(200, {"delivered": True, "result": "shown", "nav": {"op": "x"}}, d),
+                         {"delivered": True, "result": "shown", "device_id": d})
+
+
 # ---- endpoint con glasses-remote finto ----------------------------------------------------
 class FakeRemote:
     """glasses-remote finto: registra le richieste e risponde come configurato."""
@@ -246,6 +385,49 @@ class Endpoint(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(req["body"]["content"]["ttl_s"], 20)   # normalizzato
         self.assertEqual(len(self.audit), 1)
         self.assertNotIn("Latte", self.audit[0])
+
+    async def test_nav_roundtrip(self):
+        shown = dict(ACK_SHOWN_NAV, results=results_with_ids())
+        self.remote.reply = (200, {"delivered": True, "result": "shown", "lat_ms": 2310, "nav": shown})
+        content = {"v": 1, "kind": "nav", "nav": {"op": "search", "query": "via Segreta 12", "open_now": True}}
+        with self.assertLogs("JARVIS_GLASSES_SHOW", "INFO") as logs:
+            r = await self.post({"content": content, "source": "hermes-marco:glasses-display"})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json(), {"delivered": True, "result": "shown", "device_id": "E24D32F67CCE",
+                                    "lat_ms": 2310, "nav": shown})
+        # null tenuti dentro nav (worn, distance_m), tolti solo i campi vuoti della risposta
+        self.remote.reply = (200, {"delivered": False, "reason": "not_worn",
+                                   "nav": dict(ACK_NOT_WORN_NAV, worn=None)})
+        r = await self.post({"content": content})
+        self.assertEqual(r.json()["nav"]["worn"], None)
+        self.assertEqual(self.remote.requests[0]["body"]["content"], content)
+        text = "\n".join(logs.output) + "\n".join(self.audit)
+        self.assertIn("nav op=search query=14", text)
+        self.assertIn("nav op=search status=ok stage=list lens=shown results=2", text)
+        for secret in ("Segreta", "Farmacia", "Via Roma", PID1):
+            self.assertNotIn(secret, text)
+
+    async def test_nav_done_deferred_failed(self):
+        for reply, expected in (
+            ({"delivered": True, "result": "done", "lat_ms": 40, "nav": ACK_DONE_NAV},
+             {"delivered": True, "result": "done", "device_id": "E24D32F67CCE", "lat_ms": 40, "nav": ACK_DONE_NAV}),
+            ({"delivered": True, "result": "deferred", "lat_ms": 900},
+             {"delivered": True, "result": "deferred", "device_id": "E24D32F67CCE", "lat_ms": 900}),
+            ({"delivered": False, "reason": "nav_failed", "nav": ACK_NAV_FAILED_NAV},
+             {"delivered": False, "reason": "nav_failed", "device_id": "E24D32F67CCE", "nav": ACK_NAV_FAILED_NAV}),
+        ):
+            with self.subTest(result=reply.get("result") or reply.get("reason")):
+                self.remote.reply = (200, reply)
+                r = await self.post({"content": nav_content(op="status")})
+                self.assertEqual(r.json(), expected)
+        self.assertIn("done", self.audit[0])
+
+    async def test_nav_bad_content_400(self):
+        for c in (nav_content(op="stop", n=1), nav_content(op="choose", n=5), nav_content(op="search", query=""),
+                  {**NAV_CONTENT, "title": "x"}):
+            with self.subTest(c=c):
+                self.assertEqual((await self.post({"content": c})).status_code, 400)
+        self.assertEqual(self.remote.requests, [])
 
     async def test_not_worn(self):
         self.remote.reply = (200, {"delivered": False, "reason": "not_worn"})
