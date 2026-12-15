@@ -91,7 +91,10 @@ object GlassesControls {
         DISMISS,
         PAGE_PREV,
         PAGE_NEXT,
-        /** Navigazione: mappa nascosta fino alla prossima manovra (la voce continua). */
+        /**
+         * Navigazione: mappa nascosta fino alla prossima manovra (la voce continua). Dalla 0.7.3
+         * nessun gesto la dà più ([decideNavTap]): resta per il telefono e per usi futuri.
+         */
         HIDE_NAV,
         /** Navigazione: domanda locale "Fermo la navigazione?" col fuoco su Annulla. */
         ASK_STOP_NAV,
@@ -149,16 +152,17 @@ object GlassesControls {
     }
 
     /**
-     * Tocco con la navigazione attiva (DESIGN-navigazione.md, sezione 9, dopo P1 del 15/12). Con la
-     * mappa sulla lente ([layer] NAV o MANEUVER), sessione pronta ([ready]) e nessun turno o live
-     * ([busy]) il pinch dell'indice, il tocco e il doppio tocco sul touchpad nascondono la mappa
-     * fino alla prossima manovra: con i comandi accesi l'onClick del tasto "Nascondi" non scatta
-     * mai (T8), il pinch arriva come Select e prima finiva nel "tocco a riposo" che non faceva
-     * niente. Negli altri casi come [decideTap] (con la live il pinch resta il microfono muto).
+     * Tocco con la navigazione attiva (DESIGN-navigazione.md, sezioni 9 e 10). Con la mappa sulla
+     * lente ([layer] NAV o MANEUVER), sessione pronta ([ready]) e nessun turno o live ([busy]) il
+     * pinch dell'indice, il tocco e il doppio tocco sul touchpad non fanno niente (riservati): dalla
+     * 0.7.3 la mappa si chiude solo col medio (Back di sistema, chiude la sessione), e torna alla
+     * manovra dopo come prima (decisione di Marco dopo il P1 bis del 15/12: il tasto "Nascondi" e
+     * il pinch che nascondeva sono tolti). Negli altri casi come [decideTap] (con la live il pinch
+     * resta il microfono muto, il doppio tocco chiude la live).
      */
     fun decideNavTap(tap: Tap, layer: LensLayer?, busy: Boolean, ready: Boolean, live: Boolean, state: HeadState): Action {
         val onMap = layer == LensLayer.NAV || layer == LensLayer.MANEUVER
-        if (onMap && ready && !busy) return Action.HIDE_NAV
+        if (onMap && ready && !busy) return Action.NONE
         return decideTap(tap, live, state)
     }
 

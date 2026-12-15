@@ -6,13 +6,15 @@ package com.jarvis.voice.mobile.glasses.nav
  * svolta la mappa piena.
  * Logica pura, test JVM. Tempi in `SystemClock.elapsedRealtime()`.
  *
- * Due segnali, uno basta per la piena: la finestra di manovra dell'arbitro (`ManeuverWindow`: 25 s
- * o 60/300/800 m dalla manovra, primi 10 s dopo avvio e ricalcolo, ricalcolo in corso; è quella
+ * Due segnali, uno basta per la piena: la finestra di manovra dell'arbitro (`ManeuverWindow`: dalla
+ * 0.7.3 aperta a 20 s dalla manovra, entro 60/300/800 m, fino al passaggio della manovra più 3 s,
+ * manovre vicine fuse; primi 10 s dopo avvio e ricalcolo, ricalcolo in corso; è quella
  * dell'ultima decisione, cioè del giro prima) e la manovra in arrivo del pilota ([update] `soon`:
- * 40 s o 450/1000/100 m, avvio e ricalcolo), che contiene la finestra e la anticipa di circa 15 s.
- * Così il fotogramma pieno è già pronto quando la finestra si apre (la lente riaperta lì non
- * mostra prima la piccola) e il rilascio della finestra per un contenuto in coda non stringe la
- * mappa vicino alla svolta (review di `e1b17576`, punti 1 e 5):
+ * la finestra si apre entro 3 s, avvio e ricalcolo; fino alla 0.7.2 40 s o 450 m, che in città con
+ * manovre ogni 150-350 m tenevano la mappa sempre piena). Così il fotogramma pieno è già pronto
+ * quando la finestra si apre (la lente riaperta lì non mostra prima la piccola) e il rilascio della
+ * finestra per un contenuto in coda non stringe la mappa vicino alla svolta (review di `e1b17576`,
+ * punti 1 e 5). GlassesLink la usa con [Config.shrinkAfterMs] di 1 s:
  *  - uno dei due: piena SUBITO (la svolta non aspetta);
  *  - finestra chiusa: piccola solo dopo [Config.shrinkAfterMs] di finestra chiusa di fila E almeno
  *    [Config.minFullMs] di mappa piena, così una finestra che si apre e si chiude per un secondo

@@ -297,4 +297,37 @@ class LayeredLensArbiterTest {
         assertTrue(inWindow.maneuverWindow)
         assertEquals(ask, a.decide(LensArbiterInput(t0, null, urgent = ask)).card)
     }
+
+    // ── sezione 10: finestra per manovra, lente fra due manovre vicine ──
+
+    @Test fun maneuversOnly_shortGapKeepsTheLens_longGapClosesIt() {
+        val a = LayeredLensArbiter()
+        val base = far(LensNavMode.MANEUVERS_ONLY)
+        // Manovra 3 vicina: finestra aperta
+        assertEquals(LensLayer.MANEUVER, a.decide(input(nav = base.copy(distanceToStepM = 150, timeToStepS = 18, maneuverKey = "passo:3"))).layer)
+        // Passata: la 4 a 39 s (dopo i 3 s): intervallo corto, la lente resta con la mappa (livello 6)
+        a.decide(input(now = t0 + 1_000, nav = base.copy(distanceToStepM = 340, timeToStepS = 41, maneuverKey = "passo:4")))
+        val gap = a.decide(input(now = t0 + 4_000, nav = base.copy(distanceToStepM = 320, timeToStepS = 39, maneuverKey = "passo:4")))
+        assertFalse(gap.maneuverWindow)
+        assertEquals(LensLayer.NAV, gap.layer)
+        assertEquals(full, gap.card)
+        // Manovra 4 poi la 5 lontana (70 s): lente spenta fra le due
+        assertTrue(a.decide(input(now = t0 + 30_000, nav = base.copy(distanceToStepM = 120, timeToStepS = 14, maneuverKey = "passo:4"))).maneuverWindow)
+        a.decide(input(now = t0 + 45_000, nav = base.copy(distanceToStepM = 600, timeToStepS = 72, maneuverKey = "passo:5")))
+        val off = a.decide(input(now = t0 + 48_000, nav = base.copy(distanceToStepM = 580, timeToStepS = 69, maneuverKey = "passo:5")))
+        assertEquals(LensLayer.NONE, off.layer)
+        assertNull(off.card)
+        // 24 s dalla manovra: lente riaperta in anticipo, prima della finestra
+        val early = a.decide(input(now = t0 + 93_000, nav = base.copy(distanceToStepM = 200, timeToStepS = 24, maneuverKey = "passo:5")))
+        assertFalse(early.maneuverWindow)
+        assertEquals(LensLayer.NAV, early.layer)
+    }
+
+    @Test fun windowStaysOpenForTheSameManeuver() {
+        val a = LayeredLensArbiter()
+        val nav = near().copy(maneuverKey = "passo:2")
+        assertTrue(a.decide(input(nav = nav)).maneuverWindow)
+        // Fermi in coda: il tempo stimato cresce, la finestra resta per la stessa manovra
+        for (i in 1..30) assertTrue(a.decide(input(now = t0 + i * 1_000L, nav = nav.copy(timeToStepS = 60))).maneuverWindow)
+    }
 }

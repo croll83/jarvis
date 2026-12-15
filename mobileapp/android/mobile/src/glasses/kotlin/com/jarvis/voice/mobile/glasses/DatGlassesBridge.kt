@@ -172,11 +172,18 @@ object DatGlassesBridge : GlassesBridge {
      */
     fun onNavigationEnded(context: Context) {
         if (!GlassesLink.attached.value) return
-        if (fgsType and ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION == 0) return
-        if (PhoneGeo.wanted(context)) return
+        if (!locationDowngradeWanted(context)) return
         Log.i(TAG, "navigazione finita: servizio riarmato senza il tipo location")
         JarvisForegroundService.rearm(context)
     }
+
+    /**
+     * Tipo location preso solo per la navigazione, che è finita, con "Posizione del telefono per
+     * Jarvis" spenta: il riarmo lo toglie (0.7.3: prima `rearm` con il microfono già preso non
+     * faceva niente e il tipo restava).
+     */
+    override fun locationDowngradeWanted(context: Context): Boolean =
+        fgsType and ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION != 0 && !PhoneGeo.wanted(context) && !navLocationWanted(context)
 
     override fun locationUpgradeWanted(context: Context): Boolean =
         PhoneGeo.fgsUpgradeWanted(context) || (navLocationWanted(context) && !PhoneGeo.fgsHasLocation)

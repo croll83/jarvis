@@ -24,7 +24,8 @@ package com.jarvis.voice.glasses
  *    aperta (P1: passi 15, 16 e arrivo tutti sotto i 300 m, la finestra non si è mai chiusa), oppure
  *    alla riapertura della finestra dopo almeno [REARM_CLOSED_MS] chiusa sullo stesso passo (una
  *    finestra che oscilla non la riporta, un tratto lungo sì).
- * 6. Arrivo: via nascosta e contesa, riapertura senza attesa ("Sei arrivato" dura 8 s).
+ * 6. Arrivo: via nascosta e contesa, riapertura senza attesa ("Sei arrivato" dura 8 s), una volta
+ *    sola: una chiusura di chi indossa dopo la comparsa (medio, "Chiudi") vale fino alla fine.
  *
  * "Riprendi lente" ([onResumeRequested]) toglie contesa e nascosta e riapre appena non c'è un blocco
  * (con `force` anche durante il blocco "Hey Meta", per [FORCE_MS]: una caduta dentro quel tempo,
@@ -157,11 +158,14 @@ class DefaultNavLensRecovery : NavLensRecovery {
         if (!open && windowOpen) windowClosedAt = nowMs
         windowOpen = open
         if (arrived) {
-            val first = !arrivedSeen
+            // "Sei arrivato" una volta, anche nascosta o contesa; poi vale la scelta di chi indossa:
+            // un medio (o "Chiudi") dopo la comparsa la nasconde davvero (P1 bis del 15/12: prima la
+            // mappa tornava a ogni giro, "arrivo: la mappa nascosta torna" in ciclo)
+            if (arrivedSeen) return false
             arrivedSeen = true
             contestedUntil = null
             strikes = 0
-            if (first) resumeNow = true
+            resumeNow = true
             return unhide()
         }
         arrivedSeen = false

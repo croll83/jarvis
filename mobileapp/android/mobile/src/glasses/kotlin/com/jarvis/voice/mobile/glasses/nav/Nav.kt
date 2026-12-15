@@ -27,5 +27,17 @@ object Nav {
             renderer ?: NavMapRenderer(app(context), tiles(context)).also { renderer = it }
         }
 
+    @Volatile private var previewRenderer: NavFrameSource? = null
+
+    /**
+     * Disegno per l'anteprima della schermata Navigazione col servizio spento: un'istanza sua,
+     * così zoom, direzione e previsione del pilota della lente non si mescolano con quelli
+     * dell'anteprima (0.7.3). Stessi tile.
+     */
+    fun previewRenderer(context: Context): NavFrameSource =
+        previewRenderer ?: synchronized(this) {
+            previewRenderer ?: NavMapRenderer(app(context), tiles(context)).also { previewRenderer = it }
+        }
+
     private fun app(context: Context): Application = context.applicationContext as Application
 }

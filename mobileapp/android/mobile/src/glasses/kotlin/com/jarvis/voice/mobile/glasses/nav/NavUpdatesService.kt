@@ -39,7 +39,8 @@ class NavUpdatesService : Service() {
         val t = HandlerThread("JarvisNavUpdates", Process.THREAD_PRIORITY_DEFAULT).also { it.start() }
         thread = t
         messenger = Messenger(Incoming(t.looper))
-        NavLog.i(TAG, "servizio degli aggiornamenti legato dal Navigation SDK")
+        val n = instances.incrementAndGet()
+        NavLog.i(TAG, "servizio degli aggiornamenti legato dal Navigation SDK" + if (n > 1) " ($n istanze vive)" else "")
     }
 
     override fun onBind(intent: Intent?): IBinder? = messenger?.binder
@@ -48,6 +49,7 @@ class NavUpdatesService : Service() {
         thread?.quitSafely()
         thread = null
         messenger = null
+        instances.decrementAndGet()
         NavLog.i(TAG, "servizio degli aggiornamenti slegato")
         super.onDestroy()
     }
@@ -74,6 +76,11 @@ class NavUpdatesService : Service() {
          */
         @Volatile
         var sink: ((NavInfoSnapshot) -> Unit)? = null
+
+        private val instances = java.util.concurrent.atomic.AtomicInteger()
+
+        /** Istanze del servizio vive adesso (0 o 1; di più = legami non sciolti), per il log. */
+        val alive: Int get() = instances.get()
 
         /** Passi successivi chiesti all'SDK (`numNextStepsToPreview`): la banda usa il primo. */
         const val NEXT_STEPS = 2

@@ -71,4 +71,14 @@ interface NavEngine {
      * mentre riapre e dalla prima comparsa di "Sei arrivato". Da qualsiasi thread.
      */
     fun extendArrival(untilMs: Long) {}
+
+    /**
+     * Numero della navigazione in corso o dell'ultima: cresce a ogni [start] e [startSimulated],
+     * anche quando si passa da una guida (o da un arrivo o da un errore) al calcolo senza Idle
+     * (0.7.3). Chi legge [state] riconosce così la navigazione nuova.
+     */
+    val navId: StateFlow<Long>
+
+    /** Contatori per il log della navigazione (ascoltatori, servizio, timer): vedi [NavEngineCore.debugCounters]. */
+    fun debugCounters(): String = ""
 }

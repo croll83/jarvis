@@ -19,6 +19,13 @@ interface NavPainter<I> {
     fun clear(color: Int)
     fun save()
     fun restore()
+
+    /**
+     * Toglie tutti i [save] ancora aperti (ritagli e trasformazioni compresi). Il compositore lo
+     * chiama se un disegno si interrompe a metà con un'eccezione: senza, il ritaglio restava sul
+     * Canvas riusato e i fotogrammi dopo si pulivano solo dentro di lui (0.7.3).
+     */
+    fun restoreAll() {}
     fun translate(dx: Float, dy: Float)
     fun rotate(degrees: Float)
     fun scale(s: Float)

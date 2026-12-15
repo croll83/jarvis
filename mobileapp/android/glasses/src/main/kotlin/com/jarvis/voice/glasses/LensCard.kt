@@ -271,7 +271,7 @@ object LensStatus {
     /** Testo della live sotto la banda della navigazione ([LensCard.Kind.NAV_STRIP]): circa due righe. */
     const val NAV_STRIP_BODY_CHARS = 100
 
-    /** Tasto della mappa piena: nasconde la lente fino alla prossima finestra di manovra. */
+    /** Tasto della mappa piena fino alla 0.7.2 (tolto nella 0.7.3: la mappa si chiude col medio). */
     const val NAV_HIDE = "Nascondi"
 
     /**

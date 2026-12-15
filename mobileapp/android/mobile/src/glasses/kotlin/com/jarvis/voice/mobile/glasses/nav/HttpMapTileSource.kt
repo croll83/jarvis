@@ -109,13 +109,14 @@ class HttpMapTileSource(private val app: Application) : MapTileSource {
 
     override fun requestAttribution(zoom: Int, north: Double, south: Double, east: Double, west: Double) {
         if (!attributionBusy.compareAndSet(false, true)) return
+        val gen = generation.get()
         try {
             executor.execute {
                 try {
                     val s = client.session() ?: return@execute
-                    client.viewport(s.token, zoom, north, south, east, west)?.let { attributionText = it }
+                    client.viewport(s.token, zoom, north, south, east, west)?.let { if (gen == generation.get()) attributionText = it }
                 } finally {
-                    attributionBusy.set(false)
+                    if (gen == generation.get()) attributionBusy.set(false)
                 }
             }
         } catch (e: java.util.concurrent.RejectedExecutionException) {
@@ -134,7 +135,12 @@ class HttpMapTileSource(private val app: Application) : MapTileSource {
 
     override fun clear() {
         generation.incrementAndGet()
+        // La richiesta dell'attribuzione in coda sparisce con la coda senza passare dal suo finally:
+        // senza questo restava "occupata" per tutto il processo e il testo della navigazione prima
+        // non si aggiornava più (0.7.3)
         executor.queue.clear()
+        attributionBusy.set(false)
+        attributionText = ""
         inFlight.clear()
         failedUntil.clear()
         decoded.evictAll()

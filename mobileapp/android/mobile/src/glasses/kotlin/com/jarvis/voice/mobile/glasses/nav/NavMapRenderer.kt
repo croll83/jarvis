@@ -172,6 +172,10 @@ class NavMapRenderer(
         tiles.clear()
     }
 
+    @Synchronized
+    override fun debugCounters(): String =
+        "bitmap=${buffers.values.sumOf { a -> a.count { it != null } }} modi=${buffers.size} fotogrammi=$seq"
+
     private fun bitmap(mode: NavFrameMode, i: Int, scale: Float): Bitmap {
         val arr = buffers.getOrPut(mode) { arrayOfNulls(NavFrameSource.BUFFERS) }
         val cv = canvases.getOrPut(mode) { arrayOfNulls(NavFrameSource.BUFFERS) }

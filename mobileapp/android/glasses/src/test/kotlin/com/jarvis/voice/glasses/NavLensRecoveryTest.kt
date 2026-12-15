@@ -266,6 +266,49 @@ class NavLensRecoveryTest {
         assertEquals(NavRecoveryAction.Reopen, r.next(input(t0 + 2_000, window = true, key = NAV_ARRIVED, arrived = true)))
     }
 
+    /**
+     * P1 bis del 15/12, 03:32:05-11: "Sei arrivato" sulla lente, poi cinque gesti di chiusura e ogni
+     * volta "arrivo: la mappa nascosta torna". Dalla 0.7.3 l'arrivo si mostra una volta, poi una
+     * chiusura di chi indossa (medio) o "Chiudi" valgono fino alla fine.
+     */
+    @Test fun arrival_showsOnce_thenWearerCloseIsRespected() {
+        val r = DefaultNavLensRecovery()
+        r.onManeuver(t0, "passo:17", true)
+        r.onLensLost(t0 + 1_000, LensLossCause.WEARER)   // chiusa prima dell'arrivo
+        assertTrue(r.hidden)
+        // Arrivo: torna una volta, subito
+        assertTrue(r.onManeuver(t0 + 5_000, NAV_ARRIVED, true, arrived = true))
+        assertEquals(NavRecoveryAction.Reopen, r.next(input(t0 + 5_000, window = true, key = NAV_ARRIVED, arrived = true)))
+        r.onLensShown(t0 + 5_500)
+        // Medio dopo la comparsa: nascosta, e resta nascosta a ogni giro dell'arrivo
+        r.onLensLost(t0 + 7_000, LensLossCause.WEARER)
+        for (i in 0..20) {
+            val now = t0 + 7_000 + i * 500L
+            assertFalse("giro $i", r.onManeuver(now, NAV_ARRIVED, true, arrived = true))
+            assertTrue("giro $i", r.hidden)
+            assertEquals(NavRecoveryAction.HiddenUntilWindow, r.next(input(now, wanted = false, window = true, key = NAV_ARRIVED, arrived = true)))
+        }
+        // Anche "Chiudi" dal telefono
+        val r2 = DefaultNavLensRecovery()
+        assertFalse(r2.onManeuver(t0, NAV_ARRIVED, true, arrived = true))
+        r2.onHideRequested(t0 + 2_000)
+        for (i in 0..10) assertFalse(r2.onManeuver(t0 + 2_000 + i * 500L, NAV_ARRIVED, true, arrived = true))
+        assertTrue(r2.hidden)
+        // "Riprendi lente" o "Hey Meta" la riportano
+        r2.onResumeRequested(t0 + 9_000, force = true)
+        assertFalse(r2.hidden)
+    }
+
+    @Test fun arrival_ofNextNavigation_showsAgainAfterReset() {
+        val r = DefaultNavLensRecovery()
+        r.onManeuver(t0, NAV_ARRIVED, true, arrived = true)
+        r.onHideRequested(t0 + 1_000)
+        r.reset()
+        r.onManeuver(t0 + 60_000, "passo:2", true)
+        r.onHideRequested(t0 + 61_000)
+        assertTrue(r.onManeuver(t0 + 90_000, NAV_ARRIVED, true, arrived = true))
+    }
+
     @Test fun reroute_isANewManeuver() {
         val r = DefaultNavLensRecovery()
         r.onManeuver(t0, "passo:3", true)

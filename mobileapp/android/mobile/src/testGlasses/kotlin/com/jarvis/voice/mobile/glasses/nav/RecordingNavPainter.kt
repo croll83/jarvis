@@ -65,6 +65,13 @@ class RecordingNavPainter(override val width: Int, override val height: Int) : N
         if (perspectiveDepth > depth) perspectiveDepth = Int.MAX_VALUE
     }
 
+    /** [save] aperti adesso: 0 a fine disegno. */
+    val saveDepth: Int get() = depth
+
+    override fun restoreAll() {
+        while (depth > 0) restore()
+    }
+
     override fun translate(dx: Float, dy: Float) {
         tx += dx
         ty += dy

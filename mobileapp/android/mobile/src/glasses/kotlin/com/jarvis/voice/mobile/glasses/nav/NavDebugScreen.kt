@@ -177,7 +177,6 @@ fun NavDebugScreen(onClose: () -> Unit) {
     var frameInfo by remember { mutableStateOf("") }
     var favCoords by remember { mutableStateOf("") }
     var originName by remember { mutableStateOf<String?>(null) }
-    var hideButton by remember { mutableStateOf(GlassesLink.navLensButton) }
     var view3d by remember { mutableStateOf(prefs.view3d) }
     var roadGain by remember { mutableStateOf(prefs.roadGain) }
     var linkBoost by remember { mutableStateOf(prefs.linkBoost) }
@@ -213,9 +212,10 @@ fun NavDebugScreen(onClose: () -> Unit) {
     }
 
     // Anteprima: stesso disegno della lente (Nav.renderer), solo a richiesta e sempre in copia
+    // Contatore e non interruttore: una seconda schermata che si chiude non spegne l'anteprima della prima
     DisposableEffect(preview) {
-        GlassesLink.navPreviewWanted = preview
-        onDispose { GlassesLink.navPreviewWanted = false }
+        if (preview) GlassesLink.navPreviewAcquire()
+        onDispose { if (preview) GlassesLink.navPreviewRelease() }
     }
     LaunchedEffect(preview, attached) {
         // Servizio acceso: l'anteprima la dà il pilota della lente (sotto), qui niente disegno
@@ -223,7 +223,8 @@ fun NavDebugScreen(onClose: () -> Unit) {
             frame = null
             return@LaunchedEffect
         }
-        val renderer = Nav.renderer(ctx)
+        // Disegno suo, non quello del pilota della lente: zoom, direzione e previsione non si mescolano
+        val renderer = Nav.previewRenderer(ctx)
         while (true) {
             // Disegno (decodifica dei tile compresa) fuori dal thread principale; copia sotto il
             // lock del renderer, così un pilota della lente partito nel frattempo non la sporca
@@ -455,9 +456,7 @@ fun NavDebugScreen(onClose: () -> Unit) {
         Radio(lensMode == LensNavMode.MANEUVERS_ONLY, "Solo vicino alle manovre") {
             lensMode = LensNavMode.MANEUVERS_ONLY; prefs.lensMode = LensNavMode.MANEUVERS_ONLY
         }
-        Toggle("Tasto \"Nascondi\" sotto la mappa", "Con i comandi degli occhiali lo preme il pinch. Spento = sola immagine toccabile (prova della flexBox).", hideButton) {
-            hideButton = it; GlassesLink.navLensButton = it
-        }
+        Hint("La mappa si chiude col medio della Neural Band e torna alla manovra dopo; il pinch dell'indice sulla mappa non fa niente.")
         Toggle("Mappa piccola nei tratti dritti", "Come la mappa di Meta: piccola (alta metà) lontano dalle manovre, piena vicino alla svolta. Spenta = sempre piena.", smallBand) {
             smallBand = it; prefs.smallBand = it
         }
