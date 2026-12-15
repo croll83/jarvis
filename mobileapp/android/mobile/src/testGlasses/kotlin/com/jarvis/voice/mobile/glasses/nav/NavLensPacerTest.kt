@@ -203,4 +203,116 @@ class NavLensPacerTest {
         assertEquals(p.latencyMs(), p.leadMs(nearManeuver = true))
         assertEquals(p.leadMs(), p.leadMs(nearManeuver = false))
     }
+
+    // --- Mappa piccola nei tratti dritti (15/12): misure separate dalla piena ---
+
+    @Test fun small_ownSamples_fasterCadenceOnSlowLink() {
+        // Collegamento lento: piena 4 s (P1), piccola 2,4-2,5 s (ipotesi: meno KiB, stessa parte fissa)
+        val p = NavLensPacer()
+        p.compact = false
+        var end = p.sends(4_059, 4_709, 4_311)
+        p.compact = true
+        end = p.sends(2_400, 2_500, 2_450, start = end)
+        val small = p.intervalMs()
+        p.compact = false
+        val full = p.intervalMs()
+        assertEquals((2_450 * 1.25).toLong(), small)
+        assertEquals((4_311 * 1.25).toLong(), full)
+        assertTrue(small < full)
+        assertTrue(end > t0)
+    }
+
+    @Test fun small_withoutSamples_usesFullMedian() {
+        val p = NavLensPacer()
+        p.sends(1_100, 1_100, 1_100)
+        p.compact = true
+        assertEquals(0, p.samplesOf(true))
+        assertEquals(1_100L, p.p50())
+        assertEquals(1_100L, p.latencyMs())
+    }
+
+    @Test fun full_withoutSamples_usesSmallMedianScaled() {
+        // Dopo un lungo rettilineo misurato solo con la piccola: la piena stimata 1,5 volte più lenta
+        val p = NavLensPacer()
+        p.compact = true
+        p.sends(600, 600, 600)
+        p.compact = false
+        assertEquals(900L, p.p50())
+        assertEquals(900L, p.latencyMs())
+        assertEquals(1_125L, p.intervalMs())
+    }
+
+    @Test fun light_perSize_smallStays3dWhileFullIs2d() {
+        // Mediana della piena oltre 1,2 s: piena in 2D; la piccola sotto 0,8 s resta in 3D
+        val p = NavLensPacer()
+        p.compact = false
+        var end = p.sends(1_400, 1_400, 1_400)
+        assertTrue(p.light)
+        p.compact = true
+        // Prima di misurarla vale la stima della piena: prudente, leggera
+        assertTrue(p.light)
+        end = p.sends(700, 700, 700, start = end)
+        assertFalse(p.light)
+        p.compact = false
+        assertTrue(p.light)
+        assertTrue(end > t0)
+    }
+
+    @Test fun full_withoutSamples_lightFromSmallEstimate() {
+        // Piccola a 0,9 s: la piena stimata 1,35 s, sopra 1,2 s, quindi leggera finché non si misura
+        val p = NavLensPacer()
+        p.compact = true
+        p.sends(900, 900, 900)
+        assertFalse(p.light)
+        p.compact = false
+        assertTrue(p.light)
+    }
+
+    @Test fun reduced_perSize_butTimeoutsAreShared() {
+        val p = NavLensPacer()
+        p.compact = false
+        p.sends(2_000, 2_000, 2_000)
+        assertTrue(p.reduced)
+        p.compact = true
+        assertFalse(p.reduced)
+        // Due timeout di fila (della piena): il collegamento è in crisi, ridotta anche la piccola senza misure
+        p.onSend(t0 + 20_000, 5_000, ok = false, small = false)
+        p.onSend(t0 + 28_000, 5_000, ok = false, small = false)
+        assertTrue(p.reduced)
+        assertTrue(p.reducedOf(false))
+        assertFalse(p.reducedOf(true))
+        // La pausa dopo un timeout vale per tutte e due
+        assertEquals(t0 + 28_000 + 5_000 + 3_000, p.nextSendAt())
+    }
+
+    @Test fun onSend_countsForTheSizeSent_notTheCurrentOne() {
+        // Il pilota passa a piena mentre una piccola è in volo: la misura va alla piccola
+        val p = NavLensPacer()
+        p.compact = false
+        p.onSend(t0, 500, ok = true, small = true)
+        assertEquals(1, p.samplesOf(true))
+        assertEquals(0, p.samplesOf(false))
+    }
+
+    @Test fun reset_forgetsBothSizes() {
+        val p = NavLensPacer()
+        p.compact = true
+        p.sends(3_000, 3_000, 3_000)
+        p.compact = false
+        p.sends(3_000, 3_000, 3_000, start = p.nextSendAt())
+        p.reset()
+        assertFalse(p.compact)
+        assertEquals(null, p.p50(true))
+        assertEquals(null, p.p50(false))
+        assertFalse(p.reducedOf(true))
+        assertFalse(p.reducedOf(false))
+    }
+
+    @Test fun linkSlow_bothSizesLight() {
+        val p = NavLensPacer()
+        p.onLinkChanged(false)
+        assertTrue(p.light)
+        p.compact = true
+        assertTrue(p.light)
+    }
 }

@@ -11,13 +11,29 @@ import android.graphics.Bitmap
 /**
  * Composizione: [FULL] = mappa a tutto schermo 600x600; [FULL_BUTTON] = la stessa alta 520 per
  * lasciare sotto il tasto "Nascondi" (DESIGN 1.4: "600x520 con un pulsante sotto"), così la
- * colonna immagine più tasto sta nei 600 px della lente senza scorrere; [STRIP] = banda in alto
- * 600x150.
+ * colonna immagine più tasto sta nei 600 px della lente senza scorrere; [BAND] = mappa piccola dei
+ * tratti dritti 600x300 (decisione di Marco del 15/12, come la mappa nativa di Meta: la stessa
+ * banda in alto, una striscia bassa di mappa e una riga con logo, attribuzione e arrivo; sotto,
+ * se c'è, il tasto); [STRIP] = banda in alto 600x150 (sopra la live).
  */
 enum class NavFrameMode(val width: Int, val height: Int) {
     FULL(600, 600),
     FULL_BUTTON(600, 520),
+    BAND(600, 300),
     STRIP(600, 150),
+    ;
+
+    companion object {
+        /**
+         * Una bitmap di [width] x [height] (anche ridotta) è la mappa piccola? Dal rapporto dei lati:
+         * la card della lente porta solo la bitmap, non il modo.
+         */
+        fun isBandSize(width: Int, height: Int): Boolean {
+            if (width <= 0) return false
+            val r = height.toFloat() / width
+            return r > 0.375f && r < 0.68f
+        }
+    }
 }
 
 /**
@@ -54,7 +70,8 @@ data class NavFrameInfo(
  * Come disegnare un fotogramma (DESIGN-navigazione.md, sezione 9).
  *  - [leadMs]: ritardo da compensare, si disegna per `nowMs + leadMs` ([NavPredict]);
  *  - [style]: vista 3D e guadagno dei tile ([NavMapStyle]);
- *  - [scale]: bitmap più piccola (es. 0,8 = 480x416 per FULL_BUTTON) col collegamento lento.
+ *  - [scale]: bitmap più piccola (es. 0,8 = 480x416 per FULL_BUTTON, 480x240 per BAND) col
+ *    collegamento lento.
  */
 data class NavRenderOptions(
     val leadMs: Long = 0L,

@@ -18,6 +18,11 @@ import kotlin.math.min
  *   536-600  banda in basso: "Google Maps", arrivo e km, attribuzione, sempre dritti
  * FULL_BUTTON 600x520: come FULL con la mappa più bassa di 80 px, per il tasto "Nascondi" sotto
  *   l'immagine (la colonna resta nei 600 px della lente); posizione fissa 116 px sopra la banda.
+ * BAND 600x300: la mappa piccola dei tratti dritti (decisione di Marco del 15/12, come la mappa
+ *   nativa di Meta): la stessa banda in alto 0-150 (non si sposta quando la mappa si allarga),
+ *   mappa 150-264 (3D con la sua proiezione, [GroundProjection.forBand]), riga in basso 264-300 con
+ *   "Google Maps", attribuzione e arrivo. Niente corsie (coprirebbero metà della striscia: tornano
+ *   con la mappa piena vicino alla manovra).
  * STRIP 600x150: solo la banda in alto (sopra la live).
  *
  * Il nero è trasparente sul display additivo: fondo nero pieno, bande nere opache sopra la mappa.
@@ -138,13 +143,15 @@ class NavMapComposer<I>(
         val moving = (speed ?: 0f) > MOVING_MPS
         var map: MapResult? = null
         if (mode != NavFrameMode.STRIP) {
-            val lanes = g.step?.lanes.orEmpty()
+            val small = mode == NavFrameMode.BAND
+            val lanes = if (small) emptyList() else g.step?.lanes.orEmpty()
             val mapTop = if (lanes.isNotEmpty()) LANES_BOTTOM else BAND_H
             val bottom = mapBottom(mode)
-            map = drawMap(p, g, fix, speed, weak, nowMs, mapTop, bottom, style)
+            map = drawMap(p, g, fix, speed, weak, nowMs, mapTop, bottom, style, small)
             if (map == null) key.append("|nomap")
             if (lanes.isNotEmpty()) drawLanes(p, lanes, key)
-            drawBottomBand(p, g, attribution, key, bottom, mode.height.toFloat())
+            if (small) drawBottomLine(p, g, attribution, key, bottom, mode.height.toFloat())
+            else drawBottomBand(p, g, attribution, key, bottom, mode.height.toFloat())
         }
         drawTopBand(p, g, weak, key)
         return NavComposition(
@@ -163,7 +170,7 @@ class NavMapComposer<I>(
 
     private fun drawMap(
         p: NavPainter<I>, g: NavState.Guiding, fix: NavFix?, speed: Float?, weak: Boolean,
-        nowMs: Long, top: Float, bottom: Float, style: NavMapStyle,
+        nowMs: Long, top: Float, bottom: Float, style: NavMapStyle, small: Boolean = false,
     ): MapResult? {
         val route = g.route
         val remaining = route?.remaining.orEmpty()
@@ -186,8 +193,13 @@ class NavMapComposer<I>(
         val scale = level.scale.toFloat()
         val c = TileMath.world(here)
         // 3D: proiezione sull'area intera della mappa (le corsie la coprono in alto senza spostarla)
-        val proj = if (style.view3d) GroundProjection.forMap(BAND_H, bottom, W.toFloat()) else null
-        val anchorY = proj?.anchorY ?: (bottom - (MAP_BOTTOM - ANCHOR_Y))
+        // Mappa piccola: proiezione sua (la striscia è bassa) e in 2D posizione in basso nella striscia
+        val proj = when {
+            !style.view3d -> null
+            small -> GroundProjection.forBand(BAND_H, bottom, W.toFloat())
+            else -> GroundProjection.forMap(BAND_H, bottom, W.toFloat())
+        }
+        val anchorY = proj?.anchorY ?: if (small) BAND_H + BAND_ANCHOR_2D * (bottom - BAND_H) else bottom - (MAP_BOTTOM - ANCHOR_Y)
         val anchor = PxPoint(ANCHOR_X.toDouble(), anchorY.toDouble())
         val rot = -bearing
         val pxPerWorld = worldPx * level.scale
@@ -263,7 +275,7 @@ class NavMapComposer<I>(
             // Cielo nero fino ai tile più lontani, poi sfumato: il lontano rumoroso sparisce, il bordo
             // dei tile non si vede e il JPEG pesa meno
             val farY = proj.screenY(farGy)
-            val fadeEnd = BAND_H + GroundProjection.FADE_END * (bottom - BAND_H)
+            val fadeEnd = BAND_H + (if (small) GroundProjection.BAND_FADE_END else GroundProjection.FADE_END) * (bottom - BAND_H)
             if (farY > top) p.rect(0f, top, W.toFloat(), farY, BLACK)
             if (fadeEnd > maxOf(top, farY)) p.verticalGradient(0f, maxOf(top, farY), W.toFloat(), fadeEnd, BLACK, TRANSPARENT)
         }
@@ -584,6 +596,28 @@ class NavMapComposer<I>(
         key.append('|').append(arrival).append('|').append(attr)
     }
 
+    /**
+     * Riga in basso della mappa piccola ([NavFrameMode.BAND]): "Google Maps" a sinistra, arrivo a
+     * destra (senza "arrivo", l'ora basta), in mezzo l'attribuzione chiara a 20 px (policy di Map
+     * Tiles), tagliata solo se non ci sta.
+     */
+    private fun drawBottomLine(
+        p: NavPainter<I>, g: NavState.Guiding, attribution: String, key: StringBuilder, top: Float, height: Float,
+    ) {
+        p.rect(0f, top, W.toFloat(), height, BLACK)
+        val y = top + BOTTOM_LINE_BASELINE
+        p.text(LOGO, 12f, y, LOGO_LINE_PX, WHITE, true, NavTextAlign.LEFT)
+        val logoW = p.textWidth(LOGO, LOGO_LINE_PX, true)
+        val arrival = NavMapText.arrivalLine(g.etaEpochMs, g.remainingTimeS, g.remainingDistanceM, zone).removePrefix(ARRIVAL_PREFIX)
+        val arrivalW = if (arrival.isNotEmpty()) p.textWidth(arrival, ARRIVAL_LINE_PX, true) else 0f
+        if (arrival.isNotEmpty()) p.text(arrival, W - 12f, y, ARRIVAL_LINE_PX, WHITE, true, NavTextAlign.RIGHT)
+        val attrX = 12f + logoW + LINE_GAP
+        val attrMax = W - 12f - arrivalW - (if (arrival.isNotEmpty()) LINE_GAP else 0f) - attrX
+        val attr = NavMapText.ellipsize(attribution.ifBlank { ATTRIBUTION_FALLBACK }, attrMax) { p.textWidth(it, ATTRIBUTION_PX, false) }
+        if (attr.isNotEmpty()) p.text(attr, attrX, y, ATTRIBUTION_PX, LIGHT, false, NavTextAlign.LEFT)
+        key.append('|').append(arrival).append('|').append(attr)
+    }
+
     // --- Fotogrammi di testo ------------------------------------------------------------------
 
     private fun textFrame(
@@ -591,7 +625,8 @@ class NavMapComposer<I>(
         key: StringBuilder, titleSize: Float = 44f, titleLines: Int = 3,
     ) {
         key.append("|t|").append(title).append('|').append(subtitle)
-        if (mode == NavFrameMode.STRIP) {
+        // La mappa piccola come la striscia: tutto nei primi 150 px
+        if (mode == NavFrameMode.STRIP || mode == NavFrameMode.BAND) {
             val x = if (glyph != null) 150f else 24f
             glyph?.let { drawGlyph(p, it, 14f, 15f, 120f) }
             val w = W - x - 12f
@@ -654,8 +689,19 @@ class NavMapComposer<I>(
         /** Livello massimo dei tile (figli per coprire un buco solo sotto questo). */
         const val MAX_TILE_Z = 21
 
+        /** Riga in basso della mappa piccola ([NavFrameMode.BAND]): logo, attribuzione, arrivo. */
+        const val BOTTOM_LINE_H = 36f
+        const val BOTTOM_LINE_BASELINE = 26f
+        const val LOGO_LINE_PX = 20f
+        const val ARRIVAL_LINE_PX = 22f
+        const val LINE_GAP = 14f
+        const val ARRIVAL_PREFIX = "arrivo "
+        /** Mappa piccola in 2D: posizione a questa frazione della striscia. */
+        const val BAND_ANCHOR_2D = 0.74f
+
         /** Fine della mappa (inizio della banda in basso) per [mode]. */
-        fun mapBottom(mode: NavFrameMode): Float = mode.height - BOTTOM_BAND_H
+        fun mapBottom(mode: NavFrameMode): Float =
+            if (mode == NavFrameMode.BAND) mode.height - BOTTOM_LINE_H else mode.height - BOTTOM_BAND_H
         const val ANCHOR_X = 300f
         /** Posizione fissa al 70% dell'altezza (DESIGN 1.3). */
         const val ANCHOR_Y = 420f

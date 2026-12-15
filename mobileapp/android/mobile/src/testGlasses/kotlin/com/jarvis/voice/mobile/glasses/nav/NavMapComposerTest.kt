@@ -351,4 +351,106 @@ class NavMapComposerTest {
         assertTrue(highway < 255f)
         assertTrue(local >= 120f)
     }
+
+    // --- Mappa piccola nei tratti dritti (15/12) ---
+
+    @Test
+    fun banda_600x300_bandaInAltoMappaERigaInBasso() {
+        val s = scene("25")
+        assertEquals(NavFrameMode.BAND, s.mode)
+        val (p, c) = render(s)
+        assertNotNull(c.view)
+        assertEquals(0, c.tilesMissing)
+        val bottom = NavMapComposer.mapBottom(NavFrameMode.BAND)
+        assertEquals(264f, bottom, 0.01f)
+        // 3D con la proiezione della striscia
+        assertTrue(p.ops.any { it is RecordingNavPainter.Concat })
+        assertTrue(p.lines(NavMapComposer.ROUTE).isNotEmpty())
+        val proj = GroundProjection.forBand(NavMapComposer.BAND_H, bottom, NavMapComposer.W.toFloat())
+        val marker = p.ops.filterIsInstance<RecordingNavPainter.Polygon>().last { it.xs.size == 4 && it.xs[0] == NavMapComposer.ANCHOR_X }
+        assertEquals(proj.anchorY, marker.ys.maxOrNull()!! - 13f * NavMapComposer.FLAT_ARROW, 1f)
+        // Freccia della posizione tutta nella striscia, sopra la riga in basso
+        assertTrue(marker.ys.all { it > NavMapComposer.BAND_H && it < bottom })
+        // Orizzonte sopra la striscia: il suolo arriva in cima (niente cielo nero), sfumatura corta
+        assertTrue(proj.horizonY < NavMapComposer.BAND_H)
+        val g = p.ops.filterIsInstance<RecordingNavPainter.Gradient>().single()
+        assertTrue(g.bottom <= NavMapComposer.BAND_H + 0.3f * (bottom - NavMapComposer.BAND_H))
+        // Testi: banda in alto, riga in basso con logo, attribuzione leggibile e arrivo
+        val texts = p.texts()
+        for (t in texts) assertTrue(t.text, t.y <= 300f)
+        assertTrue(texts.any { it.text == "1,2 km" })
+        assertTrue(texts.any { it.text == "Corso Magenta" })
+        val logo = texts.single { it.text == "Google Maps" }
+        val attr = texts.single { it.text == "Dati mappa ©2026 Google" }
+        val arrival = texts.single { it.text == "17:49 · 2,4 km" }
+        assertEquals(NavMapComposer.ATTRIBUTION_PX, attr.size, 0.01f)
+        assertEquals(NavMapComposer.LIGHT, attr.color)
+        for (t in listOf(logo, attr, arrival)) assertTrue(t.text, t.y > bottom && t.y < 300f)
+        assertTrue(attr.x > logo.x)
+        // Riga in basso opaca
+        assertTrue(p.ops.filterIsInstance<RecordingNavPainter.Rect>().any { it.top == bottom && it.bottom == 300f && it.color == NavMapComposer.BLACK })
+        assertTrue(c.textKey.startsWith("BAND"))
+    }
+
+    @Test
+    fun banda_stessaBandaInAltoDellaPiena() {
+        // Il cambio di misura non sposta freccia, distanza e via: cambia solo la mappa sotto
+        val band = scene("27")
+        val full = scene("17")
+        assertEquals(NavFrameMode.BAND, band.mode)
+        fun header(p: RecordingNavPainter) = p.texts().filter { it.y <= NavMapComposer.BAND_H }
+        val (pb, _) = render(band)
+        val (pf, _) = render(full)
+        assertEquals(header(pf), header(pb))
+        assertTrue(header(pb).any { it.text == "poi" })
+    }
+
+    @Test
+    fun banda_senzaCorsie() {
+        // Le corsie coprirebbero metà della striscia: tornano con la mappa piena vicino alla svolta
+        val (p, c) = render(scene("30"))
+        assertFalse(c.textKey, c.textKey.contains("|l"))
+        assertTrue(p.ops.filterIsInstance<RecordingNavPainter.Rect>().none { it.top == NavMapComposer.BAND_H && it.bottom == NavMapComposer.LANES_BOTTOM })
+        val (_, cf) = render(scene("30").copy(mode = NavFrameMode.FULL_BUTTON))
+        assertTrue(cf.textKey.contains("|l"))
+    }
+
+    @Test
+    fun banda_2d_posizioneNellaStriscia() {
+        val (p, c) = render(scene("32"))
+        assertNotNull(c.view)
+        assertTrue(p.ops.none { it is RecordingNavPainter.Concat })
+        val marker = p.ops.filterIsInstance<RecordingNavPainter.Polygon>().last { it.xs.size == 4 && it.xs[0] == NavMapComposer.ANCHOR_X }
+        assertTrue(marker.ys.all { it > NavMapComposer.BAND_H && it < NavMapComposer.mapBottom(NavFrameMode.BAND) })
+    }
+
+    @Test
+    fun banda_gpsDeboleEAttribuzioneLunga() {
+        val (p, c) = render(scene("31"), attribution = "Dati mappa ©2026 Google, Immagini ©2026 Airbus, Maxar Technologies")
+        assertTrue(c.textKey.contains("|s:GPS debole"))
+        val attr = p.texts().single { it.color == NavMapComposer.LIGHT && it.size == NavMapComposer.ATTRIBUTION_PX && it.y > 264f }
+        // Tagliata col puntino solo quanto serve: non sotto l'arrivo
+        assertTrue(attr.text.endsWith("…"))
+        val arrival = p.texts().single { it.text == "17:49 · 2,4 km" }
+        assertTrue(attr.x + attr.text.length * 0.55f * attr.size <= 600f - 12f - arrival.text.length * 0.55f * arrival.size)
+    }
+
+    @Test
+    fun banda_fotogrammiDiTesto_comeLaStriscia() {
+        val s = NavSampleScenes.Scene("x", NavState.Arrived("Castello Sforzesco", NavSampleScenes.NOW_MS), null, NavFrameMode.BAND)
+        val (p, _) = render(s)
+        assertTrue(p.texts().all { it.y <= NavMapComposer.BAND_H })
+        assertTrue(p.texts().any { it.text == "Sei arrivato" })
+    }
+
+    @Test
+    fun misuraDellaBitmap_riconosceLaMappaPiccola() {
+        assertTrue(NavFrameMode.isBandSize(600, 300))
+        assertTrue(NavFrameMode.isBandSize(480, 240))
+        assertFalse(NavFrameMode.isBandSize(600, 520))
+        assertFalse(NavFrameMode.isBandSize(480, 416))
+        assertFalse(NavFrameMode.isBandSize(600, 600))
+        assertFalse(NavFrameMode.isBandSize(600, 150))
+        assertFalse(NavFrameMode.isBandSize(0, 0))
+    }
 }

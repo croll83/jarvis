@@ -50,7 +50,8 @@ data class LensCard(
     /** Icona del contenuto, valore di [LensContent.ICONS]; vuoto = [icon]. */
     val iconKey: String = "",
     /**
-     * Fotogramma della navigazione, solo per [Kind.NAV] (600x600, a tutto schermo) e
+     * Fotogramma della navigazione, solo per [Kind.NAV] (600x600 o 600x520 col tasto; 600x300
+     * per la mappa piccola dei tratti dritti, in alto con il nero sotto) e
      * [Kind.NAV_STRIP] (600x150, banda in alto con sotto [body] e i pulsanti della live).
      * Bitmap OPACA (l'SDK DAT la manda in JPEG 85 se opaca, in PNG circa tre volte più pesante se
      * ha anche un solo pixel trasparente) e già della misura giusta: il renderer la passa al DAT
