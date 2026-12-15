@@ -2372,9 +2372,9 @@ object GlassesLink {
             return
         }
         // Anticipo: ritardo stimato dell'invio più metà del periodo (sezione 9), vicino alla manovra
-        // solo il ritardo; strade dalle preferenze; vista 3D se scelta, 2D solo come ultima risorsa
-        // con gli invii al timeout (dalla sezione 9.8 la 3D non pesa più della 2D); fotogramma
-        // ridotto solo in modalità ridotta
+        // solo il ritardo; strade dalle preferenze; vista 3D se scelta (dalla sezione 9.8 la 3D non
+        // pesa più della 2D: il ripiego sulla 2D di NavLensPacer è spento per difetto e scatta solo
+        // con Config.lightFallback); fotogramma ridotto solo in modalità ridotta
         val near = (st as? NavState.Guiding)?.distanceToStepM?.let { it <= NAV_LEAD_NEAR_M } == true
         // Una sola scelta della vista per piccola e piena (review di `e1b17576`, punto 4): leggera se
         // lo è una delle due, così all'apertura della finestra non cambiano insieme misura e vista,
