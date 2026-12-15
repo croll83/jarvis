@@ -400,6 +400,26 @@ class NavMapComposerTest {
     }
 
     @Test
+    fun vista3dLeggera_laManovraNonFinisceNelNero() {
+        // Review della 9.8: la piena porta la manovra a circa 0,8-1 d0 davanti (rotonda di
+        // Cadorna nelle scene 18, 19 e 22); lì la sfumatura deve lasciare almeno il 40% della
+        // luminosità, e a 0,6 d0 deve essere finita
+        val (p, _) = render(scene("18"))
+        val proj = GroundProjection.forMap(NavMapComposer.BAND_H, NavMapComposer.mapBottom(NavFrameMode.FULL_BUTTON), NavMapComposer.W.toFloat())
+        val fade = fadeGradients(p)
+        fun opacity(y: Float): Float {
+            if (y < fade.first().top) return 1f
+            val g = fade.firstOrNull { y >= it.top && y <= it.bottom } ?: return 0f
+            val t = (y - g.top) / (g.bottom - g.top)
+            return (alpha(g.topColor) * (1 - t) + alpha(g.bottomColor) * t) / 255f
+        }
+        assertTrue(opacity(proj.screenY(-1.0f * proj.d0)) <= 0.6f)
+        assertEquals(0f, opacity(proj.screenY(-0.6f * proj.d0)), 0.001f)
+        // Il nero pieno comincia oltre 1,2 d0
+        assertTrue(fade.first().top < proj.screenY(-1.2f * proj.d0))
+    }
+
+    @Test
     fun vista3dLeggera_percorsoEFrecciaSopraLaSfumatura() {
         // Percorso e freccia di manovra dopo la sfumatura delle strade: restano pieni
         val (p, _) = render(scene("17"))

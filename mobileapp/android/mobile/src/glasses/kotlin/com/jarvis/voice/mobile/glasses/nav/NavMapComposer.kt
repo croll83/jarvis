@@ -306,12 +306,13 @@ class NavMapComposer<I>(
 
         if (proj != null) {
             // Strade lontane sfumate nel nero SOTTO il percorso: nero pieno fino a FADE_START (i
-            // tile finiscono lì), poi la luminosità risale come t^FADE_POWER fino a FADE_END
+            // tile finiscono lì), poi la luminosità risale come t^FADE_POWER (piccola:
+            // t^BAND_FADE_POWER) fino a FADE_END
             // (lontano quasi spento, vicino quasi pieno). Il lontano rumoroso sparisce, il bordo
             // dei tile non si vede e il JPEG pesa meno; percorso e freccia di manovra, disegnati
             // dopo, restano pieni
             if (fadeStart > top) p.rect(0f, top, W.toFloat(), fadeStart, BLACK)
-            fadeToBlack(p, fadeStart, fadeEnd, GroundProjection.FADE_POWER)
+            fadeToBlack(p, fadeStart, fadeEnd, if (small) GroundProjection.BAND_FADE_POWER else GroundProjection.FADE_POWER)
         }
 
         if (route != null) {
@@ -841,7 +842,7 @@ class NavMapComposer<I>(
          * lontana (due in meno) rispetto ai vicini; mai sotto [MIN_FAR_GAIN] (strade lontane un po'
          * più scure, mai spente: la sfumatura fa il resto).
          */
-        const val MID_GAIN = 0.65f
+        const val MID_GAIN = 0.75f
         const val FAR_GAIN = 0.55f
         const val MIN_FAR_GAIN = 0.8f
         /** Vista 3D: risoluzione dei tile della fascia di mezzo e di quella lontana ([NavPainter.imageDetail]). */

@@ -10,6 +10,9 @@ class NavLensPacerTest {
 
     private val t0 = 1_000_000L
 
+    /** Pacer col ripiego sulla 2D acceso (spento per difetto dalla sezione 9.8). */
+    private fun with2d() = NavLensPacer(NavLensPacer.Config(lightFallback = true))
+
     /** Invii in fila, ognuno partito dopo il precedente secondo il ritmo. */
     private fun NavLensPacer.sends(vararg ms: Long, ok: Boolean = true, start: Long = t0): Long {
         var t = start
@@ -121,7 +124,7 @@ class NavLensPacerTest {
     }
 
     @Test fun linkChange_resetsSamplesOnly() {
-        val p = NavLensPacer()
+        val p = with2d()
         p.sends(4_600, 4_600, 4_600)
         assertTrue(p.reduced)
         assertTrue(p.light)
@@ -174,7 +177,7 @@ class NavLensPacerTest {
     @Test fun light_notOnSlowLinkAlone_onlyAtTheTimeout() {
         // Sezione 9.8: la 3D alleggerita pesa quanto la 2D o meno, il collegamento lento da solo
         // non porta più alla 2D
-        val p = NavLensPacer()
+        val p = with2d()
         p.onLinkChanged(false)
         assertFalse(p.light)
         // P1 prima sessione (4,0-4,9 s): ridotta, ma sempre 3D
@@ -192,7 +195,7 @@ class NavLensPacerTest {
     }
 
     @Test fun light_twoTimeoutsInRow_evenWithoutMedian() {
-        val p = NavLensPacer()
+        val p = with2d()
         p.onSend(t0, 5_000, ok = false)
         assertFalse(p.light)
         p.onSend(t0 + 10_000, 5_000, ok = false)
@@ -256,7 +259,7 @@ class NavLensPacerTest {
 
     @Test fun light_perSize_followsTheFreshestMeasure() {
         // Piena al timeout: 2D; la piccola senza misure sue segue la stima della piena (prudente)
-        val p = NavLensPacer()
+        val p = with2d()
         p.compact = false
         var end = p.sends(4_600, 4_600, 4_600)
         assertTrue(p.light)
@@ -272,7 +275,7 @@ class NavLensPacerTest {
 
     @Test fun full_withoutSamples_lightFromSmallEstimate() {
         // Piccola a 3,6 s: la piena stimata 4,68 s, al timeout, quindi leggera finché non si misura
-        val p = NavLensPacer()
+        val p = with2d()
         p.compact = true
         p.sends(3_600, 3_600, 3_600)
         assertFalse(p.light)
@@ -307,7 +310,7 @@ class NavLensPacerTest {
     @Test fun staleFull_afterSlowStraight_isSlowAnd2d() {
         // Review di e1b17576, punto 2: piena misurata veloce all'avvio, poi minuti di piccola lenta.
         // Alla svolta la piena non deve partire con la mediana, il ritardo e la 3D di allora
-        val p = NavLensPacer()
+        val p = with2d()
         p.compact = false
         var end = p.sends(600, 600, 600, 600, 600)
         assertFalse(p.light)
@@ -334,7 +337,7 @@ class NavLensPacerTest {
 
     @Test fun full_secondFrame_staysLightWhileEstimated() {
         // Piccola a 3,5-3,7 s: piena stimata 4,68 s, quindi 2D; il secondo fotogramma pieno non torna 3D
-        val p = NavLensPacer()
+        val p = with2d()
         p.compact = true
         val end = p.sends(3_500, 3_600, 3_700)
         p.compact = false
@@ -384,7 +387,7 @@ class NavLensPacerTest {
     }
 
     @Test fun linkSlow_bothSizesStay3d_untilTimeouts() {
-        val p = NavLensPacer()
+        val p = with2d()
         p.onLinkChanged(false)
         assertFalse(p.light)
         p.compact = true
@@ -395,5 +398,26 @@ class NavLensPacerTest {
         assertTrue(p.light)
         p.compact = false
         assertTrue(p.light)
+    }
+
+    @Test fun light_offByDefault_neverEvenAtTheTimeout() {
+        // Review della 9.8: la 3D alleggerita non pesa più della 2D (la piena 2D pesa di più),
+        // quindi per difetto niente 2D, né col lento né al timeout né coi timeout di fila
+        val p = NavLensPacer()
+        p.onLinkChanged(false)
+        assertFalse(p.light)
+        p.sends(4_600, 4_800, 4_700)
+        assertTrue(p.reduced)
+        assertFalse(p.light)
+        p.onSend(p.nextSendAt(), 5_000, ok = false)
+        p.onSend(p.nextSendAt(), 5_000, ok = false)
+        assertFalse(p.lightOf(false))
+        assertFalse(p.lightOf(true))
+        // Piena senza misure sue, stimata dalla piccola al timeout: sempre 3D
+        val q = NavLensPacer()
+        q.compact = true
+        q.sends(3_600, 3_600, 3_600)
+        q.compact = false
+        assertFalse(q.light)
     }
 }

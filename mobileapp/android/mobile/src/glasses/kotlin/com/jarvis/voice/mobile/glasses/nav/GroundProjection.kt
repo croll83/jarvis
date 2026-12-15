@@ -21,8 +21,8 @@ package com.jarvis.voice.mobile.glasses.nav
  * Parametri di partenza [NON VERIFICATO], da tarare in P2: orizzonte al 3% dell'area della mappa,
  * posizione all'80%, compressione 0,55. Vista alleggerita (sezione 9.8): tile del livello della
  * vista fino a [NEAR_D0] volte d0 avanti, poi uno in meno fino a [FAR_D0] e due in meno oltre,
- * a metà risoluzione e più scuri; nero pieno fino a [FADE_START] dell'area, poi sfumatura forte
- * fino a [FADE_END] (il bordo dei tile non si vede e il lontano non pesa nel JPEG); i tile si
+ * a metà risoluzione e più scuri; nero pieno fino a [FADE_START] dell'area, poi sfumatura fino a
+ * [FADE_END] (il bordo dei tile non si vede e il lontano non pesa nel JPEG); i tile si
  * fermano dove comincia il nero pieno (al più [MAX_AHEAD_D0] volte d0).
  */
 class GroundProjection(
@@ -99,13 +99,16 @@ class GroundProjection(
         const val FAR_D0 = 1.0f
         /**
          * Sfumatura nera sopra le strade (non sopra percorso e freccia), in frazione dell'area
-         * della mappa dall'alto: nero pieno fino a [FADE_START], poi luminosità t^[FADE_POWER]
-         * fino a [FADE_END]. Più forte e più vicina che nella prima 0.7.1 (fine al 45%,
-         * lineare): il JPEG pesa quasi tutto nel suolo compresso fra 0,3 e 1,5 d0 (sezione 9.8).
+         * della mappa dall'alto: nero pieno fino a [FADE_START] (circa 1,4 d0 davanti), poi
+         * luminosità t^[FADE_POWER] fino a [FADE_END] (circa 0,65 d0). Più vicina che nella prima
+         * 0.7.1 (nero fino a 3 d0, fine al 45%): il JPEG pesa quasi tutto nel suolo compresso
+         * (sezione 9.8). Non più forte di così: la mappa piena porta la manovra a circa 0,8-1 d0
+         * davanti, e la rotonda o l'incrocio lì devono restare visibili (review della 9.8: con
+         * 32-72% e t^1,5 a 1 d0 restava il 12% della luminosità e la rotonda spariva).
          */
-        const val FADE_START = 0.32f
-        const val FADE_END = 0.72f
-        const val FADE_POWER = 1.5f
+        const val FADE_START = 0.35f
+        const val FADE_END = 0.50f
+        const val FADE_POWER = 1.0f
         private const val EPS = 1e-6
 
         /**
@@ -119,6 +122,8 @@ class GroundProjection(
         const val BAND_ANCHOR = 0.76f
         const val BAND_FADE_START = 0f
         const val BAND_FADE_END = 0.62f
+        /** Luminosità t^[BAND_FADE_POWER] nella piccola (tratti dritti, nessuna manovra vicina da mostrare). */
+        const val BAND_FADE_POWER = 1.5f
 
         /** Proiezione per l'area della mappa [top]..[bottom], larga [width]. */
         fun forMap(top: Float, bottom: Float, width: Float): GroundProjection = forArea(top, bottom, width, HORIZON, ANCHOR)
