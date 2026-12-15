@@ -153,12 +153,32 @@ class GlassesControlsTest {
 
     // ── navigazione (DESIGN-navigazione.md, sezione 9) ──
 
-    @Test fun navTap_onMap_doesNothing() {
-        // Dalla 0.7.3 (P1 bis del 15/12): niente "nascondi" col pinch dell'indice né col tocco; la
-        // mappa si chiude col medio (Back di sistema)
-        for (tap in Tap.entries) for (layer in listOf(LensLayer.NAV, LensLayer.MANEUVER)) {
-            assertEquals(Action.NONE, GlassesControls.decideNavTap(tap, layer, busy = false, ready = true, live = false, state = HeadState.IDLE))
+    @Test fun navTap_pinchOnMap_asksToStartLive_doubleDoesNothing() {
+        // Dalla 0.7.4 (richiesta di Marco del 15/12): il pinch dell'indice sulla mappa chiede "Avvio
+        // Jarvis Live?"; il doppio tocco non fa niente; niente "nascondi" (la mappa si chiude col medio)
+        for (layer in listOf(LensLayer.NAV, LensLayer.MANEUVER)) {
+            assertEquals(Action.ASK_START_LIVE, GlassesControls.decideNavTap(Tap.SINGLE, layer, busy = false, ready = true, live = false, state = HeadState.IDLE))
+            assertEquals(Action.NONE, GlassesControls.decideNavTap(Tap.DOUBLE, layer, busy = false, ready = true, live = false, state = HeadState.IDLE))
         }
+    }
+
+    @Test fun navTap_onDarkLens_doesNothing() {
+        // Lente nera fra due manovre vicine: sulla lente non si vede la mappa, il pinch non chiede niente
+        for (tap in Tap.entries) {
+            assertEquals(Action.NONE, GlassesControls.decideNavTap(tap, LensLayer.NAV, busy = false, ready = true, live = false,
+                state = HeadState.IDLE, mapVisible = false))
+        }
+    }
+
+    @Test fun navTap_askLive_onlyOnVisibleMapWithoutLive() {
+        for (tap in Tap.entries) for (layer in LensLayer.entries + listOf(null)) for (busy in listOf(true, false))
+            for (ready in listOf(true, false)) for (live in listOf(true, false)) for (visible in listOf(true, false)) {
+                val a = GlassesControls.decideNavTap(tap, layer, busy, ready, live, if (live) HeadState.LISTENING else HeadState.IDLE, visible)
+                if (a == Action.ASK_START_LIVE) {
+                    assertTrue("$tap $layer busy=$busy ready=$ready live=$live visible=$visible",
+                        tap == Tap.SINGLE && (layer == LensLayer.NAV || layer == LensLayer.MANEUVER) && !busy && ready && visible)
+                }
+            }
     }
 
     @Test fun navTap_neverHides() {

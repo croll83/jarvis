@@ -128,6 +128,15 @@ class LensAutoOff(
         return at + if (contentBusy) c.quietMs else c.afterTurnMs
     }
 
+    /**
+     * Prossima sveglia per lo spegnimento: [offAt] solo se è ancora nel futuro rispetto a [now].
+     * Scaduto, null: [offAt] resta sull'istante passato finché non arriva una novità, e una sveglia
+     * "fra 0 ms" rimessa a ogni giro faceva girare il pilota della lente senza sosta (P2 del 15/12:
+     * con la navigazione circa 6000 giri al secondo dopo la prima live, 50.000 disegni all'arrivo).
+     */
+    @Synchronized
+    fun nextWakeAt(now: Long = clock()): Long? = offAt()?.takeIf { it > now }
+
     /** Card da tenere sulla lente adesso; null = lente spenta. */
     @Synchronized
     fun current(now: Long = clock()): LensCard? {

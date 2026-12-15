@@ -298,6 +298,23 @@ class LayeredLensArbiterTest {
         assertEquals(ask, a.decide(LensArbiterInput(t0, null, urgent = ask)).card)
     }
 
+    @Test fun liveQuestion_isUrgentLikeTheStopQuestion_focusOnStart() {
+        // 0.7.4: "Avvio Jarvis Live?" dal pinch sulla mappa passa sopra tutto come "Fermo la
+        // navigazione?", fuoco iniziale su Avvia (un pinch avvia)
+        val ask = LensStatus.navLive()
+        assertEquals(ConfirmFocus.CONFIRM, ask.focus)
+        assertEquals(LensStatus.NAV_LIVE_TAG, ask.tag)
+        assertEquals(LensStatus.NAV_LIVE_ACTION, ask.actionLabel)
+        assertEquals(LensCard.Kind.CONFIRM, ask.kind)
+        assertEquals(ConfirmFocus.CANCEL, LensStatus.navStop().focus)
+        val a = LayeredLensArbiter()
+        val d = a.decide(LensArbiterInput(t0, near(), content = content, urgent = ask))
+        assertEquals(ask, d.card)
+        assertEquals(LensLayer.CONFIRM, d.layer)
+        // Swipe: fuoco su Annulla
+        assertEquals(ConfirmFocus.CANCEL, LensStatus.navLive(ConfirmFocus.onNav(ask.focus, GlassesInput.Direction.DOWN)).focus)
+    }
+
     // ── sezione 10: finestra per manovra, lente fra due manovre vicine ──
 
     @Test fun maneuversOnly_shortGapKeepsTheLens_longGapClosesIt() {

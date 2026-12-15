@@ -135,6 +135,29 @@ object NavMetrics {
         }
     }
 
+    /** Rimanente al momento di una riga, per la velocità media della finestra dopo. */
+    data class Progress(val remainingM: Int, val atMs: Long)
+
+    /**
+     * Velocità lungo il percorso nella finestra (0.7.4, per la simulazione lenta del P2 del 15/12):
+     * `media` = metri di rimanente consumati dall'ultima riga diviso il tempo, `eta_media` =
+     * rimanente diviso tempo rimanente dell'SDK (la velocità che l'SDK si aspetta per il resto, col
+     * traffico). `vel` del fix basso con `eta_media` alto vuol dire simulatore o telefono rallentati;
+     * tutti e due bassi, percorso lento per l'SDK (traffico). `media=-` dopo un ricalcolo (il
+     * rimanente cresce) o alla prima riga. Pura, testata.
+     */
+    fun progressFields(prev: Progress?, state: NavState, nowMs: Long): String {
+        val g = state as? NavState.Guiding ?: return ""
+        val rem = g.remainingDistanceM ?: return ""
+        val media = prev?.let { p ->
+            val dt = nowMs - p.atMs
+            val dm = p.remainingM - rem
+            if (dt >= 1_000 && dm >= 0) "%.1f".format(Locale.ROOT, dm * 1000.0 / dt) else null
+        } ?: "-"
+        val eta = g.remainingTimeS?.takeIf { it > 0 }?.let { "%.1f".format(Locale.ROOT, rem.toDouble() / it) } ?: "-"
+        return " media=${media}m/s eta_media=${eta}m/s"
+    }
+
     /** Tipi del foreground service in breve: mic, dev, loc. */
     fun fgsTypes(type: Int): String {
         if (type == 0) return "-"
@@ -163,6 +186,8 @@ object NavMetrics {
      */
     @Volatile var lensStatus: (() -> String?)? = null
     private var running = false
+    /** Rimanente all'ultima riga (thread principale), per [progressFields]. */
+    private var lastProgress: Progress? = null
     private val stamp = SimpleDateFormat("HH:mm:ss", Locale.ITALY)
 
     private val tick = object : Runnable {
@@ -179,6 +204,7 @@ object NavMetrics {
         voice = voicePolicy
         if (running) return
         running = true
+        lastProgress = null
         synchronized(lock) {
             window.roll()
             window.lastNavInfoMs = 0L
@@ -219,8 +245,11 @@ object NavMetrics {
         val c = ctx ?: return
         val engine = Nav.engine(c)
         val now = SystemClock.elapsedRealtime()
+        val st = engine.state.value
         val line = buildString {
-            append(stateFields(engine.state.value, engine.location.value, now))
+            append(stateFields(st, engine.location.value, now))
+            append(progressFields(lastProgress, st, now))
+            lastProgress = (st as? NavState.Guiding)?.remainingDistanceM?.let { Progress(it, now) }
             append(' ')
             synchronized(lock) {
                 append(windowFields(window))

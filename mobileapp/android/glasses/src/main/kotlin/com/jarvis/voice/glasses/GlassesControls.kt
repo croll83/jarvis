@@ -98,6 +98,11 @@ object GlassesControls {
         HIDE_NAV,
         /** Navigazione: domanda locale "Fermo la navigazione?" col fuoco su Annulla. */
         ASK_STOP_NAV,
+        /**
+         * Navigazione: domanda locale "Avvio Jarvis Live?" col fuoco su Avvia (pinch dell'indice
+         * sulla mappa, richiesta di Marco del 15/12, 0.7.4): un secondo pinch avvia la live.
+         */
+        ASK_START_LIVE,
         NONE,
     }
 
@@ -152,17 +157,23 @@ object GlassesControls {
     }
 
     /**
-     * Tocco con la navigazione attiva (DESIGN-navigazione.md, sezioni 9 e 10). Con la mappa sulla
-     * lente ([layer] NAV o MANEUVER), sessione pronta ([ready]) e nessun turno o live ([busy]) il
-     * pinch dell'indice, il tocco e il doppio tocco sul touchpad non fanno niente (riservati): dalla
-     * 0.7.3 la mappa si chiude solo col medio (Back di sistema, chiude la sessione), e torna alla
-     * manovra dopo come prima (decisione di Marco dopo il P1 bis del 15/12: il tasto "Nascondi" e
-     * il pinch che nascondeva sono tolti). Negli altri casi come [decideTap] (con la live il pinch
-     * resta il microfono muto, il doppio tocco chiude la live).
+     * Tocco con la navigazione attiva (DESIGN-navigazione.md, sezioni 9, 10 e 11). Con la mappa sulla
+     * lente ([layer] NAV o MANEUVER), sessione pronta ([ready]) e nessun turno o live ([busy]): il
+     * pinch dell'indice (o il tocco singolo) chiede "Avvio Jarvis Live?" ([Action.ASK_START_LIVE],
+     * richiesta di Marco del 15/12, 0.7.4) solo se la mappa si vede davvero ([mapVisible]: non la
+     * lente nera fra due manovre vicine); il doppio tocco non fa niente. La mappa si chiude solo
+     * col medio (Back di sistema, chiude la sessione), e torna alla manovra dopo come prima. Negli
+     * altri casi come [decideTap] (con la live il pinch resta il microfono muto, il doppio tocco
+     * chiude la live).
      */
-    fun decideNavTap(tap: Tap, layer: LensLayer?, busy: Boolean, ready: Boolean, live: Boolean, state: HeadState): Action {
+    fun decideNavTap(
+        tap: Tap, layer: LensLayer?, busy: Boolean, ready: Boolean, live: Boolean, state: HeadState,
+        mapVisible: Boolean = true,
+    ): Action {
         val onMap = layer == LensLayer.NAV || layer == LensLayer.MANEUVER
-        if (onMap && ready && !busy) return Action.NONE
+        if (onMap && ready && !busy) {
+            return if (tap == Tap.SINGLE && mapVisible) Action.ASK_START_LIVE else Action.NONE
+        }
         return decideTap(tap, live, state)
     }
 
