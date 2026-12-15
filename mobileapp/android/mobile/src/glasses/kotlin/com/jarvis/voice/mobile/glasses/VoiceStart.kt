@@ -127,8 +127,9 @@ object VoiceStartPolicy {
         /** Canale delle invocazioni in ascolto adesso. */
         val channelListening: Boolean = true,
         /**
-         * Navigazione attiva, nessun turno né live, mappa non sulla lente
-         * (GlassesLink.navMapHidden): "Hey Meta, avvia Jarvis" riporta la mappa.
+         * Navigazione attiva, nessun turno né live, mappa nascosta per scelta (GlassesLink.navMapHidden:
+         * nascosta, "Solo voce", contesa, fuori dalle manovre con "solo vicino alle manovre"), letto
+         * una volta al primo segnale: "Hey Meta, avvia Jarvis" riporta la mappa.
          */
         val navMapHidden: Boolean = false,
     )

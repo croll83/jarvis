@@ -42,12 +42,18 @@ class NavPredictTest {
         assertEquals(15.0, along(r.fix!!, g) - along(fix, g), 0.5) // 1,5 s dal fix
     }
 
-    @Test fun pastTheManeuver_showsTheNextOne() {
+    @Test fun neverPastTheManeuver_staysAtZeroOnTheSameStep() {
+        // Review della 0.7.1, punto 3: la manovra dopo arriva solo dal motore, non dalla stima
         val g = NavSampleScenes.guiding(300.0, turn, 10, next).copy(updatedAtMs = now)
-        val r = NavPredict.predict(g, NavSampleScenes.fixAt(300.0, 15f, ageMs = 0), now + 2_000)
-        assertEquals(next, r.state.step)
-        assertEquals(70, r.state.distanceToStepM)   // 90 - (30 - 10)
-        assertNull(r.state.next)
+        val fix = NavSampleScenes.fixAt(300.0, 15f, ageMs = 0)
+        val r = NavPredict.predict(g, fix, now + 2_000)
+        assertEquals(turn, r.state.step)
+        assertEquals(next, r.state.next)
+        assertEquals(0, r.state.distanceToStepM)
+        assertEquals(10.0, r.advancedM, 0.01)
+        // La posizione si ferma al punto della svolta (10 m), non 30 m più avanti
+        assertEquals(10.0, along(r.fix!!, g) - along(fix, g), 0.5)
+        assertEquals(g.remainingDistanceM!! - 10, r.state.remainingDistanceM)
     }
 
     @Test fun pastTheManeuver_withoutNext_staysAtZero() {

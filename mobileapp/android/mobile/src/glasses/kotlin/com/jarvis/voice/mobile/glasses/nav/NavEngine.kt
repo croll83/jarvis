@@ -64,4 +64,11 @@ interface NavEngine {
 
     /** Dimentica la navigazione interrotta (ripresa fatta o rifiutata). */
     fun dismissInterrupted()
+
+    /**
+     * Arrivo in corso: tieni [NavState.Arrived] almeno fino a [untilMs] (`elapsedRealtime`), al più
+     * [NavGuidance.ARRIVED_MAX_HOLD_MS] dall'arrivo ([NavGuidance.arrivalEndAt]). La lente lo chiede
+     * mentre riapre e dalla prima comparsa di "Sei arrivato". Da qualsiasi thread.
+     */
+    fun extendArrival(untilMs: Long) {}
 }

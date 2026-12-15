@@ -120,13 +120,87 @@ class NavLensPacerTest {
         assertFalse(p.shouldRecreate(end + 60_000))
     }
 
-    @Test fun linkChange_resetsSamples() {
+    @Test fun linkChange_resetsSamplesOnly() {
         val p = NavLensPacer()
         p.sends(4_000, 4_000, 4_000)
         assertTrue(p.reduced)
+        assertTrue(p.light)
         p.onLinkChanged(true)
+        // Misure da capo, ma ridotta, leggeri e ultimo invio restano finché le misure nuove non dicono altro
+        assertEquals(null, p.p50())
+        assertTrue(p.reduced)
+        assertTrue(p.light)
+        assertTrue(p.nextSendAt() > 0L)
+        assertEquals(2_000L, p.intervalMs())
+        p.sends(400, 420, 410, start = p.nextSendAt())
         assertFalse(p.reduced)
-        assertEquals(0L, p.nextSendAt())
+        assertFalse(p.light)
+    }
+
+    @Test fun linkFlap_keepsPauseAfterTimeout() {
+        // Review della 0.7.1, punto 12: un cambio di collegamento non cancella la pausa dopo un timeout
+        val p = NavLensPacer()
+        p.onSend(t0, 5_000, ok = false)
+        val pause = t0 + 5_000 + 3_000
+        assertEquals(pause, p.nextSendAt())
+        p.onLinkChanged(true)
+        p.onLinkChanged(false)
+        assertTrue(p.nextSendAt() >= pause)
+    }
+
+    @Test fun reduced_slowsTheCadence() {
+        // Review della 0.7.1, punto 11: [600, 700, 800, 5000, 5000] = ridotta, e allora uno ogni 2 s
+        val p = NavLensPacer()
+        p.onSend(t0, 600, ok = true)
+        p.onSend(t0 + 2_000, 700, ok = true)
+        p.onSend(t0 + 4_000, 800, ok = true)
+        p.onSend(t0 + 6_000, 5_000, ok = false)
+        p.onSend(t0 + 14_000, 5_000, ok = false)
+        assertTrue(p.reduced)
+        assertEquals(800L, p.p50())
+        assertEquals(2_000L, p.intervalMs())
+    }
+
+    @Test fun twoFps_onlyWhenAllowed() {
+        // Batteria degli occhiali: fuori dalla finestra di manovra uno al secondo anche col collegamento veloce
+        val p = NavLensPacer()
+        p.sends(300, 320, 280, 310, 290)
+        p.fastAllowed = false
         assertEquals(1_000L, p.intervalMs())
+        p.fastAllowed = true
+        assertEquals(500L, p.intervalMs())
+    }
+
+    @Test fun light_onSlowLink_untilMeasuredFast() {
+        val p = NavLensPacer()
+        assertFalse(p.light)
+        p.onLinkChanged(false)
+        assertTrue(p.light)
+        // P1 seconda sessione (0,5-0,6 s) anche se il collegamento si chiama LOW: si torna alla 3D
+        p.sends(510, 587, 567)
+        assertFalse(p.light)
+        // 3D che rallenta oltre 1,2 s: di nuovo leggeri (isteresi fra 0,8 e 1,2 s)
+        p.sends(1_300, 1_300, 1_300, start = p.nextSendAt())
+        assertTrue(p.light)
+        p.sends(1_000, 1_000, 1_000, 1_000, 1_000, start = p.nextSendAt())
+        assertTrue(p.light)
+        p.sends(700, 700, 700, 700, 700, start = p.nextSendAt())
+        assertFalse(p.light)
+    }
+
+    @Test fun stripText_usesItsOwnInterval() {
+        // Banda della live con testo nuovo: il ritmo delle card (1 s), non quello della mappa lenta
+        val p = NavLensPacer()
+        p.sends(1_400, 1_400, 1_400)
+        assertFalse(p.reduced)
+        val last = p.nextSendAt()
+        assertTrue(p.nextSendAt(1_000) < last)
+    }
+
+    @Test fun lead_nearManeuver_isOnlyTheLatency() {
+        val p = NavLensPacer()
+        p.sends(500, 520, 540)
+        assertEquals(p.latencyMs(), p.leadMs(nearManeuver = true))
+        assertEquals(p.leadMs(), p.leadMs(nearManeuver = false))
     }
 }

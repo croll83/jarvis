@@ -205,4 +205,14 @@ class NavEngineGuidanceTest {
         assertFalse(NavGuidance.guidanceLost(NavGuidance.GUIDANCE_OFF_TICKS - 1))
         assertTrue(NavGuidance.guidanceLost(NavGuidance.GUIDANCE_OFF_TICKS))
     }
+
+    @Test fun arrivalEnd_countsFromTheLens_cappedAt20s() {
+        val a = 1_000_000L
+        // Nessuna richiesta della lente: 8 s dall'arrivo
+        assertEquals(a + NavGuidance.ARRIVED_HOLD_MS, NavGuidance.arrivalEndAt(a, 0L))
+        // "Sei arrivato" sulla lente 6 s dopo l'arrivo: 8 s da lì
+        assertEquals(a + 14_000, NavGuidance.arrivalEndAt(a, a + 6_000 + NavGuidance.ARRIVED_HOLD_MS))
+        // Mai oltre 20 s dall'arrivo
+        assertEquals(a + NavGuidance.ARRIVED_MAX_HOLD_MS, NavGuidance.arrivalEndAt(a, a + 60_000))
+    }
 }

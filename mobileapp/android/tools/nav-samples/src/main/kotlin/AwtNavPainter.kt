@@ -99,6 +99,19 @@ class AwtNavPainter(private val image: BufferedImage) : NavPainter<BufferedImage
         this.gain = gain
     }
 
+    override fun imageClipped(image: BufferedImage, left: Float, top: Float, size: Float, xs: FloatArray, ys: FloatArray, count: Int) {
+        if (count < 3) return
+        save()
+        val poly = Path2D.Double()
+        poly.moveTo(xs[0].toDouble(), ys[0].toDouble())
+        for (i in 1 until count) poly.lineTo(xs[i].toDouble(), ys[i].toDouble())
+        poly.closePath()
+        val dev = Area(toDevice(poly))
+        clip = clip?.let { Area(it).apply { intersect(dev) } } ?: dev
+        image(image, left, top, size)
+        restore()
+    }
+
     override fun image(image: BufferedImage, left: Float, top: Float, size: Float) {
         val src = if (gain == 1f) image else gained.getOrPut(image to gain) { applyGain(image, gain) }
         if (affine) {

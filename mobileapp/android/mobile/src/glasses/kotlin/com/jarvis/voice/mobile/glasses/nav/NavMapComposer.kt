@@ -70,6 +70,9 @@ class NavMapComposer<I>(
     private var lastBearing: Double? = null
 
     // Percorso già proiettato nel mondo normalizzato, ricalcolato solo quando cambia
+    /** Poligono di un tile tagliato sul suolo (vista 3D), riusato. */
+    private val clipX = FloatArray(8)
+    private val clipY = FloatArray(8)
     private var routeRef: NavRoute? = null
     private var remX = DoubleArray(0)
     private var remY = DoubleArray(0)
@@ -229,19 +232,20 @@ class NavMapComposer<I>(
         val cy = c.y * worldPx
         // Mezzo pixel di sovrapposizione: niente fessure fra i tile scalati
         val overlap = 0.75f / scale
+        // 3D: niente geometria dietro la camera (taglio sul suolo, in unità locali), né per il
+        // percorso né per i tile
+        val cut = if (proj != null) HalfPlane.groundCut(rot, scale, cutGy) else null
         // Lontano più scuro: profondità, e meno dettaglio fine da comprimere (il JPEG pesa meno)
         p.imageGain(maxOf(1f, style.roadGain * FAR_GAIN))
-        var missing = drawTiles(p, farKeys, level.z, worldPx, cx, cy, overlap, children = false)
+        var missing = drawTiles(p, farKeys, level.z, worldPx, cx, cy, overlap, children = false, cut = cut)
         p.imageGain(style.roadGain)
-        missing += drawTiles(p, nearKeys, level.z, worldPx, cx, cy, overlap, children = true)
+        missing += drawTiles(p, nearKeys, level.z, worldPx, cx, cy, overlap, children = true, cut = cut)
         p.imageGain(1f)
         if (route != null) {
             projectRoute(route)
             // Raggio utile in unità locali: dall'ancora all'angolo più lontano della mappa (3D: fin dove arrivano i tile)
             val reach = if (proj != null) GroundProjection.MAX_AHEAD_D0 * proj.d0 * 1.1 else hypot(ANCHOR_X.toDouble(), (ANCHOR_Y - top).toDouble()) * 1.3
             val radius = (reach / level.scale).toFloat()
-            // 3D: niente geometria dietro la camera (taglio sul suolo, in unità locali)
-            val cut = if (proj != null) HalfPlane.groundCut(rot, scale, cutGy) else null
             drawLine(p, travX, travY, c, worldPx, radius, 1.5f / scale, TRAVELED_W / scale, TRAVELED, cut = cut)
             // Il rimanente si taglia alla posizione di questo fotogramma: il taglio del motore è di
             // qualche secondo fa e lascerebbe una coda ciano dietro la freccia
@@ -251,7 +255,7 @@ class NavMapComposer<I>(
             val hy = head?.second?.let { TileMath.worldY(it.lat) } ?: Double.NaN
             drawLine(p, remX, remY, c, worldPx, radius, 1.5f / scale, ROUTE_EDGE_W / scale, BLACK, start, hx, hy, cut)
             drawLine(p, remX, remY, c, worldPx, radius, 1.5f / scale, ROUTE_W / scale, ROUTE, start, hx, hy, cut)
-            if (located != null) drawManeuverOnRoute(p, g, remaining, located, c, worldPx, scale, speed)
+            if (located != null) drawManeuverOnRoute(p, g, remaining, located, c, worldPx, scale, speed, big = proj != null)
         }
         p.restore()
 
@@ -274,7 +278,7 @@ class NavMapComposer<I>(
      */
     private fun drawTiles(
         p: NavPainter<I>, keys: List<TileKey>, z: Int, worldPx: Double, cx: Double, cy: Double,
-        overlap: Float, children: Boolean,
+        overlap: Float, children: Boolean, cut: HalfPlane? = null,
     ): Int {
         var missing = 0
         for (k in keys) {
@@ -282,15 +286,23 @@ class NavMapComposer<I>(
             var dx = k.x.toDouble() * size - cx
             if (dx > worldPx / 2) dx -= worldPx else if (dx < -worldPx / 2) dx += worldPx
             val dy = k.y.toDouble() * size - cy
+            val x0 = dx.toFloat() - overlap
+            val y0 = dy.toFloat() - overlap
+            val side = size.toFloat() + 2 * overlap
+            // 3D: la parte del tile davanti al taglio; tutto dietro = niente (né scaricato)
+            val clipped = cut != null && !cut.containsSquare(x0, y0, x0 + side, y0 + side)
+            val n = if (clipped) cut.clipSquare(x0, y0, x0 + side, y0 + side, clipX, clipY) else 4
+            if (n < 3) continue
             val img = tile(k)
             if (img == null) {
                 // Conta come mancante (la cadenza rimanda il fotogramma quando arriva), ma intanto
                 // il padre o i figli già in cache coprono il buco
                 missing++
-                drawStandIn(p, k, dx.toFloat(), dy.toFloat(), size.toFloat(), overlap, children)
+                drawStandIn(p, k, dx.toFloat(), dy.toFloat(), size.toFloat(), overlap, children, if (clipped) cut else null)
                 continue
             }
-            p.image(img, dx.toFloat() - overlap, dy.toFloat() - overlap, size.toFloat() + 2 * overlap)
+            if (clipped) p.imageClipped(img, x0, y0, side, clipX, clipY, n)
+            else p.image(img, x0, y0, side)
         }
         return missing
     }
@@ -298,15 +310,26 @@ class NavMapComposer<I>(
     /**
      * Tile [k] mancante (lato [size] in unità locali) disegnato col padre (livello z-1, il quarto
      * giusto ingrandito) o, se manca anche quello e [children], con i figli (z+1) presenti. Solo
-     * cache: [peek] non scarica niente.
+     * cache: [peek] non scarica niente. Con [cut] (vista 3D) solo la parte davanti al taglio.
      */
-    private fun drawStandIn(p: NavPainter<I>, k: TileKey, dx: Float, dy: Float, size: Float, overlap: Float, children: Boolean) {
+    private fun drawStandIn(
+        p: NavPainter<I>, k: TileKey, dx: Float, dy: Float, size: Float, overlap: Float, children: Boolean,
+        cut: HalfPlane? = null,
+    ) {
         if (k.z > 0) {
             val parent = peek(TileKey(k.z - 1, k.x shr 1, k.y shr 1))
             if (parent != null) {
+                val px = dx - (k.x and 1) * size
+                val py = dy - (k.y and 1) * size
+                if (cut != null) {
+                    // Il riquadro del tile davanti al taglio (sempre un poligono: qui almeno in parte davanti)
+                    val n = cut.clipSquare(dx - overlap, dy - overlap, dx + size + overlap, dy + size + overlap, clipX, clipY)
+                    if (n >= 3) p.imageClipped(parent, px, py, 2 * size, clipX, clipY, n)
+                    return
+                }
                 p.save()
                 p.clipRect(dx - overlap, dy - overlap, dx + size + overlap, dy + size + overlap)
-                p.image(parent, dx - (k.x and 1) * size, dy - (k.y and 1) * size, 2 * size)
+                p.image(parent, px, py, 2 * size)
                 p.restore()
                 return
             }
@@ -315,7 +338,15 @@ class NavMapComposer<I>(
         val half = size / 2f
         for (cy in 0..1) for (cx in 0..1) {
             val child = peek(TileKey(k.z + 1, 2 * k.x + cx, 2 * k.y + cy)) ?: continue
-            p.image(child, dx + cx * half - overlap, dy + cy * half - overlap, half + 2 * overlap)
+            val x0 = dx + cx * half - overlap
+            val y0 = dy + cy * half - overlap
+            val side = half + 2 * overlap
+            if (cut != null && !cut.containsSquare(x0, y0, x0 + side, y0 + side)) {
+                val n = cut.clipSquare(x0, y0, x0 + side, y0 + side, clipX, clipY)
+                if (n >= 3) p.imageClipped(child, x0, y0, side, clipX, clipY, n)
+                continue
+            }
+            p.image(child, x0, y0, side)
         }
     }
 
@@ -419,7 +450,7 @@ class NavMapComposer<I>(
     /** Punta di freccia sul percorso nel punto della svolta, come Google (DESIGN 1.3). */
     private fun drawManeuverOnRoute(
         p: NavPainter<I>, g: NavState.Guiding, remaining: List<GeoPoint>, located: Pair<Int, Double>,
-        c: PxPoint, worldPx: Double, scale: Float, speed: Float?,
+        c: PxPoint, worldPx: Double, scale: Float, speed: Float?, big: Boolean = false,
     ) {
         val d = g.distanceToStepM ?: return
         val step = g.step ?: return
@@ -442,13 +473,15 @@ class NavMapComposer<I>(
         if (len < 1e-3f) return
         val ux = dx / len
         val uy = dy / len
-        val head = 18f / scale
-        val half = 13f / scale
+        // 3D: la freccia è sul suolo inclinato e la prospettiva la rimpicciolisce, più grande
+        val k = if (big) ARROW_3D else 1f
+        val head = 18f * k / scale
+        val half = 13f * k / scale
         // La linea si ferma alla base della punta
         ax[2] -= ux * head * 0.8f
         ay[2] -= uy * head * 0.8f
-        p.polyline(ax, ay, 3, 10f / scale, BLACK)
-        p.polyline(ax, ay, 3, 6f / scale, WHITE)
+        p.polyline(ax, ay, 3, 10f * k / scale, BLACK)
+        p.polyline(ax, ay, 3, 6f * k / scale, WHITE)
         val tipX = ax[2] + ux * head
         val tipY = ay[2] + uy * head
         val bx = ax[2]
@@ -658,6 +691,8 @@ class NavMapComposer<I>(
         const val NOW_TEXT = "Ora"
         /** Vista 3D: guadagno dei tile lontani rispetto a quelli vicini. */
         const val FAR_GAIN = 0.6f
+        /** Freccia di manovra sul percorso nella vista 3D: più grande (la prospettiva la rimpicciolisce). */
+        const val ARROW_3D = 1.6f
         /** Freccia della posizione schiacciata nella vista 3D. */
         const val FLAT_ARROW = 0.7f
         /** 3D: margine del taglio dietro il fondo dello schermo, in pixel del suolo. */
@@ -797,6 +832,36 @@ class HalfPlane(private val a: Float, private val b: Float, private val limit: F
     fun value(x: Float, y: Float): Float = a * x + b * y
 
     fun inside(x: Float, y: Float): Boolean = value(x, y) <= limit
+
+    /** Il quadrato [x0]..[x1] x [y0]..[y1] è tutto dentro. */
+    fun containsSquare(x0: Float, y0: Float, x1: Float, y1: Float): Boolean =
+        inside(x0, y0) && inside(x1, y0) && inside(x1, y1) && inside(x0, y1)
+
+    /**
+     * Parte del quadrato [x0]..[x1] x [y0]..[y1] dentro il semipiano (Sutherland-Hodgman su un solo
+     * bordo): vertici in [outX], [outY] (almeno 5 posti), quanti ne ritorna (0 = tutto fuori).
+     */
+    fun clipSquare(x0: Float, y0: Float, x1: Float, y1: Float, outX: FloatArray, outY: FloatArray): Int {
+        val xs = floatArrayOf(x0, x1, x1, x0)
+        val ys = floatArrayOf(y0, y0, y1, y1)
+        var n = 0
+        for (i in 0 until 4) {
+            val ax = xs[i]
+            val ay = ys[i]
+            val bx = xs[(i + 1) % 4]
+            val by = ys[(i + 1) % 4]
+            val aIn = inside(ax, ay)
+            val bIn = inside(bx, by)
+            if (aIn) {
+                outX[n] = ax; outY[n] = ay; n++
+            }
+            if (aIn != bIn) {
+                val t = crossing(ax, ay, bx, by)
+                outX[n] = ax + (bx - ax) * t; outY[n] = ay + (by - ay) * t; n++
+            }
+        }
+        return n
+    }
 
     /** Frazione del segmento da (x0, y0) a (x1, y1) dove incrocia il bordo. */
     fun crossing(x0: Float, y0: Float, x1: Float, y1: Float): Float {

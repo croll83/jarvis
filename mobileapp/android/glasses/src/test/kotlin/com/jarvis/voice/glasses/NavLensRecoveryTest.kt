@@ -307,6 +307,36 @@ class NavLensRecoveryTest {
         assertEquals(NavRecoveryAction.Blocked(LensBlock.HEY_META), r.next(input(t0 + DefaultNavLensRecovery.FORCE_MS, heyMeta = true)))
     }
 
+    @Test fun force_survivesMetaAiClosingTheReopenedLens() {
+        // Review della 0.7.1, punto 9: "Hey Meta" riporta la mappa, Meta AI la richiude 1,5 s dopo
+        val r = DefaultNavLensRecovery()
+        r.onLensLost(t0, LensLossCause.WEARER)
+        r.onResumeRequested(t0 + 1_000, force = true)
+        assertEquals(NavRecoveryAction.Reopen, r.next(input(t0 + 1_000, heyMeta = true)))
+        assertTrue(r.reopenRequested)
+        r.onLensShown(t0 + 2_000)
+        r.onLensLost(t0 + 3_500, LensLossCause.OTHER_SESSION)
+        r.onLensShown(t0 + 4_500)
+        r.onLensLost(t0 + 6_000, LensLossCause.OTHER_SESSION)
+        // Né attesa né blocco "Hey Meta" né contesa dentro FORCE_MS
+        assertFalse(r.contested(t0 + 6_000))
+        assertEquals(NavRecoveryAction.Reopen, r.next(input(t0 + 6_000, heyMeta = true)))
+        // Oltre FORCE_MS torna la regola normale
+        r.onLensShown(t0 + 7_000)
+        r.onLensLost(t0 + 12_000, LensLossCause.OTHER_SESSION)
+        assertEquals(NavRecoveryAction.Blocked(LensBlock.HEY_META), r.next(input(t0 + 12_000, heyMeta = true)))
+        assertFalse(r.reopenRequested)
+    }
+
+    @Test fun force_endsWhenTheWearerCloses() {
+        val r = DefaultNavLensRecovery()
+        r.onResumeRequested(t0, force = true)
+        r.onLensShown(t0 + 1_000)
+        r.onLensLost(t0 + 3_000, LensLossCause.WEARER)
+        assertTrue(r.hidden)
+        assertEquals(NavRecoveryAction.HiddenUntilWindow, r.next(input(t0 + 3_000, wanted = false, heyMeta = true)))
+    }
+
     /**
      * P1 del 15/12, 00:42:22-00:50:41 (solo i tempi relativi): chiusure col medio, passo 14 lungo,
      * poi passi 15, 16 e arrivo tutti dentro la finestra. Prima la mappa non è più tornata.
