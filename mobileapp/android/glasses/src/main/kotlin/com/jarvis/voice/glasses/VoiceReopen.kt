@@ -111,26 +111,49 @@ class VoiceReopen(
  *  - con gli occhiali collegati e il canale [VoiceChannelState.STARTING] da almeno
  *    [startingGraceMs] (un flusso appeso in apertura), con le stesse distanze;
  *  - all'intent di Meta AI col canale fermo ([recreatesOnIntent]), subito e senza guardare le
- *    distanze: Meta AI ha appena mandato il LaunchApp e aspetta la risposta su quel canale.
- * Il canale in ascolto e ogni cambio del collegamento degli occhiali azzerano il conto ([reset]).
+ *    distanze: Meta AI ha appena mandato il LaunchApp e aspetta la risposta su quel canale. Non un
+ *    flusso aperto da meno di [FRESH_STREAM_MS]: un flusso nuovo passa da NO_DEVICE per 0,4-0,8 s
+ *    prima dell'ascolto (diario del 14-15/12), e l'intent doppio a 81 ms lo chiuderebbe di nuovo.
+ * Ogni cambio del collegamento degli occhiali azzera il conto ([reset]); il canale in ascolto lo
+ * azzera solo se ci resta almeno [STABLE_LISTENING_MS] ([onLeftListening]): un canale che va in
+ * ascolto e cade subito dopo, a ogni giro, non si ricrea ogni 2 s per sempre.
  * Solo logica: testabile in JVM.
  */
 class VoiceRevive(
     private val backoffMs: List<Long> = BACKOFF_MS,
     private val startingGraceMs: Long = STARTING_GRACE_MS,
     private val noDeviceGraceMs: Long = NO_DEVICE_GRACE_MS,
+    private val stableListeningMs: Long = STABLE_LISTENING_MS,
 ) {
     private var count = 0
     private var lastAt: Long? = null
+    private var listeningAt: Long? = null
 
     /** Ricreazioni fatte dall'ultimo [reset]. */
     val recreations: Int @Synchronized get() = count
 
-    /** Canale in ascolto, occhiali ricollegati o scollegati: la prossima ricreazione è subito. */
+    /** Occhiali ricollegati o scollegati: la prossima ricreazione è subito. */
     @Synchronized
     fun reset() {
         count = 0
         lastAt = null
+    }
+
+    /** Canale in ascolto da [now] (elapsedRealtime). */
+    @Synchronized
+    fun onListening(now: Long) {
+        listeningAt = now
+    }
+
+    /**
+     * Canale uscito dall'ascolto a [now]: se c'era rimasto almeno [stableListeningMs] il conto
+     * riparte da zero, altrimenti le distanze continuano a crescere.
+     */
+    @Synchronized
+    fun onLeftListening(now: Long) {
+        val at = listeningAt ?: return
+        listeningAt = null
+        if (now - at >= stableListeningMs) reset()
     }
 
     /**
@@ -170,18 +193,28 @@ class VoiceRevive(
          */
         const val NO_DEVICE_GRACE_MS = 1_500L
 
+        /** Un ascolto durato almeno tanto azzera il conto delle ricreazioni. */
+        const val STABLE_LISTENING_MS = 10_000L
+
+        /**
+         * Un flusso aperto da meno di tanto non si ricrea all'intent: è nuovo (spesso ricreato
+         * proprio dall'intent di un attimo prima) e di solito va in ascolto in 0,4-0,8 s.
+         */
+        const val FRESH_STREAM_MS = 3_000L
+
         /** Canale fermo: STOPPED dal DAT, o in apertura (appeso se ci resta). */
         fun stuck(state: VoiceChannelState): Boolean =
             state == VoiceChannelState.NO_DEVICE || state == VoiceChannelState.STARTING
 
         /**
-         * true = l'intent di Meta AI ricrea il canale adesso: [VoiceChannelState.NO_DEVICE], oppure
+         * true = l'intent di Meta AI ricrea il canale adesso: [VoiceChannelState.NO_DEVICE] su un
+         * flusso aperto da almeno [FRESH_STREAM_MS] ([streamAgeMs]), oppure
          * [VoiceChannelState.STARTING] da almeno [STARTING_GRACE_MS] (un'apertura appena partita,
          * anche da un intent di un attimo prima, si lascia finire). In attesa di riapertura
          * ([VoiceChannelState.REOPENING]) basta il [VoiceReopen.kick], che taglia l'attesa.
          */
-        fun recreatesOnIntent(state: VoiceChannelState, inStateMs: Long): Boolean =
-            state == VoiceChannelState.NO_DEVICE ||
+        fun recreatesOnIntent(state: VoiceChannelState, inStateMs: Long, streamAgeMs: Long): Boolean =
+            (state == VoiceChannelState.NO_DEVICE && streamAgeMs >= FRESH_STREAM_MS) ||
                 (state == VoiceChannelState.STARTING && inStateMs >= STARTING_GRACE_MS)
     }
 }

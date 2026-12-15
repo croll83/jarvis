@@ -350,6 +350,34 @@ class VoiceStartTest {
         assertSame(l.attempt, dup.attempt)
     }
 
+    @Test fun launchAppFirst_alreadyDone_thenItsIntent_isADuplicate() {
+        // LaunchApp prima dell'intent e tentativo già concluso (mappa tornata subito): l'intent di
+        // 50 ms dopo è dello stesso "Hey Meta". Un tentativo nuovo, col solo intent, a 2 s
+        // avvierebbe la live sopra la mappa appena mostrata
+        val a = attempts()
+        val l = a.onInvocation().attempt
+        assertTrue(a.finish(l, VoiceOutcome.NavMapShown))
+        now += 50
+        val i = a.onIntent()
+        assertTrue(i.duplicate)
+        assertFalse(i.isNew)
+        assertSame(l, i.attempt)
+        // Oltre la finestra dei doppioni è un tentativo nuovo (intent_doesNotJoinAFinishedAttempt)
+        now += VoiceStartPolicy.INTENT_DEDUP_MS
+        assertTrue(a.onIntent().isNew)
+    }
+
+    @Test fun launchAppFirst_stillRunning_thenItsIntent_joins() {
+        val a = attempts()
+        val l = a.onInvocation().attempt
+        now += 50
+        val i = a.onIntent()
+        assertFalse(i.duplicate)
+        assertFalse(i.isNew)
+        assertSame(l, i.attempt)
+        assertTrue(l.intentSeen)
+    }
+
     @OptIn(ExperimentalCoroutinesApi::class)
     @Test fun lateLaunchApp_afterIntentOnlyStart_getsThatOutcome_once() {
         // Solo l'intent per 2 s, avvio; il LaunchApp arriva dopo (canale ricreato): si aggancia,

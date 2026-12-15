@@ -76,7 +76,7 @@ class VoiceReviveTest {
         assertEquals(VoiceRevive.STARTING_GRACE_MS, r.dueIn(true, STARTING, inStateMs = 0, now = 0))
     }
 
-    @Test fun listeningOrALinkChange_resetsTheBackoff() {
+    @Test fun linkChange_resetsTheBackoff() {
         val r = VoiceRevive()
         var now = 0L
         repeat(5) { r.onRecreate(now); now += 30_000 }
@@ -86,23 +86,63 @@ class VoiceReviveTest {
         assertEquals(0L, r.dueIn(true, NO_DEVICE, inStateMs = 60_000, now = now))
     }
 
+    private val old = 600_000L
+
     @Test fun intent_recreatesAStuckChannelAtOnce() {
-        // 03:19:03: intent col canale NO_DEVICE, mai un LaunchApp
-        assertTrue(VoiceRevive.recreatesOnIntent(NO_DEVICE, inStateMs = 0))
-        assertTrue(VoiceRevive.recreatesOnIntent(NO_DEVICE, inStateMs = 62_000))
+        // 03:19:03: intent col canale NO_DEVICE (flusso aperto da minuti), mai un LaunchApp
+        assertTrue(VoiceRevive.recreatesOnIntent(NO_DEVICE, inStateMs = 0, streamAgeMs = old))
+        assertTrue(VoiceRevive.recreatesOnIntent(NO_DEVICE, inStateMs = 62_000, streamAgeMs = old))
         // Un'apertura appena partita (anche dall'intent di un attimo prima) si lascia finire
-        assertFalse(VoiceRevive.recreatesOnIntent(STARTING, inStateMs = 1_500))
-        assertTrue(VoiceRevive.recreatesOnIntent(STARTING, inStateMs = VoiceRevive.STARTING_GRACE_MS))
+        assertFalse(VoiceRevive.recreatesOnIntent(STARTING, inStateMs = 1_500, streamAgeMs = 1_500))
+        assertTrue(VoiceRevive.recreatesOnIntent(STARTING, inStateMs = VoiceRevive.STARTING_GRACE_MS, streamAgeMs = old))
         // In ascolto niente; in attesa di riapertura basta il kick che taglia l'attesa
-        assertFalse(VoiceRevive.recreatesOnIntent(LISTENING, inStateMs = 0))
-        assertFalse(VoiceRevive.recreatesOnIntent(REOPENING, inStateMs = 10_000))
-        assertFalse(VoiceRevive.recreatesOnIntent(WAITING_REGISTRATION, inStateMs = 10_000))
+        assertFalse(VoiceRevive.recreatesOnIntent(LISTENING, inStateMs = 0, streamAgeMs = old))
+        assertFalse(VoiceRevive.recreatesOnIntent(REOPENING, inStateMs = 10_000, streamAgeMs = old))
+        assertFalse(VoiceRevive.recreatesOnIntent(WAITING_REGISTRATION, inStateMs = 10_000, streamAgeMs = old))
     }
 
-    @Test fun twoIntentsOneAndAHalfSecondsApart_recreateOnce() {
-        // 03:19:03 e 03:19:05: il primo ricrea, il secondo trova l'apertura in corso
-        assertTrue(VoiceRevive.recreatesOnIntent(NO_DEVICE, inStateMs = 62_000))
-        assertFalse(VoiceRevive.recreatesOnIntent(STARTING, inStateMs = 1_515))
+    @Test fun twoIntents_81msOr1500msApart_recreateOnce() {
+        // Il primo intent ricrea il flusso fermo da minuti. Il flusso nuovo passa da STARTING a
+        // NO_DEVICE in 1 ms e resta lì 0,4-0,8 s prima dell'ascolto (diario del 14-15/12): il
+        // secondo intent (81 ms come alle 03:24, 1,5 s come alle 03:19) non lo richiude
+        assertTrue(VoiceRevive.recreatesOnIntent(NO_DEVICE, inStateMs = 62_000, streamAgeMs = old))
+        assertFalse(VoiceRevive.recreatesOnIntent(NO_DEVICE, inStateMs = 80, streamAgeMs = 81))
+        assertFalse(VoiceRevive.recreatesOnIntent(NO_DEVICE, inStateMs = 1_514, streamAgeMs = 1_515))
+        assertFalse(VoiceRevive.recreatesOnIntent(STARTING, inStateMs = 1_515, streamAgeMs = 1_515))
+        // Un flusso nuovo ancora fermo dopo FRESH_STREAM_MS è fermo davvero: l'intent lo ricrea
+        assertTrue(VoiceRevive.recreatesOnIntent(NO_DEVICE, inStateMs = 2_999, streamAgeMs = VoiceRevive.FRESH_STREAM_MS))
+    }
+
+    @Test fun shortListening_doesNotResetTheBackoff() {
+        // Canale che va in ascolto e cade dopo 1 s, a ogni giro: le distanze crescono comunque
+        val r = VoiceRevive()
+        var now = 1_000_000L
+        val gaps = mutableListOf<Long>()
+        repeat(6) {
+            val due = r.dueIn(true, NO_DEVICE, inStateMs = 60_000, now = now)!!
+            gaps += due
+            now += due
+            r.onRecreate(now)
+            r.onListening(now + 500)
+            r.onLeftListening(now + 1_500)
+        }
+        assertEquals(listOf(0L, 2_000L, 4_000L, 8_000L, 15_000L, 30_000L), gaps)
+        assertEquals(6, r.recreations)
+    }
+
+    @Test fun stableListening_resetsTheBackoff() {
+        val r = VoiceRevive()
+        var now = 0L
+        repeat(5) { r.onRecreate(now); now += 30_000 }
+        r.onListening(now)
+        now += VoiceRevive.STABLE_LISTENING_MS
+        r.onLeftListening(now)
+        assertEquals(0, r.recreations)
+        assertEquals(0L, r.dueIn(true, NO_DEVICE, inStateMs = 60_000, now = now))
+        // Uscire dall'ascolto senza esserci entrati non tocca niente
+        r.onRecreate(now)
+        r.onLeftListening(now + 60_000)
+        assertEquals(1, r.recreations)
     }
 
     @Test fun reconnectionAfterMinutes_recreatesWellBeforeTheOldTwoMinutes() {
