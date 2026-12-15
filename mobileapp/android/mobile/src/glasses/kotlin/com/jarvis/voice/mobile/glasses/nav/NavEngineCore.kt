@@ -374,8 +374,6 @@ class NavEngineCore(
         guidanceOffTicks = if (running) 0 else guidanceOffTicks + 1
         if (NavGuidance.guidanceLost(guidanceOffTicks)) {
             Log.w(TAG, "guida fermata dall'SDK da ${guidanceOffTicks * ROUTE_REFRESH_MS / 1000} s: navigazione chiusa")
-            gen++
-            session = null
             fail(NavError.SDK, "Guida interrotta dal navigatore")
             return
         }
@@ -481,6 +479,11 @@ class NavEngineCore(
     // ── fine ──────────────────────────────────────────────────────────────
 
     private fun fail(error: NavError, message: String) {
+        // Generazione chiusa (review della 0.7.3, punto 4): un percorso arrivato dopo il timeout del
+        // calcolo o dopo un errore dell'SDK non riaccende guida, voce, simulatore e posizione con lo
+        // stato in errore
+        gen++
+        session = null
         // Un errore Marco lo vede (lente, notifica): niente "Navigazione interrotta" dopo
         clearResume()
         teardown()

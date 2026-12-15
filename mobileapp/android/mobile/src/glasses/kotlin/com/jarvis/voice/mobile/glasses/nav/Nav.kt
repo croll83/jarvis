@@ -39,5 +39,13 @@ object Nav {
             previewRenderer ?: NavMapRenderer(app(context), tiles(context)).also { previewRenderer = it }
         }
 
+    /**
+     * Anteprima chiusa: il disegno suo va al GC con le sue bitmap (fino a circa 13 MB, review della
+     * 0.7.3, punto 9). Niente `release()`: svuoterebbe anche la cache dei tile della lente.
+     */
+    fun dropPreviewRenderer() {
+        synchronized(this) { previewRenderer = null }
+    }
+
     private fun app(context: Context): Application = context.applicationContext as Application
 }

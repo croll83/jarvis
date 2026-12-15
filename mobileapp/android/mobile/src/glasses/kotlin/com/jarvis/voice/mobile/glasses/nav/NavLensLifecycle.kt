@@ -1,5 +1,21 @@
 package com.jarvis.voice.mobile.glasses.nav
 
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+
+/**
+ * Stato del motore col numero della navigazione, per chi lo raccoglie (GlassesLink). Uno StateFlow
+ * non riemette un valore uguale, e [NavState.Routing] e [NavState.Error] sono data class: la stessa
+ * destinazione riavviata durante il calcolo, o due errori uguali di fila, non arrivavano al
+ * collector e il confine fra le due navigazioni si perdeva (review della 0.7.3, punto 2). Qui ogni
+ * numero nuovo è un'emissione anche con lo stato uguale. Il motore cambia il numero prima dello
+ * stato: per un attimo può arrivare lo stato vecchio col numero nuovo (o il contrario), e
+ * [NavLensLifecycle] lo regge (una pulizia per numero).
+ */
+fun navStatesWithId(state: StateFlow<NavState>, navId: StateFlow<Long>): Flow<Pair<NavState, Long>> =
+    combine(state, navId) { st, id -> st to id }
+
 /**
  * Inizio e fine di ogni navigazione per la lente (0.7.3). Logica pura, test JVM.
  *

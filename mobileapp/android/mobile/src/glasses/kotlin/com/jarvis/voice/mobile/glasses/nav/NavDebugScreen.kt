@@ -225,21 +225,26 @@ fun NavDebugScreen(onClose: () -> Unit) {
         }
         // Disegno suo, non quello del pilota della lente: zoom, direzione e previsione non si mescolano
         val renderer = Nav.previewRenderer(ctx)
-        while (true) {
-            // Disegno (decodifica dei tile compresa) fuori dal thread principale; copia sotto il
-            // lock del renderer, così un pilota della lente partito nel frattempo non la sporca
-            val f = withContext(Dispatchers.Default) {
-                runCatching {
-                    renderer.snapshot(
-                        engine.state.value, engine.location.value, NavFrameMode.FULL, SystemClock.elapsedRealtime(),
-                        NavRenderOptions(style = NavMapStyle(view3d = prefs.view3d, roadGain = prefs.roadGain)),
-                    )
-                }.getOrNull()
+        try {
+            while (true) {
+                // Disegno (decodifica dei tile compresa) fuori dal thread principale; copia sotto il
+                // lock del renderer, così un pilota della lente partito nel frattempo non la sporca
+                val f = withContext(Dispatchers.Default) {
+                    runCatching {
+                        renderer.snapshot(
+                            engine.state.value, engine.location.value, NavFrameMode.FULL, SystemClock.elapsedRealtime(),
+                            NavRenderOptions(style = NavMapStyle(view3d = prefs.view3d, roadGain = prefs.roadGain)),
+                        )
+                    }.getOrNull()
+                }
+                frame = f?.bitmap
+                frameInfo = f?.info?.let { "fotogramma ${it.seq}, disegno ${it.drawMs} ms, tile mancanti ${it.tilesMissing}" }
+                    ?: "nessun fotogramma (navigazione ferma o disegno non pronto)"
+                delay(1_000)
             }
-            frame = f?.bitmap
-            frameInfo = f?.info?.let { "fotogramma ${it.seq}, disegno ${it.drawMs} ms, tile mancanti ${it.tilesMissing}" }
-                ?: "nessun fotogramma (navigazione ferma o disegno non pronto)"
-            delay(1_000)
+        } finally {
+            // Schermata chiusa o servizio acceso: il disegno dell'anteprima non resta in memoria
+            Nav.dropPreviewRenderer()
         }
     }
 

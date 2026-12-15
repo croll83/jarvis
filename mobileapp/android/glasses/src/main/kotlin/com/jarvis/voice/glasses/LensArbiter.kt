@@ -59,6 +59,13 @@ data class NavLensInput(
      * manovra resta aperta finché la chiave non cambia (sezione 10). null = non nota.
      */
     val maneuverKey: String? = null,
+    /**
+     * Card nera della navigazione ([LensCard.Kind.NAV] con un fotogramma tutto nero): in "solo
+     * vicino alle manovre", fra due manovre troppo vicine per chiudere la sessione, va sulla lente
+     * al posto della mappa (sulla lente il nero non si vede: come spenta, senza riaperture). null =
+     * la mappa come prima della correzione.
+     */
+    val dark: LensCard? = null,
 )
 
 /** Ingressi dell'arbitro a un istante. Le card sono quelle che GlassesLink costruisce già oggi. */

@@ -25,13 +25,18 @@ package com.jarvis.voice.glasses
  *  - **fra due manovre** ([State.keepLens], per "solo vicino alle manovre"): la sessione si chiude
  *    solo se resterebbe chiusa almeno [Config.minOffS], calcolato alla chiusura con la riapertura
  *    [Config.reopenLeadS] prima della FM (sessione e collegamento veloce costano circa 1,5 s);
- *    altrimenti la lente resta con la mappa (piccola se la fascia è accesa). Da chiusa, la lente si
- *    riapre a [Config.openS] più [Config.reopenLeadS] secondi dalla manovra;
+ *    altrimenti la sessione resta aperta e la lente resta nera (fix della review della 0.7.3: con la
+ *    mappa tenuta, in città "solo vicino alle manovre" era identico a "mappa sempre"). Da chiusa
+ *    o nera, la mappa torna a [Config.openS] più [Config.reopenLeadS] secondi dalla manovra
+ *    ([State.reopening]);
  *  - [State.untilOpenS]: secondi stimati all'apertura della FM, per la fascia piccola (piena poco
  *    prima dell'apertura) e per il disegno.
  *
- * Con 30 km/h: manovre ogni 150 m (18 s) restano un tratto solo di mappa piena; ogni 350 m (42 s)
- * circa 19 s di fascia piccola o di lente spenta.
+ * Con 30 km/h (simulazione sulla classe compilata): manovre ogni 150 m (18 s) restano un tratto
+ * solo di mappa piena; ogni 350 m (42 s) circa 18 s di FM chiusa, cioè circa 14 s di fascia piccola
+ * ("mappa sempre") o circa 13 s di lente nera più 5 s di mappa in anticipo ("solo vicino alle
+ * manovre"); ogni 600 m (72 s) circa 43 s di lente spenta. Sopra i 40 km/h con manovre ogni
+ * 150-350 m la FM resta aperta: il limite è fisico, non delle soglie.
  *
  * Strada veloce: velocità sopra [Config.fastMps] (50 km/h); si torna in città solo sotto
  * [Config.townMps] (40 km/h), così a 50 km/h la soglia non salta tra 300 e 800 m a ogni fix.
@@ -73,8 +78,10 @@ class ManeuverWindow(private val config: Config = Config()) {
     /**
      * Esito: [open] aperta; [released] chiusa solo perché rilasciata dopo [Config.maxOpenMs];
      * [untilOpenS] secondi stimati all'apertura per la manovra corrente (0 o meno = adesso, null =
-     * ignoto); [keepLens] = FM chiusa ma la lente resta con la mappa anche in "solo vicino alle
-     * manovre" (intervallo troppo corto per chiudere la sessione, o riapertura in anticipo).
+     * ignoto); [keepLens] = FM chiusa ma la sessione resta aperta anche in "solo vicino alle
+     * manovre" (intervallo troppo corto per chiudere la sessione, o riapertura in anticipo);
+     * [reopening] = la FM si apre entro [Config.reopenLeadS]: in "solo vicino alle manovre" la mappa
+     * torna già adesso, prima solo la lente nera (sessione aperta, niente sulla lente).
      */
     data class State(
         val open: Boolean,
@@ -82,7 +89,11 @@ class ManeuverWindow(private val config: Config = Config()) {
         val released: Boolean = false,
         val untilOpenS: Int? = null,
         val keepLens: Boolean = false,
+        val reopening: Boolean = false,
     )
+
+    /** Secondi di anticipo della riapertura della lente prima della FM ("solo vicino alle manovre"). */
+    val reopenLeadS: Int get() = config.reopenLeadS
 
     private var openSince: Long? = null
     private var releaseUntil = 0L
@@ -159,7 +170,7 @@ class ManeuverWindow(private val config: Config = Config()) {
             openSince = null
             // Da chiusa: la lente si riapre poco prima della FM ("solo vicino alle manovre")
             val lead = untilOpen != null && untilOpen <= config.reopenLeadS
-            return State(false, reason, untilOpenS = untilOpen, keepLens = shortGap || lead)
+            return State(false, reason, untilOpenS = untilOpen, keepLens = shortGap || lead, reopening = lead)
         }
         val imminent = imminent(distanceToStepM, timeToStepS, walking)
         if (nowMs < releaseUntil && !imminent) return State(false, reason, released = true, untilOpenS = untilOpen)
