@@ -95,7 +95,9 @@ class JarvisForegroundService : LifecycleService() {
         // (glasses: permesso concesso dopo l'avvio), ma solo dal riarmo chiesto con l'app visibile
         // (ACTION_REARM): da telecomando o FCM a telefono bloccato fallirebbe e basta, e il
         // percorso del microfono (T6b) resta quello di prima. Un rifiuto lì non ferma niente.
-        val rearmWanted = !micArmed || (intent?.action == ACTION_REARM && lacksLocation())
+        // Riarmo anche per togliere il tipo location rimasto dopo la navigazione (0.7.3: prima la
+        // richiesta del bridge a fine navigazione non faceva niente con il microfono già preso)
+        val rearmWanted = !micArmed || (intent?.action == ACTION_REARM && (lacksLocation() || extraLocation()))
         if (intent != null && !lensShow && rearmWanted && !rearm() && !micArmed && !fresh &&
             GlassesBridgeProvider.bridge.onRearmFailed(this, intent)
         ) {
@@ -238,6 +240,12 @@ class JarvisForegroundService : LifecycleService() {
     private fun lacksLocation(): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
         return GlassesBridgeProvider.bridge.locationUpgradeWanted(this)
+    }
+
+    /** Il service ha il tipo location senza più bisogno (glasses, navigazione finita): un riarmo lo toglie. */
+    private fun extraLocation(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
+        return GlassesBridgeProvider.bridge.locationDowngradeWanted(this)
     }
 
     companion object {

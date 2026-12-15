@@ -64,6 +64,12 @@ interface GlassesBridge {
     fun locationUpgradeWanted(context: Context): Boolean = false
 
     /**
+     * Il service ha il tipo location ma non serve più (glasses: navigazione finita con "Posizione
+     * del telefono per Jarvis" spenta): un riarmo lo toglie. Standard: mai.
+     */
+    fun locationDowngradeWanted(context: Context): Boolean = false
+
+    /**
      * Esito di startForeground: [armed] = il service ha il tipo microphone (il microfono si può
      * usare anche a telefono bloccato). Chiamato a ogni avvio e a ogni riarmo, prima di
      * [onServiceCreate] al primo avvio.

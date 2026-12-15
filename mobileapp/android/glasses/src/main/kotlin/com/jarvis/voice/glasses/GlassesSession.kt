@@ -168,11 +168,12 @@ class GlassesSession(private val scope: CoroutineScope) {
 
     /**
      * Mappa piena ([LensCard.Kind.NAV]) con il tasto "Nascondi" sotto l'immagine (true) oppure con
-     * la sola immagine dentro una flexBox con onClick (false). Prima prova di N0: se la flexBox
-     * cliccabile conta come contenuto interattivo (Select e Capture arrivano, il tocco non mette in
-     * pausa), il tasto non serve e la mappa resta 600x600.
+     * la sola immagine dentro una flexBox con onClick (false). Dalla 0.7.3 sempre false (decisione
+     * di Marco dopo il P1 bis del 15/12: il tasto non serve, la mappa si chiude col medio): la
+     * mappa resta 600x600. Resta [NON VERIFICATO] che la flexBox cliccabile conti come contenuto
+     * interattivo (Select e Capture arrivano, il tocco non mette in pausa).
      */
-    @Volatile var navButton: () -> Boolean = { true }
+    @Volatile var navButton: () -> Boolean = { false }
 
     /** Durata dell'ultimo sendContent (riuscito o no), in ms. */
     @Volatile var lastSendMs: Long = 0L
@@ -223,11 +224,39 @@ class GlassesSession(private val scope: CoroutineScope) {
      */
     val pausedWithoutLens: StateFlow<Boolean> = _pausedWithoutLens.asStateFlow()
 
-    /** Apre (o riprende) sessione e lente. true = pronta per [show]. */
+    /**
+     * Apre (o riprende) sessione e lente. true = pronta per [show]. Un'apertura cancellata a metà
+     * (servizio fermato, scadenza del chiamante) smonta quello che ha aperto e lascia FAILED: prima
+     * lo stato restava OPENING e nessuno riapriva più la lente (0.7.3).
+     */
     suspend fun open(): Boolean = mutex.withLock {
         displayWanted = true
-        openLocked()
+        opens++
+        try {
+            openLocked()
+        } catch (e: CancellationException) {
+            Log.w(tag, "apertura interrotta: sessione smontata")
+            teardown()
+            if (_status.value == Status.OPENING || _status.value == Status.WAITING_DEVICE) {
+                _error.value = "Apertura della lente interrotta: riprovo."
+                _status.value = Status.FAILED
+            }
+            throw e
+        }
     }
+
+    /** Aperture chieste da quando esiste la sessione (per il log dei contatori della navigazione). */
+    @Volatile private var opens = 0
+
+    /**
+     * Contatori per il log della navigazione (0.7.3): se crescono da una navigazione all'altra c'è
+     * una perdita. Niente dati personali.
+     */
+    fun debugCounters(): String =
+        "sessione=${if (session != null) 1 else 0} stato=${_status.value} lente=${if (display != null) 1 else 0} " +
+            "lavori=${sessionJobs.count { it.isActive }}+${if (displayJob?.isActive == true) 1 else 0}+${inputsJobs.count { it.isActive }}" +
+            "${if (reconnectJob?.isActive == true) " riaggancio" else ""} aperture=$opens"
+
 
     /** Senza [displayWanted] (riaggancio a lente spenta) riapre solo la sessione: true = sessione pronta. */
     private suspend fun openLocked(): Boolean {

@@ -139,6 +139,9 @@ interface NavFrameSource {
     /** Libera le bitmap (fine navigazione). Il [render] successivo le ricrea. */
     fun release()
 
+    /** Contatori per il log della navigazione (bitmap tenute, fotogrammi), 0.7.3. */
+    fun debugCounters(): String = ""
+
     companion object {
         /** Bitmap per modo: adottata, mandata, più una libera per disegnare. */
         const val BUFFERS = 3

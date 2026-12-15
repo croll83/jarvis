@@ -56,7 +56,9 @@ class AndroidNavPainter : NavPainter<Bitmap> {
         canvas = target
         width = w
         height = h
-        // Il Canvas si riusa a ogni fotogramma: matrice da capo
+        // Il Canvas si riusa a ogni fotogramma: niente ritagli rimasti da un disegno interrotto,
+        // matrice da capo
+        target.restoreToCount(1)
         target.setMatrix(null)
         if (scale != 1f) target.scale(scale, scale)
         imageGain(1f)
@@ -67,6 +69,7 @@ class AndroidNavPainter : NavPainter<Bitmap> {
 
     override fun clear(color: Int) = c.drawColor(color)
     override fun save() { c.save() }
+    override fun restoreAll() { canvas?.restoreToCount(1) }
     override fun restore() = c.restore()
     override fun translate(dx: Float, dy: Float) = c.translate(dx, dy)
     override fun rotate(degrees: Float) = c.rotate(degrees)

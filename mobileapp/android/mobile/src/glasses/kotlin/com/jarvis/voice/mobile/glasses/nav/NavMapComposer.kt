@@ -116,6 +116,25 @@ class NavMapComposer<I>(
     ): NavComposition {
         p.clear(BLACK)
         val key = StringBuilder(mode.name)
+        return try {
+            composeState(p, state, fix, mode, nowMs, attribution, style, key)
+        } catch (e: RuntimeException) {
+            // Disegno interrotto a metà: niente ritagli né trasformazioni lasciati al Canvas riusato
+            p.restoreAll()
+            throw e
+        }
+    }
+
+    private fun composeState(
+        p: NavPainter<I>,
+        state: NavState,
+        fix: NavFix?,
+        mode: NavFrameMode,
+        nowMs: Long,
+        attribution: String,
+        style: NavMapStyle,
+        key: StringBuilder,
+    ): NavComposition {
         return when (state) {
             is NavState.Guiding -> guiding(p, state, fix, mode, nowMs, attribution, key, style)
             is NavState.Routing -> {

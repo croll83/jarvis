@@ -153,10 +153,20 @@ class GlassesControlsTest {
 
     // ── navigazione (DESIGN-navigazione.md, sezione 9) ──
 
-    @Test fun navTap_onMap_hides() {
+    @Test fun navTap_onMap_doesNothing() {
+        // Dalla 0.7.3 (P1 bis del 15/12): niente "nascondi" col pinch dell'indice né col tocco; la
+        // mappa si chiude col medio (Back di sistema)
         for (tap in Tap.entries) for (layer in listOf(LensLayer.NAV, LensLayer.MANEUVER)) {
-            assertEquals(Action.HIDE_NAV, GlassesControls.decideNavTap(tap, layer, busy = false, ready = true, live = false, state = HeadState.IDLE))
+            assertEquals(Action.NONE, GlassesControls.decideNavTap(tap, layer, busy = false, ready = true, live = false, state = HeadState.IDLE))
         }
+    }
+
+    @Test fun navTap_neverHides() {
+        for (tap in Tap.entries) for (layer in LensLayer.entries + listOf(null)) for (busy in listOf(true, false))
+            for (ready in listOf(true, false)) for (live in listOf(true, false)) {
+                val a = GlassesControls.decideNavTap(tap, layer, busy, ready, live, if (live) HeadState.LISTENING else HeadState.IDLE)
+                assertTrue("$tap $layer busy=$busy ready=$ready live=$live: $a", a != Action.HIDE_NAV)
+            }
     }
 
     @Test fun navTap_notOnMap_orBusy_orNotReady_asToday() {

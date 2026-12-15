@@ -14,7 +14,7 @@ package com.jarvis.voice.glasses
  * | 3 manovra | - | `NAV` pieno |
  * | 4 contenuto | il contenuto per al più [CONTENT_MAX_MS] (liste con scelta: finché si sceglie) | in coda |
  * | 5 live o turno | `NAV_STRIP` con il testo della live | `NAV` pieno |
- * | 6 navigazione | `NAV` pieno con "mappa sempre" o [NavLensInput.peek], niente con "solo manovre" | `NAV` pieno |
+ * | 6 navigazione | `NAV` pieno con "mappa sempre" o [NavLensInput.peek], niente con "solo manovre" (salvo [ManeuverWindow.State.keepLens]) | `NAV` pieno |
  *
  * Sopra tutti, livello 0: [LensArbiterInput.urgent] (domanda locale di chi indossa, "Fermo la
  * navigazione?"), anche dentro la FM.
@@ -54,7 +54,7 @@ class LayeredLensArbiter(private val window: ManeuverWindow = ManeuverWindow()) 
         input.urgent?.let { u ->
             val w = window.update(
                 now, nav.distanceToStepM, nav.timeToStepS, nav.speedMps, nav.walking,
-                nav.startedAtMs, nav.reroutedAtMs, nav.rerouting, nav.arrived,
+                nav.startedAtMs, nav.reroutedAtMs, nav.rerouting, nav.arrived, maneuverKey = nav.maneuverKey,
             )
             lastWindow = w
             contentLastAt = null
@@ -65,7 +65,7 @@ class LayeredLensArbiter(private val window: ManeuverWindow = ManeuverWindow()) 
             input.content?.let { it.tag.isEmpty() || it.tag !in retired } == true
         val w = window.update(
             now, nav.distanceToStepM, nav.timeToStepS, nav.speedMps, nav.walking,
-            nav.startedAtMs, nav.reroutedAtMs, nav.rerouting, nav.arrived, queued,
+            nav.startedAtMs, nav.reroutedAtMs, nav.rerouting, nav.arrived, queued, nav.maneuverKey,
         )
         lastWindow = w
         val full = nav.full?.takeIf { !nav.hiddenUntilWindow }
@@ -133,8 +133,10 @@ class LayeredLensArbiter(private val window: ManeuverWindow = ManeuverWindow()) 
             return if (strip != null) decision(LensStatus.navStrip(strip, live), LensLayer.LIVE)
             else decision(live, LensLayer.LIVE)
         }
-        // 6. navigazione
-        if (full != null && (nav.mode == LensNavMode.ALWAYS || nav.peek)) return decision(full, LensLayer.NAV)
+        // 6. navigazione. "Solo vicino alle manovre" fuori dalla FM: lente spenta, tranne fra due
+        // manovre troppo vicine per chiudere la sessione e poco prima della FM (riapertura in
+        // anticipo), vedi ManeuverWindow.State.keepLens
+        if (full != null && (nav.mode == LensNavMode.ALWAYS || nav.peek || w.keepLens)) return decision(full, LensLayer.NAV)
         return decision(null, LensLayer.NONE)
     }
 

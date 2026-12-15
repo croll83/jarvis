@@ -54,6 +54,11 @@ data class NavLensInput(
      * 6 vale come [LensNavMode.ALWAYS] anche in "solo vicino alle manovre".
      */
     val peek: Boolean = false,
+    /**
+     * Chiave della manovra corrente (`NavManeuverKey`): la finestra di manovra aperta per una
+     * manovra resta aperta finché la chiave non cambia (sezione 10). null = non nota.
+     */
+    val maneuverKey: String? = null,
 )
 
 /** Ingressi dell'arbitro a un istante. Le card sono quelle che GlassesLink costruisce già oggi. */
