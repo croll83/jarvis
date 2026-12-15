@@ -44,12 +44,28 @@ data class NavFrameInfo(
     val moving: Boolean,
     /** Tile che mancavano in cache al momento del disegno (disegnati come nero). */
     val tilesMissing: Int = 0,
+    /** Scala della bitmap rispetto a [NavFrameMode] (1 = piena, sotto 1 = fotogramma ridotto). */
+    val scale: Float = 1f,
+    /** Metri di avanzamento stimato disegnati ([NavPredict]), 0 = posizione del fix. */
+    val advancedM: Int = 0,
+)
+
+/**
+ * Come disegnare un fotogramma (DESIGN-navigazione.md, sezione 9).
+ *  - [leadMs]: ritardo da compensare, si disegna per `nowMs + leadMs` ([NavPredict]);
+ *  - [style]: vista 3D e guadagno dei tile ([NavMapStyle]);
+ *  - [scale]: bitmap più piccola (es. 0,8 = 480x416 per FULL_BUTTON) col collegamento lento.
+ */
+data class NavRenderOptions(
+    val leadMs: Long = 0L,
+    val style: NavMapStyle = NavMapStyle(),
+    val scale: Float = 1f,
 )
 
 /**
  * Un fotogramma: [bitmap] OPACA (`setHasAlpha(false)`, nero pieno dove non c'è niente: sul display
  * additivo il nero è trasparente, e l'SDK DAT la manda in JPEG 85 invece che in PNG), misura
- * [NavFrameMode.width] x [NavFrameMode.height].
+ * [NavFrameMode.width] x [NavFrameMode.height] per [NavFrameInfo.scale].
  */
 class NavFrame(val bitmap: Bitmap, val info: NavFrameInfo)
 
@@ -72,9 +88,10 @@ interface NavFrameSource {
      * Disegna [state] con la posizione [fix] (null = ultima nota o nessuna) in [mode]. [nowMs] in
      * `SystemClock.elapsedRealtime()`, per l'età del fix e le animazioni. Null solo per
      * [NavState.Idle]; [NavState.Routing], [NavState.Arrived] e [NavState.Error] danno un
-     * fotogramma di testo ("Calcolo il percorso", "Sei arrivato", messaggio d'errore).
+     * fotogramma di testo ("Calcolo il percorso", "Sei arrivato", messaggio d'errore). [options]:
+     * anticipo, vista e scala.
      */
-    fun render(state: NavState, fix: NavFix?, mode: NavFrameMode, nowMs: Long): NavFrame?
+    fun render(state: NavState, fix: NavFix?, mode: NavFrameMode, nowMs: Long, options: NavRenderOptions = NavRenderOptions()): NavFrame?
 
     /**
      * Il fotogramma [info] è stato mandato alla lente: da qui ripartono [NavFrameInfo.shiftSincePx]
@@ -92,7 +109,7 @@ interface NavFrameSource {
      * Come [render] ma restituisce una COPIA della bitmap, fatta sotto lo stesso lock del disegno
      * (anteprima della schermata di debug a servizio spento). Mai dal thread principale.
      */
-    fun snapshot(state: NavState, fix: NavFix?, mode: NavFrameMode, nowMs: Long): NavFrame?
+    fun snapshot(state: NavState, fix: NavFix?, mode: NavFrameMode, nowMs: Long, options: NavRenderOptions = NavRenderOptions()): NavFrame?
 
     /** Libera le bitmap (fine navigazione). Il [render] successivo le ricrea. */
     fun release()

@@ -66,8 +66,20 @@ object NavSampleScenes {
         updatedAtMs = NOW_MS,
     )
 
-    /** Una scena: stato, posizione, modo. */
-    data class Scene(val name: String, val state: NavState, val fix: NavFix?, val mode: NavFrameMode)
+    /**
+     * Una scena: stato, posizione, modo e stile. Lo stile predefinito delle anteprime è quello
+     * della lente dalla 0.7.1 per la 2D (strade x2,2); le scene "lente3d" hanno la vista 3D.
+     */
+    data class Scene(
+        val name: String,
+        val state: NavState,
+        val fix: NavFix?,
+        val mode: NavFrameMode,
+        val style: NavMapStyle = NavMapStyle(view3d = false, roadGain = NavMapStyle.DEFAULT_GAIN),
+    )
+
+    /** Stile predefinito della lente dalla 0.7.1: 3D, strade x2,2. */
+    val LENS_3D = NavMapStyle(view3d = true, roadGain = NavMapStyle.DEFAULT_GAIN)
 
     fun all(): List<Scene> {
         val turnRight = NavStep(NavManeuver.TURN_RIGHT, "Via Dante", "Via Dante", stepNumber = 3)
@@ -101,6 +113,15 @@ object NavSampleScenes {
             Scene("14-strip-calcolo", NavState.Routing("Castello Sforzesco", NavTravelMode.DRIVING), null, NavFrameMode.STRIP),
             Scene("15-strip-arrivato", NavState.Arrived("Castello Sforzesco", NOW_MS), null, NavFrameMode.STRIP),
             Scene("16-strip-errore", NavState.Error(NavError.NETWORK, "Rete assente: riprovo fra poco"), null, NavFrameMode.STRIP),
+            // Dalla 0.7.1: la lente vera (mappa col tasto, 600x520) in 3D
+            Scene("17-lente3d-svolta-destra-poi-sinistra", guiding(320.0, turnRight, 150, thenLeft), fixAt(320.0, 8f), NavFrameMode.FULL_BUTTON, LENS_3D),
+            Scene("18-lente3d-rotonda-uscita-3-corsie", guiding(420.0, roundabout, 260), fixAt(420.0, 9f), NavFrameMode.FULL_BUTTON, LENS_3D),
+            Scene("19-lente3d-manovra-vicina", guiding(500.0, turnRight, 60), fixAt(500.0, 6f), NavFrameMode.FULL_BUTTON, LENS_3D),
+            Scene("20-lente3d-veloce-uscita-rampa", guiding(250.0, offRamp, 1_800, remainingM = 23_400, remainingS = 1_260), fixAt(250.0, 31f), NavFrameMode.FULL_BUTTON, LENS_3D),
+            Scene("21-lente3d-a-piedi", guiding(150.0, slightLeft, 40, mode = NavTravelMode.WALKING, remainingM = 900, remainingS = 720), fixAt(150.0, 1.3f), NavFrameMode.FULL_BUTTON, LENS_3D),
+            Scene("22-lente3d-ora", guiding(548.0, turnRight, 12), fixAt(548.0, 5f), NavFrameMode.FULL_BUTTON, LENS_3D),
+            Scene("23-lente2d-svolta-destra-poi-sinistra", guiding(320.0, turnRight, 150, thenLeft), fixAt(320.0, 8f), NavFrameMode.FULL_BUTTON),
+            Scene("24-lente3d-arrivato", NavState.Arrived("Castello Sforzesco", NOW_MS), null, NavFrameMode.FULL_BUTTON, LENS_3D),
         )
     }
 }

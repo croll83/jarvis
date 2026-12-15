@@ -14,10 +14,13 @@ package com.jarvis.voice.glasses
  * | 3 manovra | - | `NAV` pieno |
  * | 4 contenuto | il contenuto per al più [CONTENT_MAX_MS] (liste con scelta: finché si sceglie) | in coda |
  * | 5 live o turno | `NAV_STRIP` con il testo della live | `NAV` pieno |
- * | 6 navigazione | `NAV` pieno con "mappa sempre", niente con "solo manovre" | `NAV` pieno |
+ * | 6 navigazione | `NAV` pieno con "mappa sempre" o [NavLensInput.peek], niente con "solo manovre" | `NAV` pieno |
+ *
+ * Sopra tutti, livello 0: [LensArbiterInput.urgent] (domanda locale di chi indossa, "Fermo la
+ * navigazione?"), anche dentro la FM.
  *
  * Lente nascosta ([NavLensInput.hiddenUntilWindow]): niente navigazione, né mappa né banda, finché
- * il chiamante non toglie il flag (alla prossima FM, vedi [DefaultNavLensRecovery.onWindow]); gli
+ * il chiamante non toglie il flag (alla prossima manovra, vedi [DefaultNavLensRecovery.onManeuver]); gli
  * altri livelli restano come senza navigazione. Finché non c'è il primo fotogramma
  * ([NavLensInput.full] null) la FM non copre niente.
  *
@@ -48,6 +51,15 @@ class LayeredLensArbiter(private val window: ManeuverWindow = ManeuverWindow()) 
             return today(input)
         }
         val now = input.nowMs
+        input.urgent?.let { u ->
+            val w = window.update(
+                now, nav.distanceToStepM, nav.timeToStepS, nav.speedMps, nav.walking,
+                nav.startedAtMs, nav.reroutedAtMs, nav.rerouting, nav.arrived,
+            )
+            lastWindow = w
+            contentLastAt = null
+            return LensArbiterDecision(u, LensLayer.CONFIRM, maneuverWindow = w.open)
+        }
         // Qualcosa in coda per la manovra: solo allora la FM può rilasciarsi dopo la durata massima
         val queued = input.alert != null || input.confirm != null ||
             input.content?.let { it.tag.isEmpty() || it.tag !in retired } == true
@@ -122,7 +134,7 @@ class LayeredLensArbiter(private val window: ManeuverWindow = ManeuverWindow()) 
             else decision(live, LensLayer.LIVE)
         }
         // 6. navigazione
-        if (full != null && nav.mode == LensNavMode.ALWAYS) return decision(full, LensLayer.NAV)
+        if (full != null && (nav.mode == LensNavMode.ALWAYS || nav.peek)) return decision(full, LensLayer.NAV)
         return decision(null, LensLayer.NONE)
     }
 
@@ -154,6 +166,7 @@ class LayeredLensArbiter(private val window: ManeuverWindow = ManeuverWindow()) 
 
     /** L'ordine di oggi (`GlassesLink.currentCard()` della 0.6.7), senza navigazione. */
     private fun today(input: LensArbiterInput): LensArbiterDecision {
+        input.urgent?.let { return LensArbiterDecision(it, LensLayer.CONFIRM, maneuverWindow = false) }
         input.alert?.let { return LensArbiterDecision(it, LensLayer.ALERT, maneuverWindow = false) }
         input.confirm?.let { return LensArbiterDecision(it, LensLayer.CONFIRM, maneuverWindow = false) }
         input.content?.let { return LensArbiterDecision(it, LensLayer.CONTENT, maneuverWindow = false) }

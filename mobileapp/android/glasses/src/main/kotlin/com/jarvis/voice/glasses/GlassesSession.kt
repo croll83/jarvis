@@ -178,6 +178,14 @@ class GlassesSession(private val scope: CoroutineScope) {
     @Volatile var lastSendMs: Long = 0L
         private set
 
+    /**
+     * Errore dell'ultimo sendContent fallito (nome DAT e descrizione, oppure l'eccezione), null se
+     * è riuscito. Il DAT 1.1.1 chiude l'attesa a 5 s con RENDERING_FAILED "Timeout waiting for
+     * display response" (javap, `DisplaySessionImpl.sendDisplayOperation`).
+     */
+    @Volatile var lastSendError: String? = null
+        private set
+
     private val _inputs = MutableStateFlow(InputsStatus.OFF)
     /** Stato dei comandi degli occhiali sulla sessione aperta. */
     val inputs: StateFlow<InputsStatus> = _inputs.asStateFlow()
@@ -662,18 +670,38 @@ class GlassesSession(private val scope: CoroutineScope) {
             throw e
         } catch (e: Exception) {
             Log.w(tag, "sendContent: ${e.javaClass.simpleName} ${e.message}")
+            lastSendError = e.javaClass.simpleName
             return false
         } finally {
             lastSendMs = SystemClock.elapsedRealtime() - t0
         }
         return result.fold(
-            onSuccess = { it },
+            onSuccess = { ok ->
+                lastSendError = if (ok) null else "rifiutato"
+                ok
+            },
             onFailure = { e, _ ->
                 Log.w(tag, "sendContent: ${e.name} ${e.description}")
+                lastSendError = "${e.name} ${e.description}".trim()
                 _error.value = GlassesErrors.display(e.name)
                 false
             },
         )
+    }
+
+    /**
+     * Sessione e lente rifatte da capo (navigazione con invii lenti, DESIGN-navigazione.md sezione
+     * 9): smonta e riapre sotto il mutex, così lo STOPPED della vecchia non conta come caduta (la
+     * sessione è già staccata). true = di nuovo pronta; l'ultima card la rimanda il pilota.
+     */
+    suspend fun recreate(): Boolean = mutex.withLock {
+        if (!wanted || !displayWanted) return@withLock false
+        endCheckJob?.cancel()
+        endCheckJob = null
+        reconnectJob?.cancel()
+        reconnectJob = null
+        teardown()
+        openLocked()
     }
 
     /**
@@ -960,12 +988,14 @@ class GlassesSession(private val scope: CoroutineScope) {
                     card.kind == LensCard.Kind.CONFIRM -> {
                         val no = { onConfirmTapped?.invoke(card, false); Unit }
                         val yes = { onConfirmTapped?.invoke(card, true); Unit }
+                        // "Conferma" per le conferme dell'hub, "Ferma" per la domanda della navigazione
+                        val yesLabel = card.actionLabel.ifEmpty { "Conferma" }
                         if (card.focus == ConfirmFocus.CONFIRM) {
                             button("Annulla", style = ButtonStyle.SECONDARY, iconName = IconName.X, onClick = no)
-                            button("Conferma", style = ButtonStyle.PRIMARY, iconName = IconName.CHECKMARK, onClick = yes, actionRole = ActionRole.PRIMARY)
+                            button(yesLabel, style = ButtonStyle.PRIMARY, iconName = IconName.CHECKMARK, onClick = yes, actionRole = ActionRole.PRIMARY)
                         } else {
                             button("Annulla", style = ButtonStyle.PRIMARY, iconName = IconName.X, onClick = no, actionRole = ActionRole.PRIMARY)
-                            button("Conferma", style = ButtonStyle.SECONDARY, iconName = IconName.CHECKMARK, onClick = yes)
+                            button(yesLabel, style = ButtonStyle.SECONDARY, iconName = IconName.CHECKMARK, onClick = yes)
                         }
                     }
                     choices -> button(close, style = ButtonStyle.SECONDARY, iconName = IconName.X, onClick = { onCloseTapped?.invoke(card) })
@@ -997,8 +1027,9 @@ class GlassesSession(private val scope: CoroutineScope) {
      * [IMAGE_MAX_SIDE] né [bitmapOf] (sarebbero una codifica e una decodifica a ogni secondo). Il
      * DAT la comprime da sé (JPEG 85 se opaca).
      *  - [LensCard.Kind.NAV]: la mappa a tutto schermo. Con [navButton] sotto c'è "Nascondi" (il
-     *    contenuto interattivo sicuro, T8); senza, la sola immagine in una flexBox con onClick, la
-     *    prova P1: il tocco (senza Inputs) vale come il tasto dell'azione.
+     *    contenuto interattivo sicuro, T8): con i comandi degli occhiali accesi il suo onClick non
+     *    scatta mai e il pinch arriva come Select, che GlassesLink tratta come "nascondi" (P1 del
+     *    15/12). Senza, la sola immagine in una flexBox con onClick (prova da fare in P2).
      *  - [LensCard.Kind.NAV_STRIP]: la banda in alto, sotto titolo (stato), testo e meta della live e
  *    i suoi tasti.
  *  La mappa con il tasto arriva già alta 520 (NavFrameMode.FULL_BUTTON): immagine più tasto nei 600 px.

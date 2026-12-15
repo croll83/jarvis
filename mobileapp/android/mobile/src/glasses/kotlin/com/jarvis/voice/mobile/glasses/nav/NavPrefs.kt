@@ -8,7 +8,8 @@ import com.jarvis.voice.glasses.LensNavMode
  * `jarvis_glasses` (i preferiti hanno le coordinate di casa): vedi `glasses_backup_rules.xml` e
  * `glasses_data_extraction_rules.xml`. Mai nel repo, mai nei log.
  *
- * FISSATE: [lensMode] (la legge la lente) e [bluetoothAudio] (la legge il motore). Il resto
+ * FISSATE: [lensMode] (la legge la lente) e [bluetoothAudio] (la legge il motore). Dalla 0.7.1 anche
+ * vista 3D, guadagno delle strade, collegamento veloce e fotogramma ridotto (sezione 9). Il resto
  * (preferiti, voce durante le chiamate, ...) lo aggiunge il proprietario di questo file.
  */
 class NavPrefs(context: Context) {
@@ -56,6 +57,38 @@ class NavPrefs(context: Context) {
         }
         set(v) = prefs.edit().putString(KEY_PHONE_VOICE, v?.let { if (it) "on" else "off" }).apply()
 
+    /**
+     * Vista 3D della mappa sulla lente (inclinata, direzione in alto, come la guida di Google Maps):
+     * predefinita dalla 0.7.1 (P1 del 15/12, richiesta di Marco). Spenta = la 2D di prima.
+     */
+    var view3d: Boolean
+        get() = prefs.getBoolean(KEY_VIEW_3D, true)
+        set(v) = prefs.edit().putBoolean(KEY_VIEW_3D, v).apply()
+
+    /**
+     * Guadagno di luminosità delle strade ([NavMapStyle.roadGain]): 2,2 di partenza (strade al 55,
+     * 78 e 99%), regolabile da 1,0 a 2,6 nella schermata Navigazione per P2.
+     */
+    var roadGain: Float
+        get() = prefs.getFloat(KEY_ROAD_GAIN, NavMapStyle.DEFAULT_GAIN).coerceIn(NavMapStyle.MIN_GAIN, NavMapStyle.MAX_GAIN)
+        set(v) = prefs.edit().putFloat(KEY_ROAD_GAIN, v.coerceIn(NavMapStyle.MIN_GAIN, NavMapStyle.MAX_GAIN)).apply()
+
+    /**
+     * Collegamento veloce (MEDIUM, come la fotocamera) chiesto al DAT finché la mappa serve
+     * (GlassesLinkBoost). API interna del DAT: spegnibile qui se dà problemi.
+     */
+    var linkBoost: Boolean
+        get() = prefs.getBoolean(KEY_LINK_BOOST, true)
+        set(v) = prefs.edit().putBoolean(KEY_LINK_BOOST, v).apply()
+
+    /**
+     * Fotogramma ridotto (0,8: 480x416 invece di 600x520) in modalità ridotta, col collegamento
+     * lento. Se FILL non lo allarga sugli occhiali la mappa si vede più piccola: da guardare in P2.
+     */
+    var reducedFrame: Boolean
+        get() = prefs.getBoolean(KEY_REDUCED_FRAME, true)
+        set(v) = prefs.edit().putBoolean(KEY_REDUCED_FRAME, v).apply()
+
     /** Ultimo modo scelto nella schermata Navigazione. */
     var travelMode: NavTravelMode
         get() = prefs.getString(KEY_TRAVEL_MODE, null)
@@ -96,5 +129,9 @@ class NavPrefs(context: Context) {
         private const val KEY_SIM_SPEED = "simulation_speed"
         private const val KEY_FAVORITES = "favorites"
         private const val KEY_RESUME = "resume_session"
+        private const val KEY_VIEW_3D = "view_3d"
+        private const val KEY_ROAD_GAIN = "road_gain"
+        private const val KEY_LINK_BOOST = "link_boost"
+        private const val KEY_REDUCED_FRAME = "reduced_frame"
     }
 }

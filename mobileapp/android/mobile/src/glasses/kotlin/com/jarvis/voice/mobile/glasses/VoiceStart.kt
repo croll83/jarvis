@@ -10,6 +10,12 @@ sealed interface VoiceOutcome {
     /** C'era già un turno o una live degli occhiali: restano come sono (niente tap, niente stop). */
     data class AlreadyActive(val live: Boolean) : VoiceOutcome
 
+    /**
+     * Navigazione attiva con la mappa nascosta (chiusa col medio, pinch, "Solo voce"): la mappa
+     * torna sulla lente, niente live. Un secondo "Hey Meta" con la mappa visibile avvia la live.
+     */
+    data object NavMapShown : VoiceOutcome
+
     /** Non partito: [why] dice perché (nel log e nella risposta a Meta AI). */
     data class Failed(val why: Why, val mode: GlassesLink.Mode) : VoiceOutcome
 
@@ -120,6 +126,11 @@ object VoiceStartPolicy {
         val intentUnlocked: Boolean = false,
         /** Canale delle invocazioni in ascolto adesso. */
         val channelListening: Boolean = true,
+        /**
+         * Navigazione attiva, nessun turno né live, mappa non sulla lente
+         * (GlassesLink.navMapHidden): "Hey Meta, avvia Jarvis" riporta la mappa.
+         */
+        val navMapHidden: Boolean = false,
     )
 
     sealed interface Step {
@@ -132,6 +143,11 @@ object VoiceStartPolicy {
         data object Wake : Step
         /** Niente microfono possibile: notifica "premi Parla/Live" ed esito fallito. */
         data object AskTap : Step
+        /**
+         * Navigazione con la mappa nascosta: la mappa torna sulla lente (GlassesLink.showNavMap),
+         * dopo la risposta a Meta AI. Non serve il microfono.
+         */
+        data object ShowMap : Step
     }
 
     /** Solo l'intent può avviare: telefono sbloccato, canale non in ascolto, attesa passata. */
@@ -139,6 +155,12 @@ object VoiceStartPolicy {
         f.intentSeen && f.intentUnlocked && !f.channelListening && f.elapsedMs >= INTENT_ONLY_WAIT_MS
 
     fun decide(f: Facts, mode: GlassesLink.Mode): Step = when {
+        // Mappa nascosta: torna la mappa, senza microfono (DESIGN-navigazione.md, sezione 9). Solo
+        // col LaunchApp (o l'intent da solo, alle sue condizioni): l'intent si può falsificare.
+        f.navMapHidden && !f.busy ->
+            if (f.launchSeen || intentAloneMayStart(f)) Step.ShowMap
+            else if (f.elapsedMs >= LAUNCH_WAIT_MS) Step.Done(VoiceOutcome.Failed(VoiceOutcome.Why.NO_LAUNCH, mode))
+            else Step.Wait
         !f.micPermission -> Step.Done(VoiceOutcome.Failed(VoiceOutcome.Why.NO_MIC_PERMISSION, mode))
         // Un secondo "Hey Meta" non chiude e non riavvia: la live o il turno restano
         f.busy -> Step.Done(VoiceOutcome.AlreadyActive(f.live))
@@ -159,6 +181,7 @@ object VoiceStartPolicy {
             VoiceReply(true, if (o.mode == GlassesLink.Mode.LIVE) "Jarvis Live si avvia" else "Jarvis ti ascolta")
         is VoiceOutcome.AlreadyActive ->
             VoiceReply(true, if (o.live) "Jarvis Live è già attivo" else "Jarvis è già attivo")
+        VoiceOutcome.NavMapShown -> VoiceReply(true, NAV_MAP_REPLY)
         is VoiceOutcome.Failed -> VoiceReply(
             false,
             when (o.why) {
@@ -179,6 +202,9 @@ object VoiceStartPolicy {
      * successo, perché il tentativo continua e un fallimento lo mostra la notifica sul telefono.
      */
     fun pendingReply(): VoiceReply = VoiceReply(true, "Jarvis si sta avviando sul telefono")
+
+    /** Risposta a Meta AI quando torna la mappa. */
+    const val NAV_MAP_REPLY = "Mappa sulla lente"
 }
 
 /**

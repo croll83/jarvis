@@ -16,7 +16,7 @@ val navSources by tasks.registering(Sync::class) {
         include(
             "NavModel.kt", "NavFrameSource.kt", "MapTileSource.kt", "TileMath.kt", "NavMapZoom.kt",
             "NavMapText.kt", "ManeuverGlyphs.kt", "NavMapPainter.kt", "NavMapComposer.kt",
-            "NavMapTilesClient.kt",
+            "NavMapTilesClient.kt", "GroundProjection.kt",
         )
     }
     from(navTest) { include("NavSampleScenes.kt") }

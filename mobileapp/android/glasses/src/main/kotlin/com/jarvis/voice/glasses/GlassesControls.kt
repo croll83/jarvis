@@ -91,6 +91,10 @@ object GlassesControls {
         DISMISS,
         PAGE_PREV,
         PAGE_NEXT,
+        /** Navigazione: mappa nascosta fino alla prossima manovra (la voce continua). */
+        HIDE_NAV,
+        /** Navigazione: domanda locale "Fermo la navigazione?" col fuoco su Annulla. */
+        ASK_STOP_NAV,
         NONE,
     }
 
@@ -142,6 +146,31 @@ object GlassesControls {
             state == HeadState.CONNECTING -> Action.NONE
             else -> Action.TAP
         }
+    }
+
+    /**
+     * Tocco con la navigazione attiva (DESIGN-navigazione.md, sezione 9, dopo P1 del 15/12). Con la
+     * mappa sulla lente ([layer] NAV o MANEUVER), sessione pronta ([ready]) e nessun turno o live
+     * ([busy]) il pinch dell'indice, il tocco e il doppio tocco sul touchpad nascondono la mappa
+     * fino alla prossima manovra: con i comandi accesi l'onClick del tasto "Nascondi" non scatta
+     * mai (T8), il pinch arriva come Select e prima finiva nel "tocco a riposo" che non faceva
+     * niente. Negli altri casi come [decideTap] (con la live il pinch resta il microfono muto).
+     */
+    fun decideNavTap(tap: Tap, layer: LensLayer?, busy: Boolean, ready: Boolean, live: Boolean, state: HeadState): Action {
+        val onMap = layer == LensLayer.NAV || layer == LensLayer.MANEUVER
+        if (onMap && ready && !busy) return Action.HIDE_NAV
+        return decideTap(tap, live, state)
+    }
+
+    /**
+     * Swipe con la navigazione attiva e la mappa sulla lente, senza turno né live: giù chiede
+     * "Fermo la navigazione?" (fermarla davvero vuole un secondo gesto sul tasto "Ferma"); gli altri
+     * versi non fanno niente (la mappa non ha pagine). null = non è la mappa: decide [decide].
+     */
+    fun decideNavSwipe(direction: GlassesInput.Direction, layer: LensLayer?, busy: Boolean, ready: Boolean): Action? {
+        val onMap = layer == LensLayer.NAV || layer == LensLayer.MANEUVER
+        if (!onMap || !ready || busy) return null
+        return if (direction == GlassesInput.Direction.DOWN) Action.ASK_STOP_NAV else Action.NONE
     }
 
     /**

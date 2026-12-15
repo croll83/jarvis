@@ -150,4 +150,33 @@ class GlassesControlsTest {
         assertTrue(GlassesErrors.inputs("XYZ").contains("XYZ"))
         assertTrue(GlassesErrors.session("SESSION_ENDED_BY_DEVICE").contains("Neural Band"))
     }
+
+    // ── navigazione (DESIGN-navigazione.md, sezione 9) ──
+
+    @Test fun navTap_onMap_hides() {
+        for (tap in Tap.entries) for (layer in listOf(LensLayer.NAV, LensLayer.MANEUVER)) {
+            assertEquals(Action.HIDE_NAV, GlassesControls.decideNavTap(tap, layer, busy = false, ready = true, live = false, state = HeadState.IDLE))
+        }
+    }
+
+    @Test fun navTap_notOnMap_orBusy_orNotReady_asToday() {
+        // Live in corso con la mappa: il pinch resta il microfono muto
+        assertEquals(Action.MUTE_TOGGLE, GlassesControls.decideNavTap(Tap.SINGLE, LensLayer.MANEUVER, busy = true, ready = true, live = true, state = HeadState.LISTENING))
+        assertEquals(Action.CLOSE, GlassesControls.decideNavTap(Tap.DOUBLE, LensLayer.NAV, busy = true, ready = true, live = true, state = HeadState.LISTENING))
+        // Conferma o live sulla lente, sessione non pronta: come senza navigazione
+        assertEquals(Action.DISMISS, GlassesControls.decideNavTap(Tap.SINGLE, LensLayer.CONFIRM, busy = false, ready = true, live = false, state = HeadState.IDLE))
+        assertEquals(Action.DISMISS, GlassesControls.decideNavTap(Tap.SINGLE, LensLayer.LIVE, busy = false, ready = true, live = false, state = HeadState.IDLE))
+        assertEquals(Action.DISMISS, GlassesControls.decideNavTap(Tap.SINGLE, LensLayer.NAV, busy = false, ready = false, live = false, state = HeadState.IDLE))
+        assertEquals(Action.DISMISS, GlassesControls.decideNavTap(Tap.SINGLE, null, busy = false, ready = true, live = false, state = HeadState.IDLE))
+    }
+
+    @Test fun navSwipe_downAsksToStop_othersNothing_onlyOnMap() {
+        assertEquals(Action.ASK_STOP_NAV, GlassesControls.decideNavSwipe(Direction.DOWN, LensLayer.NAV, busy = false, ready = true))
+        assertEquals(Action.ASK_STOP_NAV, GlassesControls.decideNavSwipe(Direction.DOWN, LensLayer.MANEUVER, busy = false, ready = true))
+        assertEquals(Action.NONE, GlassesControls.decideNavSwipe(Direction.UP, LensLayer.NAV, busy = false, ready = true))
+        assertEquals(Action.NONE, GlassesControls.decideNavSwipe(Direction.RIGHT, LensLayer.NAV, busy = false, ready = true))
+        assertEquals(null, GlassesControls.decideNavSwipe(Direction.DOWN, LensLayer.NAV, busy = true, ready = true))
+        assertEquals(null, GlassesControls.decideNavSwipe(Direction.DOWN, LensLayer.CONTENT, busy = false, ready = true))
+        assertEquals(null, GlassesControls.decideNavSwipe(Direction.DOWN, LensLayer.NAV, busy = false, ready = false))
+    }
 }

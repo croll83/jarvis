@@ -15,6 +15,7 @@ import com.jarvis.voice.glasses.DefaultNavLensRecovery
 import com.jarvis.voice.glasses.GlassesCamera
 import com.jarvis.voice.glasses.GlassesControls
 import com.jarvis.voice.glasses.GlassesInput
+import com.jarvis.voice.glasses.GlassesLinkBoost
 import com.jarvis.voice.glasses.GlassesLinkState
 import com.jarvis.voice.glasses.GlassesSdk
 import com.jarvis.voice.glasses.GlassesSession
@@ -49,9 +50,13 @@ import com.jarvis.voice.mobile.glasses.nav.NavFrameInfo
 import com.jarvis.voice.mobile.glasses.nav.NavFrameMode
 import com.jarvis.voice.mobile.glasses.nav.NavGuidance
 import com.jarvis.voice.mobile.glasses.nav.NavLensFrames
+import com.jarvis.voice.mobile.glasses.nav.NavLensPacer
 import com.jarvis.voice.mobile.glasses.nav.NavLog
+import com.jarvis.voice.mobile.glasses.nav.NavManeuverKey
+import com.jarvis.voice.mobile.glasses.nav.NavMapStyle
 import com.jarvis.voice.mobile.glasses.nav.NavMetrics
 import com.jarvis.voice.mobile.glasses.nav.NavPrefs
+import com.jarvis.voice.mobile.glasses.nav.NavRenderOptions
 import com.jarvis.voice.mobile.glasses.nav.NavState
 import com.jarvis.voice.mobile.glasses.nav.NavTravelMode
 import com.jarvis.voice.mobile.glasses.remote.RemoteDiary
@@ -136,6 +141,13 @@ import java.util.concurrent.atomic.AtomicInteger
  * da sé: quando riaprirla lo dice [DefaultNavLensRecovery] (2 s vicino alla manovra, 8 s altrimenti,
  * "contesa" dopo due chiusure rapide). La navigazione non tiene il turno o la live: [isBusy] resta
  * com'era, [isBusyOrNavigating] la conta.
+ *
+ * Dopo P1 del 15/12 (DESIGN-navigazione.md, sezione 9): ritmo degli invii della mappa dalla misura
+ * ([NavLensPacer]: 2, 1 o 0,5 fotogrammi al secondo, pausa dopo un timeout, modalità ridotta),
+ * posizione disegnata per l'istante in cui il fotogramma arriva (anticipo), collegamento veloce
+ * chiesto al DAT finché la mappa serve ([GlassesLinkBoost]), sessione ricreata se gli invii restano
+ * lenti; pinch o tocco sulla mappa = nascondi fino alla prossima manovra, swipe giù = "Fermo la
+ * navigazione?"; "Hey Meta, avvia Jarvis" con la mappa nascosta la riporta ([showNavMap]).
  */
 object GlassesLink {
     private const val TAG = "GlassesLink"
@@ -372,11 +384,45 @@ object GlassesLink {
     private const val NAV_DEFER_STEP_MAX_MS = 5_000L
     private const val NOTE_CONTESTED = "Lente usata da un'altra funzione"
     private const val NOTE_HIDDEN = "Mappa nascosta fino alla prossima manovra"
+    private const val NAV_INPUT_TAG = "JarvisNavInput"
+    /** "Hey Meta, avvia Jarvis" con la mappa nascosta: la mappa resta per tanto anche fuori dalle manovre. */
+    private const val NAV_PEEK_MS = 20_000L
+    /** La mappa è "sulla lente" se l'ultimo invio riuscito è più recente di così. */
+    private const val NAV_ON_LENS_MS = 8_000L
+    /** Domanda "Fermo la navigazione?": resta tanto, poi sparisce (vale Annulla). */
+    private const val NAV_STOP_ASK_MS = 10_000L
+    /** Collegamento veloce chiesto: prima di aprire la lente si aspetta al più tanto che arrivi. */
+    private const val NAV_LINK_WAIT_MS = 3_000L
+    /** Il fotogramma si disegna poco prima che possa partire (anticipo coerente con l'invio). */
+    private const val NAV_RENDER_AHEAD_MS = 150L
+    /** Fotogramma ridotto in modalità ridotta: 0,8 = 480x416 per la mappa col tasto. */
+    private const val NAV_REDUCED_SCALE = 0.8f
 
     private val arbiter = LayeredLensArbiter()
     private val navRecovery = DefaultNavLensRecovery()
     private val navFrames = NavLensFrames()
     private val navSendStats = NavLensFrames.SendStats()
+    /** Ritmo degli invii della mappa e ritardo stimato (solo dal pilota della lente). */
+    private val navPacer = NavLensPacer()
+    /** Sveglia del pilota per il prossimo invio della mappa. */
+    private var navPaceJob: Job? = null
+    /** Ultimo livello del collegamento visto (LOW, MEDIUM...), per il log e la riga `stato`. */
+    @Volatile private var navLink: String? = null
+    /** Ultimo invio riuscito di un fotogramma di navigazione (elapsedRealtime). */
+    @Volatile private var navLastOkAt = 0L
+    /** Peso dell'ultimo JPEG misurato, per il log dei falliti. */
+    @Volatile private var navLastJpegKiB: Int? = null
+    /** Mappa chiesta adesso ("Hey Meta"): livello 6 come "mappa sempre" fino a qui. */
+    @Volatile private var navPeekUntil = 0L
+    /** Il collegamento veloce è già stato aspettato per questa richiesta. */
+    private var navLinkWaited = false
+
+    /** Domanda locale "Fermo la navigazione?" (swipe giù sulla mappa): fuoco e scadenza. */
+    private class NavStopAsk(val until: Long) {
+        @Volatile var focus = ConfirmFocus.CANCEL
+        @Volatile var shownAt = 0L
+    }
+    @Volatile private var navStopAsk: NavStopAsk? = null
     private val navPrefs: NavPrefs by lazy { NavPrefs(appCtx) }
     /** Motore della navigazione, preso all'attach sul thread principale. */
     @Volatile private var navEngine: NavEngine? = null
@@ -405,7 +451,8 @@ object GlassesLink {
 
     /**
      * Mappa piena con il tasto "Nascondi" (true) o sola immagine cliccabile (false), vedi
-     * [GlassesSession.navButton]. Per la prova P1 dalla schermata di debug.
+     * [GlassesSession.navButton]. Con i comandi degli occhiali il tasto lo preme il pinch (Select,
+     * [runTap]); senza, il suo onClick. Dalla schermata di debug.
      */
     @Volatile var navLensButton = true
 
@@ -519,6 +566,8 @@ object GlassesLink {
         navEngine = runCatching { Nav.engine(appCtx) }
             .onFailure { Log.w(TAG, "motore della navigazione non disponibile: ${it.javaClass.simpleName}") }
             .getOrNull()
+        // Riga `stato` della navigazione: collegamento, cadenza, ritardo stimato, modalità ridotta
+        NavMetrics.lensStatus = { if (navActive()) navLensStatus() else null }
         // Processo morto a navigazione reale in corso (DESIGN 1.8): "Navigazione interrotta"
         runCatching { if (navEngine?.interrupted() != null) NavNotification.postInterrupted(appCtx) }
         // Comandi arrivati prima (o rimasti da un service precedente) non valgono più
@@ -713,11 +762,43 @@ object GlassesLink {
         lensKick.trySend(Unit)
     }
 
-    /** Nasconde la navigazione dalla lente fino alla prossima finestra di manovra (la voce continua). */
+    /** Nasconde la navigazione dalla lente fino alla prossima manovra (la voce continua). */
     fun hideNavLens(why: String = "telefono") {
         if (!navActive()) return
         NavLog.i(NAV_TAG, "navigazione nascosta dalla lente fino alla prossima manovra ($why)")
         navRecovery.onHideRequested(SystemClock.elapsedRealtime())
+        navPeekUntil = 0L
+        lensKick.trySend(Unit)
+    }
+
+    /**
+     * La mappa è sulla lente adesso: sessione pronta, livello mappa (NAV o MANEUVER) e un invio
+     * riuscito da poco. Con la mappa visibile "Hey Meta, avvia Jarvis" avvia la live; senza la
+     * riporta ([showNavMap]).
+     */
+    fun navMapOnLens(): Boolean {
+        val layer = lastDecision?.layer
+        return session.status.value == GlassesSession.Status.READY &&
+            (layer == LensLayer.NAV || layer == LensLayer.MANEUVER) &&
+            SystemClock.elapsedRealtime() - navLastOkAt < NAV_ON_LENS_MS
+    }
+
+    /** Navigazione attiva, nessun turno né live, mappa non sulla lente: "Hey Meta" la riporta. */
+    fun navMapHidden(): Boolean = navActive() && !isBusy() && !navMapOnLens()
+
+    /**
+     * Riporta la mappa sulla lente adesso ("Hey Meta, avvia Jarvis" con la mappa nascosta, [via] per
+     * il log): via "Solo voce", nascosta e contesa, riapertura senza l'attesa e senza il blocco "Hey
+     * Meta" (la risposta a Meta AI è appena partita), e per [NAV_PEEK_MS] la mappa resta anche fuori
+     * dalle manovre ("solo vicino alle manovre").
+     */
+    fun showNavMap(via: String) {
+        if (!navActive()) return
+        val now = SystemClock.elapsedRealtime()
+        NavLog.i(NAV_TAG, "mappa sulla lente a richiesta ($via)")
+        _navVoiceOnly.value = false
+        navRecovery.onResumeRequested(now, force = true)
+        navPeekUntil = now + NAV_PEEK_MS
         lensKick.trySend(Unit)
     }
 
@@ -758,6 +839,8 @@ object GlassesLink {
      * non scatta), quindi niente deduplica.
      */
     private fun onCardButton(card: LensCard) {
+        // "Nascondi" sotto la mappa: arriva come onClick solo con i comandi degli occhiali spenti;
+        // con i comandi accesi il pinch sul tasto arriva come Select e fa lo stesso (runTap)
         if (card.kind == LensCard.Kind.NAV) {
             hideNavLens("Nascondi")
             return
@@ -840,6 +923,18 @@ object GlassesLink {
             return
         }
         if (input is GlassesInput.Nav && navOnOverlay(input.direction)) return
+        if (input is GlassesInput.Nav && navActive()) {
+            val c = controller
+            val a = GlassesControls.decideNavSwipe(
+                input.direction, lastDecision?.layer, isBusy(), session.status.value == GlassesSession.Status.READY,
+            )
+            if (a != null) {
+                NavLog.i(NAV_INPUT_TAG, "swipe ${input.direction} (${input.source}) sulla mappa: $a")
+                runAction(a)
+                return
+            }
+            NavLog.i(NAV_INPUT_TAG, "swipe ${input.direction} (${input.source}) con la navigazione, livello ${lastDecision?.layer}: come senza (live ${c.liveHub.value})")
+        }
         if (input is GlassesInput.Select) {
             when (val r = taps.onSelect(input.source, input.timestampMs)) {
                 SelectClassifier.Result.Single -> runTap(GlassesControls.Tap.SINGLE, "Select ${input.source}", input.source)
@@ -863,11 +958,23 @@ object GlassesLink {
     /** [source] = InputSource del gesto (CAPTOUCH, NEURAL_BAND), null = tasto della card. */
     private fun runTap(tap: GlassesControls.Tap, what: String, source: String?) {
         if (tapOnOverlay(tap, what, source)) return
-        // Navigazione senza live né turno: il doppio tocco nasconde la mappa fino alla prossima
-        // manovra (DESIGN 1.9); con la live il doppio tocco chiude la live, non la navigazione
-        if (tap == GlassesControls.Tap.DOUBLE && navActive() && !isBusy()) {
-            hideNavLens(what)
-            return
+        // Navigazione con la mappa sulla lente, senza live né turno: pinch, tocco e doppio tocco
+        // nascondono la mappa fino alla prossima manovra (P1 del 15/12: il pinch sul tasto
+        // "Nascondi" arriva come Select e prima non faceva niente). Con la live i gesti restano quelli
+        // della live (il doppio tocco chiude la live, non la navigazione).
+        if (navActive()) {
+            val c = controller
+            val ready = session.status.value == GlassesSession.Status.READY
+            val a = GlassesControls.decideNavTap(tap, lastDecision?.layer, isBusy(), ready, c.liveHub.value, c.state.value)
+            NavLog.i(NAV_INPUT_TAG, "$what ($tap, ${source ?: "tasto"}) con la navigazione, livello ${lastDecision?.layer}: $a")
+            if (a == GlassesControls.Action.HIDE_NAV) {
+                hideNavLens(what)
+                return
+            }
+            if (tap == GlassesControls.Tap.DOUBLE && !isBusy()) {
+                hideNavLens(what)
+                return
+            }
         }
         // Eco del gesto che ha appena risposto a una conferma (il pinch della band che arriva anche
         // come onClick, o il secondo tocco di un doppio lento): non deve spegnere il microfono
@@ -911,6 +1018,8 @@ object GlassesLink {
             GlassesControls.Action.DISMISS -> dismissLens()
             GlassesControls.Action.PAGE_PREV -> page(-1)
             GlassesControls.Action.PAGE_NEXT -> page(+1)
+            GlassesControls.Action.HIDE_NAV -> hideNavLens("gesto")
+            GlassesControls.Action.ASK_STOP_NAV -> askStopNav()
             GlassesControls.Action.NONE -> {}
         }
     }
@@ -1061,6 +1170,8 @@ object GlassesLink {
             }
         }
         val nav = navLensInput(now)
+        if (nav == null) navStopAsk = null
+        val stopAsk = navStopAsk?.takeIf { now < it.until }
         val input = LensArbiterInput(
             nowMs = now,
             nav = nav,
@@ -1071,13 +1182,18 @@ object GlassesLink {
             contentChoose = cnt?.choose == true,
             live = statusCard(now),
             liveActive = isBusy(),
+            urgent = stopAsk?.let { LensStatus.navStop(it.focus) },
         )
         var d = arbiter.decide(input)
-        // Finestra di manovra appena aperta: la mappa nascosta torna (DESIGN 1.9 e 2, punto 5)
-        // ("Solo voce" resta: la finestra non la riporta)
-        if (nav != null && navRecovery.onWindow(now, d.maneuverWindow) && !_navVoiceOnly.value) {
-            NavLog.i(NAV_TAG, "finestra di manovra: la mappa nascosta torna sulla lente")
-            d = arbiter.decide(input.copy(nav = nav.copy(hiddenUntilWindow = false)))
+        // Manovra nuova, finestra che si apre o arrivo: la mappa nascosta torna (sezione 9: nascosta
+        // dentro la finestra torna al passo dopo anche se la finestra non si chiude mai). "Solo voce"
+        // resta: la manovra non la riporta (l'arrivo sì, vedi navLensInput).
+        val st = navState
+        if (nav != null && navRecovery.onManeuver(now, NavManeuverKey.of(st), d.maneuverWindow, st is NavState.Arrived) &&
+            !_navVoiceOnly.value
+        ) {
+            NavLog.i(NAV_TAG, if (st is NavState.Arrived) "arrivo: la mappa nascosta torna sulla lente" else "manovra: la mappa nascosta torna sulla lente")
+            d = arbiter.decide(input.copy(nav = navLensInput(now)))
         }
         val before = lastDecision
         lastDecision = d
@@ -1663,6 +1779,10 @@ object GlassesLink {
     }
 
     private fun onConfirmTapped(card: LensCard, yes: Boolean) {
+        if (card.tag == LensStatus.NAV_STOP_TAG) {
+            answerStopNav(yes, "tasto della card")
+            return
+        }
         if (confirm?.id != card.tag) return
         replyConfirm(yes, null)
     }
@@ -1681,10 +1801,51 @@ object GlassesLink {
         showNotice("Scelto: ${voce.take(40)}")
     }
 
+    /**
+     * Swipe giù sulla mappa (DESIGN-navigazione.md 1.8 e sezione 9): domanda locale "Fermo la
+     * navigazione?" col fuoco su Annulla, per [NAV_STOP_ASK_MS]. Fermarla vuole un secondo gesto.
+     */
+    private fun askStopNav() {
+        if (!navActive()) return
+        val ask = NavStopAsk(SystemClock.elapsedRealtime() + NAV_STOP_ASK_MS)
+        navStopAsk = ask
+        NavLog.i(NAV_INPUT_TAG, "domanda sulla lente: fermo la navigazione?")
+        lensKick.trySend(Unit)
+        scope.launch {
+            delay(NAV_STOP_ASK_MS)
+            if (navStopAsk === ask) {
+                navStopAsk = null
+                NavLog.i(NAV_INPUT_TAG, "domanda \"fermo la navigazione?\" scaduta: la navigazione continua")
+                lensKick.trySend(Unit)
+            }
+        }
+    }
+
+    /** Risposta alla domanda "Fermo la navigazione?": [yes] = ferma. */
+    private fun answerStopNav(yes: Boolean, what: String) {
+        if (navStopAsk == null) return
+        navStopAsk = null
+        NavLog.i(NAV_INPUT_TAG, if (yes) "navigazione fermata dalla lente ($what)" else "fermo la navigazione: annullato ($what)")
+        if (yes) {
+            scope.launch(Dispatchers.Main) { runCatching { navEngine?.stop() } }
+        } else {
+            showNotice("La navigazione continua")
+        }
+        lensKick.trySend(Unit)
+    }
+
     /** Swipe su conferma o lista con scelta: sposta il fuoco. true = gestito. */
     private fun navOnOverlay(direction: GlassesInput.Direction): Boolean {
         if (!prefs.glassesControls) return false
         val now = SystemClock.elapsedRealtime()
+        navStopAsk?.let { a ->
+            if (now < a.until) {
+                a.focus = ConfirmFocus.onNav(a.focus, direction)
+                NavLog.i(NAV_INPUT_TAG, "fermo la navigazione? fuoco su ${if (a.focus == ConfirmFocus.CONFIRM) "Ferma" else "Annulla"}")
+                lensKick.trySend(Unit)
+                return true
+            }
+        }
         confirm?.let { c ->
             if (now < c.until) {
                 c.focus = ConfirmFocus.onNav(c.focus, direction)
@@ -1707,6 +1868,23 @@ object GlassesLink {
     /** Tocco con una conferma o un contenuto sulla lente: valgono per loro. true = gestito. */
     private fun tapOnOverlay(tap: GlassesControls.Tap, what: String, source: String?): Boolean {
         val now = SystemClock.elapsedRealtime()
+        navStopAsk?.let { a ->
+            if (now < a.until) {
+                if (tap == GlassesControls.Tap.DOUBLE) {
+                    answerStopNav(false, what)
+                    return true
+                }
+                val onLens = lastDecision?.card?.tag == LensStatus.NAV_STOP_TAG &&
+                    session.status.value == GlassesSession.Status.READY
+                if (!ConfirmFocus.acceptsSingleTap(onLens, a.shownAt, now)) {
+                    NavLog.i(NAV_INPUT_TAG, "$what sulla domanda \"fermo la navigazione?\" ignorato: " +
+                        if (onLens) "troppo presto" else "la domanda non è sulla lente")
+                    return true
+                }
+                answerStopNav(a.focus == ConfirmFocus.CONFIRM, what)
+                return true
+            }
+        }
         confirm?.takeIf {
             // Con la navigazione una conferma in attesa dietro la manovra non si vede: il doppio
             // tocco va alla mappa (nascondi), non diventa un "no" a una domanda invisibile
@@ -1786,6 +1964,9 @@ object GlassesLink {
             val retryFailed = card != failedFor && sinceFail >= FAILED_RETRY_MS
             val open = if (navOn) navShouldOpen(s) else LensPolicy.whenOn(s.status.value, retryFailed) == LensPolicy.OnAction.OPEN
             if (open) {
+                // Con la navigazione: collegamento veloce prima della lente (il cambio di collegamento
+                // fa uno scollegamento di mezzo secondo, meglio prima di addDisplay)
+                if (navOn) awaitFastLink()
                 if (s.open()) {
                     failedFor = null
                 } else {
@@ -1809,7 +1990,13 @@ object GlassesLink {
                 val wait = FAILED_RETRY_MS - sinceFail
                 scope.launch { delay(wait.coerceAtLeast(0)); lensKick.trySend(Unit) }
             }
-            if (s.status.value == GlassesSession.Status.READY && card != shown) {
+            // Mappa dopo mappa: il ritmo lo dà la misura degli invii (NavLensPacer), non un secondo
+            // fisso. Una card diversa (conferma, contenuto, live) parte subito.
+            val paceAt = if (navOn && card.isNav) navPacer.nextSendAt() else 0L
+            val paceWait = paceAt - SystemClock.elapsedRealtime()
+            if (s.status.value == GlassesSession.Status.READY && card != shown && paceWait > 0) {
+                wakeForPace(paceAt)
+            } else if (s.status.value == GlassesSession.Status.READY && card != shown) {
                 val flash = LensEmphasis.needsFlash(shown, card, noveltyPending, userScroll,
                     continuation = LensEmphasis.isContinuation(shown, card))
                 noveltyPending = false
@@ -1827,13 +2014,22 @@ object GlassesLink {
                     if (card.kind != LensCard.Kind.STATUS && card.tag.isNotEmpty() && !card.isNav) {
                         shownWaiters.remove(card.tag)?.complete(true)
                     }
-                    if (card.isNav) onNavSent(card, s.lastSendMs, now)
+                    if (card.isNav) onNavSent(card, sendAt, s.lastSendMs, now)
                 } else if (card.isNav) {
-                    NavMetrics.recordLensSend(SystemClock.elapsedRealtime() - sendAt, false)
+                    onNavSendFailed(card, sendAt, SystemClock.elapsedRealtime() - sendAt, s.lastSendError)
                 }
-                // Con la navigazione il periodo parte dall'inizio dell'invio (DESIGN 1.4, verifica 14/12)
-                val wait = if (navOn) MIN_SEND_INTERVAL_MS - (SystemClock.elapsedRealtime() - sendAt) else MIN_SEND_INTERVAL_MS
-                if (wait > 0) delay(wait)
+                if (navOn && card.isNav) {
+                    // Invii lenti da troppo: sessione e lente rifatte una volta (sezione 9, esperimento P2)
+                    if (navPacer.shouldRecreate(SystemClock.elapsedRealtime())) {
+                        recreateForSpeed(s)
+                        shown = null
+                    }
+                    wakeForPace(navPacer.nextSendAt())
+                } else {
+                    // Senza navigazione un secondo fra due card; con la navigazione dall'inizio dell'invio
+                    val wait = if (navOn) MIN_SEND_INTERVAL_MS - (SystemClock.elapsedRealtime() - sendAt) else MIN_SEND_INTERVAL_MS
+                    if (wait > 0) delay(wait)
+                }
             }
             autoOff.offAt()?.let { at ->
                 offTimer = scope.launch {
@@ -1850,6 +2046,11 @@ object GlassesLink {
      * cambio di fuoco. Qualsiasi altra card la toglie dalla vista.
      */
     private fun markConfirmShown(card: LensCard) {
+        if (card.tag == LensStatus.NAV_STOP_TAG) {
+            navStopAsk?.let { if (it.shownAt == 0L) it.shownAt = SystemClock.elapsedRealtime() }
+            lensConfirmId = null
+            return
+        }
         val c = confirm
         if (card.kind == LensCard.Kind.CONFIRM && c != null && card.tag == c.id) {
             if (lensConfirmId != c.id) {
@@ -1920,10 +2121,13 @@ object GlassesLink {
         if (!navWasActive) {
             navWasActive = true
             navCleanup()
-            NavLog.i(NAV_TAG, "navigazione attiva: lente in modalità ${navPrefs.lensMode}")
+            NavLog.i(NAV_TAG, "navigazione attiva: lente in modalità ${navPrefs.lensMode}, vista ${if (navPrefs.view3d) "3D" else "2D"}, " +
+                "strade x${navPrefs.roadGain}, collegamento veloce ${if (navPrefs.linkBoost) "chiesto" else "spento"}")
         }
-        if (navRenderWanted(now, s)) {
-            renderNavFrames(now)
+        val wanted = navRenderWanted(now, s)
+        navLinkTick(wanted)
+        if (wanted) {
+            renderNavFrames(now, s)
         } else if (navFull != null || navStrip != null) {
             // Niente disegno (e niente tile) finché la mappa non serve; il fotogramma vecchio non
             // deve ricomparire dopo: si ridisegna quando torna a servire
@@ -1943,15 +2147,52 @@ object GlassesLink {
      * si consumano telefono e quota dei tile (review del 14/12, M1).
      */
     private fun navRenderWanted(now: Long, s: GlassesSession): Boolean {
-        if (_navVoiceOnly.value) return false
+        // L'arrivo va sempre sulla lente, anche con "Solo voce" o la mappa nascosta (8 s)
+        val arrived = navState is NavState.Arrived
+        if (_navVoiceOnly.value && !arrived) return false
         if (navPreviewWanted) return true
         val g = GlassesSdk.firstGlasses()
         val usable = g == null || (g.link == GlassesLinkState.CONNECTED && g.hingeOpen != false && g.worn != false)
         if (!usable) return false
         val st = s.status.value
         if (st == GlassesSession.Status.READY || st == GlassesSession.Status.OPENING) return true
+        if (arrived || now < navPeekUntil) return true
         if (lastDecision?.maneuverWindow == true || navManeuverSoon(now)) return true
         return navPrefs.lensMode == LensNavMode.ALWAYS && !navRecovery.hidden && !navRecovery.contested(now)
+    }
+
+    /**
+     * Collegamento con gli occhiali durante la navigazione (sezione 9): il livello si legge a ogni
+     * giro (cambio nel log e nella riga `stato`, misure del ritmo da capo), e la richiesta del
+     * collegamento veloce resta aperta solo finché la mappa serve ([wanted]: lente su, manovra
+     * vicina, mappa sempre visibile). Mappa nascosta, "Solo voce" o fine: rilasciata.
+     */
+    private fun navLinkTick(wanted: Boolean) {
+        val st = GlassesLinkBoost.state()
+        if (st != navLink) {
+            val before = navLink
+            navLink = st
+            if (before != null || st != null) NavLog.i(NAV_TAG, "collegamento ${before ?: "?"} -> ${st ?: "?"}" +
+                if (GlassesLinkBoost.active) " (collegamento veloce chiesto, ${GlassesLinkBoost.requestState ?: "in attesa"})" else "")
+            val fast = when {
+                st == null -> null
+                GlassesLinkBoost.fast(st) -> true
+                st == "LOW" -> false
+                else -> null
+            }
+            // Le misure di prima valevano per l'altro collegamento
+            if (before != null && GlassesLinkBoost.fast(before) != GlassesLinkBoost.fast(st)) navPacer.onLinkChanged(fast)
+        }
+        val want = wanted && navPrefs.linkBoost
+        if (GlassesLinkBoost.active && (!want || GlassesLinkBoost.staleDevice())) {
+            GlassesLinkBoost.release()
+            navLinkWaited = false
+            NavLog.i(NAV_TAG, "collegamento veloce rilasciato (mappa non necessaria)")
+        } else if (want && !GlassesLinkBoost.active) {
+            val ok = GlassesLinkBoost.acquire("JarvisNav.lens")
+            NavLog.i(NAV_TAG, if (ok) "collegamento veloce chiesto (MEDIUM, come la fotocamera), adesso ${st ?: "?"}"
+            else "collegamento veloce non disponibile (occhiali non trovati o API del DAT cambiata)")
+        }
     }
 
     /** Manovra vicina (tempo o distanza), primi secondi dopo avvio o ricalcolo, oppure non in guida. */
@@ -1975,6 +2216,18 @@ object GlassesLink {
         navRecovery.reset()
         navFrames.reset()
         navSendStats.reset()
+        navPacer.reset()
+        navPaceJob?.cancel()
+        navPeekUntil = 0L
+        navStopAsk = null
+        navLastOkAt = 0L
+        navLastJpegKiB = null
+        navLinkWaited = false
+        if (GlassesLinkBoost.active) {
+            GlassesLinkBoost.release()
+            NavLog.i(NAV_TAG, "collegamento veloce rilasciato (navigazione finita o iniziata)")
+        }
+        navLink = null
         navFull = null
         navStrip = null
         navFullInfo = null
@@ -1997,8 +2250,17 @@ object GlassesLink {
      * la card di navigazione solo se [NavLensFrames.shouldAdopt]; altrimenti resta la card di prima
      * (stesso navSeq: il pilota non la rimanda).
      */
-    private fun renderNavFrames(now: Long) {
-        if (now - navRenderedAt < NAV_RENDER_MIN_MS) return
+    private fun renderNavFrames(now: Long, s: GlassesSession) {
+        if (now - navRenderedAt < NAV_RENDER_MIN_MS && navState !is NavState.Arrived) return
+        // Lente su con un fotogramma già pronto: si disegna solo quando il prossimo può partire,
+        // così l'anticipo vale davvero per l'invio (con 0,5 fotogrammi al secondo niente disegni a vuoto)
+        val paceAt = navPacer.nextSendAt()
+        if (s.status.value == GlassesSession.Status.READY && navFull != null && !navPreviewWanted &&
+            now < paceAt - NAV_RENDER_AHEAD_MS && navState !is NavState.Arrived
+        ) {
+            wakeForPace(paceAt - NAV_RENDER_AHEAD_MS)
+            return
+        }
         navRenderedAt = now
         val st = navState
         val fix = navFix
@@ -2008,11 +2270,18 @@ object GlassesLink {
             Log.w(NAV_TAG, "disegno della navigazione non disponibile: ${e.javaClass.simpleName}")
             return
         }
+        // Anticipo: ritardo stimato dell'invio più metà del periodo (sezione 9); vista e strade dalle
+        // preferenze; fotogramma ridotto solo in modalità ridotta
+        val options = NavRenderOptions(
+            leadMs = navPacer.leadMs(),
+            style = NavMapStyle(view3d = navPrefs.view3d, roadGain = navPrefs.roadGain),
+            scale = if (navPacer.reduced && navPrefs.reducedFrame) NAV_REDUCED_SCALE else 1f,
+        )
         // Con il tasto "Nascondi" sotto la mappa il fotogramma è alto 520: immagine più tasto nei 600 px
         val full = if (navLensButton) NavFrameMode.FULL_BUTTON else NavFrameMode.FULL
-        renderMode(r, st, fix, full, now)?.let { (card, info) -> navFull = card; navFullInfo = info }
+        renderMode(r, st, fix, full, now, options)?.let { (card, info) -> navFull = card; navFullInfo = info }
         if (isBusy() || autoOff.current() != null) {
-            renderMode(r, st, fix, NavFrameMode.STRIP, now)?.let { (card, info) -> navStrip = card; navStripInfo = info }
+            renderMode(r, st, fix, NavFrameMode.STRIP, now, options.copy(scale = 1f))?.let { (card, info) -> navStrip = card; navStripInfo = info }
         } else {
             navStrip = null
             navStripInfo = null
@@ -2025,17 +2294,19 @@ object GlassesLink {
         fix: NavFix?,
         mode: NavFrameMode,
         now: Long,
+        options: NavRenderOptions,
     ): Pair<LensCard, NavFrameInfo>? {
         val frame: NavFrame = try {
-            r.render(st, fix, mode, now)
+            r.render(st, fix, mode, now, options)
         } catch (e: Exception) {
             Log.w(NAV_TAG, "fotogramma $mode non disegnato: ${e.javaClass.simpleName} ${e.message}")
             null
         } ?: return null
         val isFull = mode != NavFrameMode.STRIP
         val current = if (isFull) navFull else navStrip
-        // Cambio fra FULL e FULL_BUTTON (tasto acceso o spento): il fotogramma nuovo va adottato
-        val sameMode = (if (isFull) navFullInfo else navStripInfo)?.mode == mode
+        // Cambio fra FULL e FULL_BUTTON (tasto acceso o spento) o di scala: il fotogramma nuovo va adottato
+        val prev = if (isFull) navFullInfo else navStripInfo
+        val sameMode = prev?.mode == mode && prev.scale == frame.info.scale
         if (current != null && sameMode && !navFrames.shouldAdopt(frame.info, now)) return null
         // Adottato: il renderer non ridisegna più la sua bitmap finché non ne arriva un altro
         runCatching { r.adopt(frame.info) }
@@ -2059,7 +2330,9 @@ object GlassesLink {
         val st = navState
         val speed = navFix?.speedMps
         val mode = navPrefs.lensMode
-        val hidden = navRecovery.hidden || _navVoiceOnly.value
+        // "Sei arrivato" va sempre sulla lente, anche con la mappa nascosta o "Solo voce"
+        val hidden = st !is NavState.Arrived && (navRecovery.hidden || _navVoiceOnly.value)
+        val peek = now < navPeekUntil
         val line = NavLensFrames.navLine(st)
         return when (st) {
             NavState.Idle -> null
@@ -2068,23 +2341,23 @@ object GlassesLink {
                 distanceToStepM = st.distanceToStepM, timeToStepS = st.timeToStepS, speedMps = speed,
                 walking = st.travelMode == NavTravelMode.WALKING,
                 startedAtMs = st.startedAtMs, reroutedAtMs = st.reroutedAtMs, rerouting = st.rerouting,
-                arrived = false, mode = mode, hiddenUntilWindow = hidden, navLine = line,
+                arrived = false, mode = mode, hiddenUntilWindow = hidden, navLine = line, peek = peek,
             )
             // Calcolo del percorso ed errore: come i primi 10 s di una guida (mappa o testo pieni)
             is NavState.Routing -> NavLensInput(
                 full = navFull, strip = navStrip, distanceToStepM = null, timeToStepS = null, speedMps = speed,
                 walking = st.travelMode == NavTravelMode.WALKING, startedAtMs = navRoutingAt, reroutedAtMs = null,
-                rerouting = false, arrived = false, mode = mode, hiddenUntilWindow = hidden, navLine = line,
+                rerouting = false, arrived = false, mode = mode, hiddenUntilWindow = hidden, navLine = line, peek = peek,
             )
             is NavState.Error -> NavLensInput(
                 full = navFull, strip = navStrip, distanceToStepM = null, timeToStepS = null, speedMps = speed,
                 walking = false, startedAtMs = navErrorAt, reroutedAtMs = null,
-                rerouting = false, arrived = false, mode = mode, hiddenUntilWindow = hidden, navLine = line,
+                rerouting = false, arrived = false, mode = mode, hiddenUntilWindow = hidden, navLine = line, peek = peek,
             )
             is NavState.Arrived -> NavLensInput(
                 full = navFull, strip = navStrip, distanceToStepM = null, timeToStepS = null, speedMps = speed,
                 walking = false, startedAtMs = st.atMs, reroutedAtMs = null,
-                rerouting = false, arrived = true, mode = mode, hiddenUntilWindow = hidden, navLine = line,
+                rerouting = false, arrived = true, mode = mode, hiddenUntilWindow = hidden, navLine = line, peek = peek,
             )
         }
     }
@@ -2113,6 +2386,8 @@ object GlassesLink {
                 heyMetaGrace = HeyMeta.inVoiceGrace(),
                 capturing = capturing.get() > 0,
                 maneuverWindow = lastDecision?.maneuverWindow == true,
+                maneuverKey = NavManeuverKey.of(navState),
+                arrived = navState is NavState.Arrived,
             )
         )
         // Una conferma, un contenuto o un avviso non sono la mappa: l'attesa della ripresa (2 o
@@ -2192,13 +2467,85 @@ object GlassesLink {
         _navPreview.value = NavPreview(copy, detail, SystemClock.elapsedRealtime())
     }
 
+    /** Sveglia il pilota a [atMs] per il prossimo fotogramma della mappa (sostituisce la precedente). */
+    private fun wakeForPace(atMs: Long) {
+        navPaceJob?.cancel()
+        navPaceJob = scope.launch {
+            delay((atMs - SystemClock.elapsedRealtime()).coerceAtLeast(0))
+            lensKick.trySend(Unit)
+        }
+    }
+
+    /**
+     * Collegamento veloce chiesto (GlassesLinkBoost) ma non ancora arrivato: prima di aprire la
+     * lente si aspetta al più [NAV_LINK_WAIT_MS], una volta per richiesta.
+     */
+    private suspend fun awaitFastLink() {
+        if (!GlassesLinkBoost.active || navLinkWaited) return
+        navLinkWaited = true
+        val t0 = SystemClock.elapsedRealtime()
+        while (SystemClock.elapsedRealtime() - t0 < NAV_LINK_WAIT_MS) {
+            if (GlassesLinkBoost.fast(GlassesLinkBoost.state())) break
+            delay(100)
+        }
+        val st = GlassesLinkBoost.state()
+        NavLog.i(NAV_TAG, "collegamento prima della lente: ${st ?: "?"} dopo ${SystemClock.elapsedRealtime() - t0} ms")
+    }
+
+    /**
+     * Invii della mappa lenti da [NavLensPacer.Config.recreateAfterMs]: sessione e lente rifatte una
+     * volta (P1: dopo "Riprendi lente", cioè sessione nuova, gli invii sono passati da 4-5 s a
+     * 0,5-0,9 s; la causa più probabile resta il collegamento). Esito nel log.
+     */
+    private suspend fun recreateForSpeed(s: GlassesSession) {
+        val now = SystemClock.elapsedRealtime()
+        val p50 = navPacer.p50()
+        navPacer.onRecreated(now)
+        NavLog.i(NAV_TAG, "invii lenti (p50 ${p50 ?: "-"} ms, collegamento ${navLink ?: "?"}): ricreo la sessione " +
+            "(${navPacer.recreations}a volta)")
+        // Collegamento veloce di nuovo prima della lente nuova
+        navLinkWaited = false
+        if (navPrefs.linkBoost) GlassesLinkBoost.acquire("JarvisNav.lens")
+        awaitFastLink()
+        val ok = s.recreate()
+        NavLog.i(NAV_TAG, "sessione ricreata: ${if (ok) "pronta" else "non riuscita"} in ${SystemClock.elapsedRealtime() - now} ms, " +
+            "collegamento ${GlassesLinkBoost.state() ?: "?"}")
+        if (!ok) navRecovery.onLensLost(SystemClock.elapsedRealtime(), LensLossCause.ERROR)
+        navFrames.reset()
+    }
+
+    /**
+     * Invio di un fotogramma di navigazione fallito: nel log esportabile errore del DAT, durata,
+     * ultimo peso misurato e collegamento (in P1 si vedeva solo "ko"), e pausa del ritmo.
+     */
+    private fun onNavSendFailed(card: LensCard, sendAt: Long, ms: Long, error: String?) {
+        NavMetrics.recordLensSend(ms, false)
+        val changed = navPacer.onSend(sendAt, ms, ok = false)
+        NavLog.i(NAV_TAG, "invio fallito: ${error ?: "?"}, $ms ms, fotogramma ${card.navSeq}, ultimo jpeg85 " +
+            "${navLastJpegKiB?.let { "$it KiB" } ?: "-"}, collegamento ${navLink ?: "?"}, timeout di fila ${navPacer.timeouts}")
+        if (changed) logReduced()
+    }
+
+    private fun logReduced() {
+        NavLog.i(NAV_TAG, if (navPacer.reduced) "modalità ridotta: invii lenti (p50 ${navPacer.p50()} ms), fotogramma ridotto e cadenza lenta"
+        else "modalità ridotta finita (p50 ${navPacer.p50()} ms)")
+    }
+
+    /** Pezzo della riga `stato` sulla lente: collegamento, cadenza, ritardo stimato, ridotta. */
+    private fun navLensStatus(): String =
+        "link=${navLink ?: "-"}${if (GlassesLinkBoost.active) "+" else ""} cad=${navPacer.intervalMs()}ms " +
+            "rit=${navPacer.latencyMs()}ms rid=${if (navPacer.reduced) 1 else 0}" +
+            (if (navPacer.recreations > 0) " ricreata=${navPacer.recreations}" else "")
+
     /**
      * Fotogramma di navigazione arrivato sulla lente: il disegno riparte da qui per spostamento e
      * rotazione, la cadenza pure. Ogni [NavLensFrames.MEASURE_EVERY] fotogrammi nel log tempi di
      * invio (p50, p95), disegno e peso del JPEG a qualità 85 di una copia (M1: il DAT manda
      * proprio quello, in Base64). Niente coordinate.
      */
-    private fun onNavSent(card: LensCard, sendMs: Long, now: Long) {
+    private fun onNavSent(card: LensCard, sendAt: Long, sendMs: Long, now: Long) {
+        navLastOkAt = now
+        if (navPacer.onSend(sendAt, sendMs, ok = true)) logReduced()
         val info = (if (card.kind == LensCard.Kind.NAV) navFullInfo else navStripInfo)
             ?.takeIf { it.seq == card.navSeq } ?: return
         runCatching { Nav.renderer(appCtx).markSent(info) }
@@ -2221,8 +2568,11 @@ object GlassesLink {
                     b.recycle()
                 }
             }
-            NavLog.i(NAV_TAG, "lente: fotogramma ${info.seq} ${info.mode} (${navSendStats.count} mandati), invio $sendMs ms " +
-                "(p50 $p50, p95 $p95 ms), disegno ${info.drawMs} ms, tile mancanti ${info.tilesMissing}, " +
+            jpeg?.let { navLastJpegKiB = it / 1024 }
+            NavLog.i(NAV_TAG, "lente: fotogramma ${info.seq} ${info.mode} ${copy?.let { "${card.navFrame?.width}x${card.navFrame?.height}" } ?: ""} " +
+                "(${navSendStats.count} mandati), invio $sendMs ms " +
+                "(p50 $p50, p95 $p95 ms), cadenza ${navPacer.intervalMs()} ms, anticipo ${info.advancedM} m, collegamento ${navLink ?: "?"}, " +
+                "disegno ${info.drawMs} ms, tile mancanti ${info.tilesMissing}, " +
                 "jpeg85 ${jpeg?.let { "${it / 1024} KiB, base64 ${it * 4 / 3 / 1024} KiB" } ?: "non misurato"}")
         }
     }

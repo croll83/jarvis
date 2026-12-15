@@ -51,7 +51,7 @@ fun main(args: Array<String>) {
     }
     val tiles: (TileKey) -> BufferedImage? = realSource ?: FakeTiles()
 
-    val weights = StringBuilder("fotogramma\tJPEG85 KiB\tBase64 KiB\ttile mancanti\tdisegno ms\n")
+    val weights = StringBuilder("fotogramma\tJPEG85 KiB\tBase64 KiB\tJPEG85 x0,8 KiB\ttile mancanti\tdisegno ms\n")
     for (scene in NavSampleScenes.all()) {
         val composer = NavMapComposer(512, tiles, ROME)
         // Due passate: la prima scarica i tile (come il primo fotogramma sul telefono), la seconda si misura
@@ -61,7 +61,10 @@ fun main(args: Array<String>) {
         val ms = (System.nanoTime() - t0) / 1_000_000
         val jpeg = jpeg85(img)
         val b64 = Base64.getEncoder().encode(jpeg).size
-        weights.append("${scene.name}\t${"%.1f".format(jpeg.size / 1024.0)}\t${"%.1f".format(b64 / 1024.0)}\t${comp.tilesMissing}\t$ms\n")
+        // Fotogramma ridotto (modalità ridotta col collegamento lento): stesso disegno a 0,8
+        val small = jpeg85(scaled(img, 0.8))
+        weights.append("${scene.name}\t${"%.1f".format(jpeg.size / 1024.0)}\t${"%.1f".format(b64 / 1024.0)}\t" +
+            "${"%.1f".format(small.size / 1024.0)}\t${comp.tilesMissing}\t$ms\n")
         ImageIO.write(img, "png", File(out, "${scene.name}.png"))
     }
     ImageIO.write(glyphSheet(), "png", File(out, "frecce-66-manovre.png"))
@@ -77,7 +80,7 @@ private fun render(
 ): Pair<BufferedImage, NavComposition> {
     val img = BufferedImage(scene.mode.width, scene.mode.height, BufferedImage.TYPE_INT_RGB)
     val p = AwtNavPainter(img)
-    val c = composer.compose(p, scene.state, scene.fix, scene.mode, NavSampleScenes.NOW_MS, "Dati mappa ©2026 Google")
+    val c = composer.compose(p, scene.state, scene.fix, scene.mode, NavSampleScenes.NOW_MS, "Dati mappa ©2026 Google", scene.style)
     p.dispose()
     return img to c
 }
@@ -108,6 +111,15 @@ private fun glyphSheet(): BufferedImage {
     }
     p.dispose()
     return img
+}
+
+private fun scaled(img: BufferedImage, k: Double): BufferedImage {
+    val out = BufferedImage((img.width * k).toInt(), (img.height * k).toInt(), BufferedImage.TYPE_INT_RGB)
+    val g = out.createGraphics()
+    g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR)
+    g.drawImage(img, 0, 0, out.width, out.height, null)
+    g.dispose()
+    return out
 }
 
 private fun jpeg85(img: BufferedImage): ByteArray {
@@ -149,11 +161,11 @@ private class FakeTiles(private val size: Int = 512) : (TileKey) -> BufferedImag
             var y = ((period - gy % period) % period).toInt()
             while (y < size) { g.drawLine(0, y, size, y); y += period }
         }
-        lines(150, 5f, 0x505050)
-        lines(750, 9f, 0x7c7c7c)
+        lines(150, 5f, 0x404040)
+        lines(750, 9f, 0x5a5a5a)
         // Diagonale: x - y = n * 2400 nel mondo
         g.stroke = BasicStroke(12f)
-        g.color = Color(0xa8a8a8)
+        g.color = Color(0x737373)
         val off = gx - gy
         var c = Math.floorDiv(off - size, 2400L) * 2400L
         while (c <= off + size) {

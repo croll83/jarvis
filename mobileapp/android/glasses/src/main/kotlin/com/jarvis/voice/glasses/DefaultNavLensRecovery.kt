@@ -1,7 +1,8 @@
 package com.jarvis.voice.glasses
 
 /**
- * [NavLensRecovery] con la regola comune della sezione 2 di DESIGN-navigazione.md (compito 8 di N0).
+ * [NavLensRecovery] con la regola comune della sezione 2 di DESIGN-navigazione.md (compito 8 di N0),
+ * corretta dopo P1 del 15/12 (sezione 9).
  *
  * 1. Lente caduta a navigazione attiva: la navigazione va avanti, la lente è "da riaprire".
  * 2. Non si riapre mentre gli occhiali sono piegati, tolti o scollegati, durante una chiamata,
@@ -11,15 +12,24 @@ package com.jarvis.voice.glasses
  *    manovra), [WAIT_OUT_OF_WINDOW_MS] (8 s) se no: il tempo di leggere una notifica o di sentire
  *    la risposta di Meta AI. Dentro la finestra si accetta di tagliare Meta AI: vince la manovra.
  * 4. Lente "contesa": se una riapertura viene richiusa entro [QUICK_CLOSE_MS] (10 s) due volte di
- *    fila, si smette per [CONTESTED_MS] (60 s) o fino alla prossima finestra di manovra (quella
- *    che si apre dopo). Le cadute fisiche ([LensLossCause.DEVICE]: piega, occhiali tolti) non
- *    contano.
- * 5. Chiusa da chi indossa ([LensLossCause.WEARER]) o doppio tocco ([onHideRequested]): nascosta
- *    fino alla prossima finestra di manovra (quella che si apre dopo).
+ *    fila da un'altra sessione, dalla lente spenta da fuori o da un errore, si smette per
+ *    [CONTESTED_MS] (60 s), fino alla prossima finestra di manovra (quella che si apre dopo) o al
+ *    cambio di manovra a finestra aperta. Le cadute fisiche ([LensLossCause.DEVICE]) azzerano il
+ *    conto; la chiusura di chi indossa ([LensLossCause.WEARER]) non lo tocca: in P1 il medio della
+ *    Neural Band (Back di sistema, chiude l'app sugli occhiali) contava come contesa e la mappa non
+ *    è più tornata.
+ * 5. Nascosta (chiusura di chi indossa, pinch o tocco sulla mappa, [onHideRequested]): fino alla
+ *    prossima manovra ([onManeuver]). Nascosta fuori dalla finestra: torna quando la finestra si
+ *    apre. Nascosta dentro la finestra: torna al cambio di manovra anche se la finestra resta
+ *    aperta (P1: passi 15, 16 e arrivo tutti sotto i 300 m, la finestra non si è mai chiusa), oppure
+ *    alla riapertura della finestra dopo almeno [REARM_CLOSED_MS] chiusa sullo stesso passo (una
+ *    finestra che oscilla non la riporta, un tratto lungo sì).
+ * 6. Arrivo: via nascosta e contesa, riapertura senza attesa ("Sei arrivato" dura 8 s).
  *
- * "Riprendi lente" ([onResumeRequested]) toglie contesa e nascosta e riapre appena non c'è un blocco;
- * un turno o una live avviati da Marco ([onUserOpen]) riaprono subito senza togliere "nascosta".
- * Una lente mai caduta (prima apertura, "solo manovre" che la riaccende) si apre subito.
+ * "Riprendi lente" ([onResumeRequested]) toglie contesa e nascosta e riapre appena non c'è un blocco
+ * (con `force` anche durante il blocco "Hey Meta", per [FORCE_MS]); un turno o una live avviati da
+ * Marco ([onUserOpen]) riaprono subito senza togliere "nascosta". Una lente mai caduta (prima
+ * apertura, "solo manovre" che la riaccende) si apre subito.
  *
  * Con stato. I metodi sono sincronizzati: le cadute arrivano dal collector della sessione DAT, le
  * decisioni dal pilota della lente.
@@ -30,16 +40,24 @@ class DefaultNavLensRecovery : NavLensRecovery {
     /** Ultima comparsa della lente e se veniva da una riapertura dopo una caduta. */
     private var shownAt: Long? = null
     private var shownAfterLoss = false
-    /** Riaperture richiuse entro [QUICK_CLOSE_MS], di fila. */
+    /** Riaperture richiuse entro [QUICK_CLOSE_MS], di fila, per cause che contano. */
     private var strikes = 0
     private var contestedUntil: Long? = null
-    /** Contesa o nascosta valgono fino alla prossima finestra: serve vederla chiusa prima. */
+    /** Finestra di manovra e manovra correnti (ultime viste). */
     private var windowOpen = false
+    private var currentKey: String? = null
+    private var windowClosedAt: Long? = null
     private var hiddenFlag = false
+    /** Manovra e finestra al momento del "nascondi". */
+    private var hiddenKey: String? = null
+    private var hiddenInWindow = false
+    private var arrivedSeen = false
     private var lastBlockAt: Long? = null
     private var resumeNow = false
+    /** Fino a quando il blocco "Hey Meta" non vale (richiesta da "Hey Meta, avvia Jarvis"). */
+    private var forceUntil = 0L
 
-    /** Lente nascosta fino alla prossima finestra di manovra (per [NavLensInput.hiddenUntilWindow]). */
+    /** Lente nascosta fino alla prossima manovra (per [NavLensInput.hiddenUntilWindow]). */
     val hidden: Boolean
         @Synchronized get() = hiddenFlag
 
@@ -49,18 +67,20 @@ class DefaultNavLensRecovery : NavLensRecovery {
 
     @Synchronized
     override fun onLensLost(nowMs: Long, cause: LensLossCause) {
-        if (cause == LensLossCause.WEARER) hiddenFlag = true
         val quick = shownAfterLoss && shownAt?.let { nowMs - it < QUICK_CLOSE_MS } == true
-        when {
-            cause == LensLossCause.DEVICE -> strikes = 0
-            quick -> {
+        when (cause) {
+            LensLossCause.DEVICE -> strikes = 0
+            // Chi indossa ha chiuso: nascosta fino alla manovra dopo, mai contesa
+            LensLossCause.WEARER -> hide()
+            else -> if (quick) {
                 strikes++
                 if (strikes >= STRIKES_TO_CONTEST) {
                     contestedUntil = nowMs + CONTESTED_MS
                     strikes = 0
                 }
+            } else {
+                strikes = 0
             }
-            else -> strikes = 0
         }
         lostAt = nowMs
         shownAt = null
@@ -75,14 +95,16 @@ class DefaultNavLensRecovery : NavLensRecovery {
         lostAt = null
         lastBlockAt = null
         resumeNow = false
+        forceUntil = 0L
     }
 
     @Synchronized
-    override fun onResumeRequested(nowMs: Long) {
+    override fun onResumeRequested(nowMs: Long, force: Boolean) {
         contestedUntil = null
-        hiddenFlag = false
+        unhide()
         strikes = 0
         resumeNow = true
+        forceUntil = if (force) nowMs + FORCE_MS else 0L
     }
 
     /**
@@ -99,31 +121,51 @@ class DefaultNavLensRecovery : NavLensRecovery {
 
     @Synchronized
     override fun onHideRequested(nowMs: Long) {
-        hiddenFlag = true
+        hide()
         resumeNow = false
     }
 
     /**
-     * Stato della finestra di manovra a [nowMs]. Alla sua apertura (da chiusa) finiscono lente
-     * nascosta e contesa. true = la lente era nascosta e non lo è più: il chiamante rifà la
-     * decisione dell'arbitro.
+     * Manovra e finestra di manovra a [nowMs] (da ogni decisione dell'arbitro). [key] = manovra
+     * corrente (null = non nota: resta l'ultima), [open] = finestra aperta, [arrived] = arrivati.
+     * true = la lente era nascosta e non lo è più: il chiamante rifà la decisione dell'arbitro.
      */
     @Synchronized
-    fun onWindow(nowMs: Long, open: Boolean): Boolean {
+    fun onManeuver(nowMs: Long, key: String?, open: Boolean, arrived: Boolean = false): Boolean {
         val opening = open && !windowOpen
+        val keyChanged = key != null && currentKey != null && key != currentKey
+        if (key != null) currentKey = key
+        if (!open && windowOpen) windowClosedAt = nowMs
         windowOpen = open
-        if (!opening) return false
-        contestedUntil = null
-        if (!hiddenFlag) return false
-        hiddenFlag = false
-        return true
+        if (arrived) {
+            val first = !arrivedSeen
+            arrivedSeen = true
+            contestedUntil = null
+            strikes = 0
+            if (first) resumeNow = true
+            return unhide()
+        }
+        arrivedSeen = false
+        // Contesa: finisce alla finestra che si apre o alla manovra nuova a finestra aperta
+        if (opening || (keyChanged && open)) contestedUntil = null
+        if (!hiddenFlag || !open) return false
+        val otherManeuver = currentKey != hiddenKey
+        val closedLongEnough = !hiddenInWindow ||
+            (opening && windowClosedAt?.let { nowMs - it >= REARM_CLOSED_MS } == true)
+        return if (otherManeuver || closedLongEnough) unhide() else false
     }
+
+    /**
+     * Solo la finestra (vecchia firma, senza manovra): come [onManeuver] con la manovra di prima.
+     */
+    @Synchronized
+    fun onWindow(nowMs: Long, open: Boolean): Boolean = onManeuver(nowMs, null, open)
 
     @Synchronized
     override fun next(input: NavRecoveryInput): NavRecoveryAction {
         if (!input.navActive) return NavRecoveryAction.None
         val now = input.nowMs
-        onWindow(now, input.maneuverWindow)
+        onManeuver(now, input.maneuverKey, input.maneuverWindow, input.arrived)
         if (input.lensUp) return NavRecoveryAction.None
         // Nascosta vale per la navigazione: una live o un contenuto che vogliono la lente la riaprono
         if (!input.wanted) return if (hiddenFlag) NavRecoveryAction.HiddenUntilWindow else NavRecoveryAction.None
@@ -131,7 +173,7 @@ class DefaultNavLensRecovery : NavLensRecovery {
             if (now < until) return NavRecoveryAction.Contested(until)
             contestedUntil = null
         }
-        block(input)?.let {
+        block(input, now)?.let {
             lastBlockAt = now
             return NavRecoveryAction.Blocked(it)
         }
@@ -154,18 +196,40 @@ class DefaultNavLensRecovery : NavLensRecovery {
         strikes = 0
         contestedUntil = null
         windowOpen = false
+        currentKey = null
+        windowClosedAt = null
         hiddenFlag = false
+        hiddenKey = null
+        hiddenInWindow = false
+        arrivedSeen = false
         lastBlockAt = null
         resumeNow = false
+        forceUntil = 0L
     }
 
-    private fun block(input: NavRecoveryInput): LensBlock? = when {
+    private fun hide() {
+        hiddenFlag = true
+        hiddenKey = currentKey
+        hiddenInWindow = windowOpen
+        windowClosedAt = null
+    }
+
+    /** true = era nascosta. */
+    private fun unhide(): Boolean {
+        val was = hiddenFlag
+        hiddenFlag = false
+        hiddenKey = null
+        hiddenInWindow = false
+        return was
+    }
+
+    private fun block(input: NavRecoveryInput, now: Long): LensBlock? = when {
         !input.glassesOpen -> LensBlock.FOLDED
         !input.linkConnected -> LensBlock.DISCONNECTED
         !input.donned -> LensBlock.DOFFED
         input.phoneCall -> LensBlock.PHONE_CALL
         input.capturing -> LensBlock.CAPTURE
-        input.heyMetaGrace -> LensBlock.HEY_META
+        input.heyMetaGrace && now >= forceUntil -> LensBlock.HEY_META
         else -> null
     }
 
@@ -176,5 +240,9 @@ class DefaultNavLensRecovery : NavLensRecovery {
         const val QUICK_CLOSE_MS = 10_000L
         const val STRIKES_TO_CONTEST = 2
         const val CONTESTED_MS = 60_000L
+        /** Nascosta dentro la finestra: la stessa manovra la riporta solo dopo tanto a finestra chiusa. */
+        const val REARM_CLOSED_MS = 20_000L
+        /** "Hey Meta, avvia Jarvis" con la mappa nascosta: tanto senza il blocco "Hey Meta". */
+        const val FORCE_MS = 10_000L
     }
 }

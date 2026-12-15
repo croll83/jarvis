@@ -38,23 +38,52 @@ class NavMapRenderer(
     /** Ultimo fotogramma adottato e ultimo mandato, per modo: i loro buffer non si toccano. */
     private val adoptedSeq = EnumMap<NavFrameMode, Long>(NavFrameMode::class.java)
     private val sentSeq = EnumMap<NavFrameMode, Long>(NavFrameMode::class.java)
+    /** Scala delle bitmap di ogni modo (cambia col fotogramma ridotto). */
+    private val bufferScale = EnumMap<NavFrameMode, Float>(NavFrameMode::class.java)
+    private val predictionCheck = NavPredictionCheck()
     private var seq = 0L
     private var lastLogMs = 0L
 
     @Synchronized
-    override fun render(state: NavState, fix: NavFix?, mode: NavFrameMode, nowMs: Long): NavFrame? {
+    override fun render(state: NavState, fix: NavFix?, mode: NavFrameMode, nowMs: Long, options: NavRenderOptions): NavFrame? {
         if (state is NavState.Idle) {
             composer.reset()
             attribution.reset()
+            predictionCheck.reset()
             return null
+        }
+        val scale = options.scale.coerceIn(MIN_SCALE, 1f)
+        if (bufferScale[mode] != scale) {
+            // Bitmap nuove della misura giusta; quelle vecchie restano alle card che le tengono (niente recycle)
+            buffers.remove(mode)
+            canvases.remove(mode)
+            bufferSeq.remove(mode)
+            nextIndex.remove(mode)
+            bufferScale[mode] = scale
         }
         val i = freeIndex(mode)
         nextIndex[mode] = (i + 1) % NavFrameSource.BUFFERS
-        val bitmap = bitmap(mode, i)
-        painter.attach(canvases.getValue(mode)[i]!!, mode.width, mode.height)
+        val bitmap = bitmap(mode, i, scale)
+        painter.attach(canvases.getValue(mode)[i]!!, mode.width, mode.height, scale)
+
+        // Compensazione del ritardo: stato e posizione per l'istante in cui il fotogramma sarà sulla lente
+        var drawState = state
+        var drawFix = fix
+        var advanced = 0
+        if (state is NavState.Guiding) {
+            state.remainingDistanceM?.let { actual -> predictionCheck.onActual(state.updatedAtMs, actual)?.let(NavMetrics::recordPredError) }
+            if (options.leadMs > 0) {
+                val target = nowMs + options.leadMs
+                val r = NavPredict.predict(state, fix, target)
+                drawState = r.state
+                drawFix = r.fix
+                advanced = r.advancedM.toInt()
+                r.state.remainingDistanceM?.let { predictionCheck.onPredicted(target, it) }
+            }
+        }
 
         val t0 = System.nanoTime()
-        val comp = composer.compose(painter, state, fix, mode, nowMs, tiles.attribution())
+        val comp = composer.compose(painter, drawState, drawFix, mode, nowMs, tiles.attribution(), options.style)
         val drawMs = (System.nanoTime() - t0) / 1_000_000L
 
         seq++
@@ -70,8 +99,9 @@ class NavMapRenderer(
         if (nowMs - lastLogMs >= LOG_EVERY_MS) {
             lastLogMs = nowMs
             // Solo tempi e contatori: niente coordinate, niente testo della via
-            NavLog.i(TAG, "fotogramma $seq ${mode.name}: disegno $drawMs ms, tile mancanti ${comp.tilesMissing}, " +
-                "zoom ${view?.viewZoom?.let { "%.2f".format(it) } ?: "-"}, ${tiles.stats()}")
+            NavLog.i(TAG, "fotogramma $seq ${mode.name}${if (scale < 1f) " x%.2f".format(scale) else ""}" +
+                "${if (options.style.view3d) " 3D" else ""}: disegno $drawMs ms, tile mancanti ${comp.tilesMissing}, " +
+                "zoom ${view?.viewZoom?.let { "%.2f".format(it) } ?: "-"}, anticipo ${options.leadMs} ms ($advanced m), ${tiles.stats()}")
         }
         val info = NavFrameInfo(
             seq = seq,
@@ -82,6 +112,8 @@ class NavMapRenderer(
             rotationSinceDeg = rotation,
             moving = comp.moving,
             tilesMissing = comp.tilesMissing,
+            scale = scale,
+            advancedM = advanced,
         )
         return NavFrame(bitmap, info)
     }
@@ -98,8 +130,8 @@ class NavMapRenderer(
     }
 
     @Synchronized
-    override fun snapshot(state: NavState, fix: NavFix?, mode: NavFrameMode, nowMs: Long): NavFrame? {
-        val f = render(state, fix, mode, nowMs) ?: return null
+    override fun snapshot(state: NavState, fix: NavFix?, mode: NavFrameMode, nowMs: Long, options: NavRenderOptions): NavFrame? {
+        val f = render(state, fix, mode, nowMs, options) ?: return null
         return NavFrame(f.bitmap.copy(Bitmap.Config.ARGB_8888, false), f.info)
     }
 
@@ -132,17 +164,22 @@ class NavMapRenderer(
         bufferSeq.clear()
         adoptedSeq.clear()
         sentSeq.clear()
+        bufferScale.clear()
+        predictionCheck.reset()
         tracker.reset()
         composer.reset()
         attribution.reset()
         tiles.clear()
     }
 
-    private fun bitmap(mode: NavFrameMode, i: Int): Bitmap {
+    private fun bitmap(mode: NavFrameMode, i: Int, scale: Float): Bitmap {
         val arr = buffers.getOrPut(mode) { arrayOfNulls(NavFrameSource.BUFFERS) }
         val cv = canvases.getOrPut(mode) { arrayOfNulls(NavFrameSource.BUFFERS) }
         arr[i]?.let { return it }
-        val b = Bitmap.createBitmap(mode.width, mode.height, Bitmap.Config.ARGB_8888)
+        val b = Bitmap.createBitmap(
+            Math.round(mode.width * scale).coerceAtLeast(1), Math.round(mode.height * scale).coerceAtLeast(1),
+            Bitmap.Config.ARGB_8888,
+        )
         // Opaca: il DAT sceglie JPEG 85 invece di PNG (DisplayImageResolverKt, verifica 14/12)
         b.setHasAlpha(false)
         arr[i] = b
@@ -153,5 +190,6 @@ class NavMapRenderer(
     private companion object {
         const val TAG = "JarvisNavMap"
         const val LOG_EVERY_MS = 10_000L
+        const val MIN_SCALE = 0.5f
     }
 }

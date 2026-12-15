@@ -10,7 +10,7 @@ enum class NavTextAlign { LEFT, CENTER, RIGHT }
  * anteprime PNG). [I] è il tipo delle immagini dei tile (Bitmap su Android).
  *
  * Colori ARGB come `android.graphics.Color`. Testo: [y] è la linea di base, [size] in pixel.
- * Le trasformazioni ([translate], [rotate], [scale]) valgono fino al [restore] corrispondente;
+ * Le trasformazioni ([translate], [rotate], [scale], [concat]) valgono fino al [restore] corrispondente;
  * gli spessori delle linee sono nelle unità correnti.
  */
 interface NavPainter<I> {
@@ -32,4 +32,20 @@ interface NavPainter<I> {
     fun rect(left: Float, top: Float, right: Float, bottom: Float, color: Int)
     fun text(text: String, x: Float, y: Float, size: Float, color: Int, bold: Boolean, align: NavTextAlign)
     fun textWidth(text: String, size: Float, bold: Boolean): Float
+
+    /**
+     * Moltiplica la trasformazione corrente per la matrice 3x3 [m] (per righe, come
+     * `android.graphics.Matrix.setValues`), anche con prospettiva: vista 3D ([GroundProjection]).
+     * Vale fino al [restore] corrispondente.
+     */
+    fun concat(m: FloatArray)
+
+    /** Rettangolo con sfumatura verticale da [topColor] a [bottomColor] (ARGB, alfa compreso). */
+    fun verticalGradient(left: Float, top: Float, right: Float, bottom: Float, topColor: Int, bottomColor: Int)
+
+    /**
+     * Guadagno di luminosità per le immagini disegnate da qui in avanti (1 = com'è): strade più
+     * bianche senza una sessione Map Tiles nuova. Il nero resta nero.
+     */
+    fun imageGain(gain: Float)
 }

@@ -26,7 +26,7 @@ class NavMapComposerTest {
         attribution: String = "Dati mappa ©2026 Google",
     ): Pair<RecordingNavPainter, NavComposition> {
         val p = RecordingNavPainter(scene.mode.width, scene.mode.height)
-        val c = composer.compose(p, scene.state, scene.fix, scene.mode, NavSampleScenes.NOW_MS, attribution)
+        val c = composer.compose(p, scene.state, scene.fix, scene.mode, NavSampleScenes.NOW_MS, attribution, scene.style)
         return p to c
     }
 
@@ -244,5 +244,79 @@ class NavMapComposerTest {
         assertTrue(p.shouldRequest(15, PxPoint(0.5 + 1.0 / 32768, 0.5), 3_000))
         assertTrue(p.shouldRequest(16, PxPoint(0.5 + 1.0 / 32768, 0.5), 4_000))
         assertTrue(p.shouldRequest(16, PxPoint(0.5 + 1.0 / 32768, 0.5), 200_000))
+    }
+
+    // ── vista 3D e strade più bianche (sezione 9) ──
+
+    @Test
+    fun vista3d_prospettivaPrimaDeiTile_bandeEPosizioneDritte() {
+        val (p, c) = render(scene("17"))
+        assertEquals(0, c.tilesMissing)
+        val concat = p.ops.indexOfFirst { it is RecordingNavPainter.Concat }
+        val firstImage = p.ops.indexOfFirst { it is RecordingNavPainter.Image }
+        assertTrue(concat in 0 until firstImage)
+        // Tutti i tile in prospettiva, col guadagno delle strade (i lontani più scuri); percorso in prospettiva
+        val images = p.ops.filterIsInstance<RecordingNavPainter.Image>()
+        assertTrue(images.all { it.perspective })
+        val near = images.filter { Math.round(it.size) < 1024 }
+        val far = images.filter { Math.round(it.size) >= 1024 }
+        assertTrue(near.isNotEmpty() && near.all { it.gain == NavMapStyle.DEFAULT_GAIN })
+        assertTrue(far.isNotEmpty() && far.all { it.gain < NavMapStyle.DEFAULT_GAIN && it.gain >= 1f })
+        assertTrue(images.size in 3..24)
+        assertTrue(p.lines(NavMapComposer.ROUTE).all { it.perspective })
+        // Bande, testi e freccia della posizione dopo il restore: dritti
+        val marker = p.ops.filterIsInstance<RecordingNavPainter.Polygon>().last { it.xs.size == 4 && it.xs[0] == NavMapComposer.ANCHOR_X }
+        val proj = GroundProjection.forMap(NavMapComposer.BAND_H, NavMapComposer.mapBottom(NavFrameMode.FULL_BUTTON), NavMapComposer.W.toFloat())
+        assertEquals(proj.anchorY, marker.ys.maxOrNull()!! - 13f * NavMapComposer.FLAT_ARROW, 1f)
+        // Orizzonte nero sfumato verso il basso
+        val g = p.ops.filterIsInstance<RecordingNavPainter.Gradient>().single()
+        assertEquals(NavMapComposer.BLACK, g.topColor)
+        assertEquals(NavMapComposer.TRANSPARENT, g.bottomColor)
+        assertTrue(g.top < g.bottom)
+        assertTrue(c.textKey.contains("150 m"))
+    }
+
+    @Test
+    fun vista3d_lontanoUnLivelloInMeno() {
+        val (p, c) = render(scene("17"))
+        val z = c.tileZ!!
+        // I tile del livello sotto sono disegnati il doppio (stesso composer, tile di 512 px)
+        val sizes = p.ops.filterIsInstance<RecordingNavPainter.Image>().map { Math.round(it.size) }.toSet()
+        assertTrue(sizes.any { it >= 1024 })
+        assertTrue(sizes.any { it in 512..520 })
+        assertTrue(z > 0)
+    }
+
+    @Test
+    fun vista2d_conGuadagno_senzaProspettiva() {
+        val (p, _) = render(scene("23"))
+        assertTrue(p.ops.none { it is RecordingNavPainter.Concat })
+        val images = p.ops.filterIsInstance<RecordingNavPainter.Image>()
+        assertTrue(images.isNotEmpty() && images.all { !it.perspective && it.gain == NavMapStyle.DEFAULT_GAIN })
+    }
+
+    @Test
+    fun percorsoPiuLargoDelBordo_eDelleStrade() {
+        assertTrue(NavMapComposer.ROUTE_EDGE_W > NavMapComposer.ROUTE_W)
+        assertTrue(NavMapComposer.ROUTE_W >= 14f)
+    }
+
+    @Test
+    fun sottoVentiMetri_ora() {
+        val (p, c) = render(scene("22"))
+        assertTrue(p.texts().any { it.text == NavMapComposer.NOW_TEXT })
+        assertTrue(c.textKey.contains("|Ora|"))
+    }
+
+    @Test
+    fun guadagno_ordineDiLuminosita() {
+        // Colori di Map Tiles (NavMapTilesClient.STYLES) per il guadagno predefinito
+        fun lum(rgb: Int, gain: Float) = minOf(255f, (rgb and 0xff) * gain)
+        val local = lum(0x40, NavMapStyle.DEFAULT_GAIN)
+        val arterial = lum(0x5a, NavMapStyle.DEFAULT_GAIN)
+        val highway = lum(0x73, NavMapStyle.DEFAULT_GAIN)
+        assertTrue(local < arterial && arterial < highway)
+        assertTrue(highway < 255f)
+        assertTrue(local >= 120f)
     }
 }
