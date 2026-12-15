@@ -151,6 +151,12 @@ object HeyMeta {
                 "activity" to activity.javaClass.simpleName, "history" to false, "attempt" to j.attempt.id,
                 "duplicate" to true, "channel" to channel,
             )
+            // Tentativo ancora aperto: anche questa activity (di solito la stessa, singleTask) resta
+            // sopra la schermata di blocco e prende il microfono; nessun secondo avvio
+            if (!j.attempt.result.isCompleted) {
+                holdOverKeyguard(activity, locked)
+                if (claimService) claimServiceOnResume(activity, j.attempt)
+            }
             return true
         }
         Log.i(

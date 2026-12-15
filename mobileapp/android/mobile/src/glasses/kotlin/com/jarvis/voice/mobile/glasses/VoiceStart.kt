@@ -223,8 +223,9 @@ object VoiceStartPolicy {
 
 /**
  * Tentativi di avvio a voce: aggancia intent e LaunchApp dello stesso "Hey Meta". Un intent entro
- * [dedupMs] dall'intent dell'ultimo tentativo è un doppione ([Join.duplicate]): stesso tentativo,
- * niente da fare (anche a tentativo concluso: niente secondo avvio). Un segnale si
+ * [dedupMs] dall'intent dell'ultimo tentativo, o dal LaunchApp di un tentativo aperto dal LaunchApp
+ * e già concluso, è un doppione ([Join.duplicate]): stesso tentativo, niente da fare (anche a
+ * tentativo concluso: niente secondo avvio). Un segnale si
  * aggancia all'ultimo tentativo se è entro [windowMs] e non ha ancora un segnale del suo tipo;
  * in più un intent non si aggancia a un tentativo già concluso (non lo preparerebbe: niente
  * activity sopra la schermata di blocco né microfono), e un LaunchApp non si aggancia a un
@@ -245,6 +246,9 @@ class VoiceAttempts(
         @Volatile var intentAt = 0L
             internal set
         @Volatile var invocationSeen = false
+            internal set
+        /** Arrivo del LaunchApp (clock di [VoiceAttempts]), 0 = nessuno. */
+        @Volatile var invocationAt = 0L
             internal set
         /** Intent arrivato a telefono sbloccato (vedi [VoiceStartPolicy.intentAloneMayStart]). */
         @Volatile var intentUnlocked = false
@@ -285,7 +289,7 @@ class VoiceAttempts(
     private fun join(intent: Boolean): Join {
         val now = clock()
         val a = last
-        if (intent && a != null && a.intentSeen && now - a.intentAt < dedupMs) {
+        if (intent && a != null && isDuplicateIntent(a, now)) {
             return Join(a, isNew = false, duplicate = true)
         }
         if (a != null && now - a.startedAt < windowMs && joinable(a, intent)) {
@@ -304,7 +308,20 @@ class VoiceAttempts(
             a.intentAt = now
         } else {
             a.invocationSeen = true
+            a.invocationAt = now
         }
+    }
+
+    /**
+     * Intent dello stesso "Hey Meta" dell'ultimo tentativo: entro [dedupMs] dal suo intent, oppure
+     * (tentativo aperto dal LaunchApp e già concluso, per esempio con la mappa tornata) entro
+     * [dedupMs] dal suo LaunchApp. Nel secondo caso un tentativo nuovo, col solo intent, farebbe
+     * partire la live dopo [VoiceStartPolicy.INTENT_ONLY_WAIT_MS] sopra la mappa appena mostrata.
+     */
+    private fun isDuplicateIntent(a: Attempt, now: Long): Boolean = when {
+        a.intentSeen -> now - a.intentAt < dedupMs
+        a.invocationSeen && a.result.isCompleted -> now - a.invocationAt < dedupMs
+        else -> false
     }
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)

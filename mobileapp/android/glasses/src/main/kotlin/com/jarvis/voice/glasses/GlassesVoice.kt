@@ -141,13 +141,18 @@ object GlassesVoice {
     private val seq = AtomicInteger(0)
     private val reopen = VoiceReopen()
     private val revive = VoiceRevive()
+    /** Numero del flusso aperto adesso (cresce a ogni apertura). */
+    private val streamGen = AtomicInteger(0)
     /**
-     * Ultima richiesta di ricreare il canale (elapsedRealtime): vale per il flusso aperto prima di
-     * quell'istante, uno aperto dopo è già nuovo.
+     * Ultimo flusso da ricreare (numero di [streamGen] al momento della richiesta): vale per quel
+     * flusso, uno aperto dopo è già nuovo. Un numero e non un istante: due richieste nello stesso
+     * millisecondo non chiudono il flusso appena riaperto.
      */
-    private val recreateAt = MutableStateFlow(0L)
+    private val recreateGen = MutableStateFlow(0)
     /** Da quando il canale è nello stato attuale (elapsedRealtime; STARTING: dall'apertura del flusso). */
     @Volatile private var stateSince = SystemClock.elapsedRealtime()
+    /** Apertura del flusso attuale (elapsedRealtime). */
+    @Volatile private var streamOpenedAt = SystemClock.elapsedRealtime()
     /** Occhiali appena ricollegati e canale non ancora ricreato: motivo per il diario. */
     @Volatile private var linkUpPending = false
     /** Ultimo cambio del collegamento degli occhiali (elapsedRealtime), per l'attesa di [VoiceRevive]. */
@@ -188,7 +193,11 @@ object GlassesVoice {
 
     private fun setState(s: VoiceChannelState) {
         if (_state.value == s) return
-        stateSince = SystemClock.elapsedRealtime()
+        val now = SystemClock.elapsedRealtime()
+        // Il conto delle ricreazioni riparte solo dopo un ascolto durato ([VoiceRevive.onLeftListening])
+        if (_state.value == VoiceChannelState.LISTENING) revive.onLeftListening(now)
+        if (s == VoiceChannelState.LISTENING) revive.onListening(now)
+        stateSince = now
         _state.value = s
         // Cadute ripetute con lo stesso errore: gli stati del giro li riassume [digest]
         if (digest.quiet && s != VoiceChannelState.LISTENING) return
@@ -290,7 +299,7 @@ object GlassesVoice {
             note("voice_kick", "reason" to reason, "state" to st)
         }
         // Canale fermo all'arrivo di un "Hey Meta": si ricrea adesso, il LaunchApp aspetta lì
-        if (intent && VoiceRevive.recreatesOnIntent(st, now - stateSince)) requestRecreate(KICK_INTENT)
+        if (intent && VoiceRevive.recreatesOnIntent(st, now - stateSince, now - streamOpenedAt)) requestRecreate(KICK_INTENT)
     }
 
     /**
@@ -303,7 +312,8 @@ object GlassesVoice {
         val inState = now - stateSince
         revive.onRecreate(now)
         linkUpPending = false
-        recreateAt.update { maxOf(it + 1, now) }
+        val gen = streamGen.get()
+        recreateGen.update { maxOf(it, gen) }
         Log.i(TAG, "canale Hey Meta: lo ricreo subito ($reason, $st da $inState ms, ricreazione ${revive.recreations})")
         // Un canale che resta fermo si ricrea ogni 30 s: nel diario per intero solo i primi giri
         val v = digest.onDrop("recreate_$st")
@@ -323,6 +333,8 @@ object GlassesVoice {
     private suspend fun runChannel(onLaunch: (VoiceLaunch) -> Unit) = coroutineScope {
         while (isActive) {
             val openedAt = SystemClock.elapsedRealtime()
+            val gen = streamGen.incrementAndGet()
+            streamOpenedAt = openedAt
             setState(VoiceChannelState.STARTING)
             // Anche da STARTING a STARTING (canale ricreato mentre era appeso): l'età è del flusso nuovo
             stateSince = openedAt
@@ -333,7 +345,7 @@ object GlassesVoice {
                 val s = Wearables.startVoiceInvocationsStream(AutoDeviceSelector())
                 stream = s
                 Log.i(TAG, "canale Hey Meta aperto, in attesa di Meta AI")
-                listen(s, onLaunch, openedAt)
+                listen(s, onLaunch, gen)
             } catch (dropped: Dropped) {
                 initError = dropped.initError
                 forced = dropped.forced
@@ -362,10 +374,10 @@ object GlassesVoice {
     }
 
     /**
-     * Ascolta un canale finché un errore di canale o una richiesta di ricrearlo arrivata dopo la
-     * sua apertura ([openedAt]) non lo chiude ([Dropped]).
+     * Ascolta un canale finché un errore di canale o una richiesta di ricreare proprio questo flusso
+     * ([gen]) non lo chiude ([Dropped]).
      */
-    private suspend fun listen(stream: VoiceInvocationsStream, onLaunch: (VoiceLaunch) -> Unit, openedAt: Long): Unit = coroutineScope {
+    private suspend fun listen(stream: VoiceInvocationsStream, onLaunch: (VoiceLaunch) -> Unit, gen: Int): Unit = coroutineScope {
         val drop = CompletableDeferred<Dropped>()
         launch {
             stream.state.collect { s ->
@@ -378,7 +390,6 @@ object GlassesVoice {
                 })
                 if (s == SessionState.STARTED) {
                     reopen.onListening()
-                    revive.reset()
                     _lastError.value = null
                 }
             }
@@ -404,7 +415,7 @@ object GlassesVoice {
         }
         // Canale fermo da ricreare ([VoiceRevive]): prima le risposte in sospeso
         launch {
-            recreateAt.first { it > openedAt }
+            recreateGen.first { it >= gen }
             drainPending()
             drop.complete(Dropped(initError = false, forced = true))
         }
