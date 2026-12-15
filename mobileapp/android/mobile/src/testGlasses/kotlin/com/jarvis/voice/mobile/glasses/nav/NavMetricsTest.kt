@@ -86,4 +86,22 @@ class NavMetricsTest {
         assertTrue(NavMetrics.windowFields(w).contains("p50=-ms"))
         assertTrue(!NavMetrics.windowFields(w).contains("pred_err"))
     }
+    @Test
+    fun velocitaMediaDellaFinestra() {
+        // 0.7.4: per la simulazione lenta del P2 del 15/12. media = rimanente consumato / tempo,
+        // eta_media = rimanente / tempo rimanente dell'SDK
+        fun g(rem: Int?, remS: Int?) = NavState.Guiding(
+            destinationLabel = "x", travelMode = NavTravelMode.DRIVING, step = null, distanceToStepM = 100, timeToStepS = 10,
+            remainingDistanceM = rem, remainingTimeS = remS, etaEpochMs = null, startedAtMs = 0, updatedAtMs = 0,
+        )
+        assertEquals(" media=-m/s eta_media=6.5m/s", NavMetrics.progressFields(null, g(6_500, 1_000), 10_000))
+        assertEquals(" media=8.0m/s eta_media=6.4m/s", NavMetrics.progressFields(NavMetrics.Progress(6_500, 0), g(6_420, 1_000), 10_000))
+        // Simulazione lenta: 15 m in 10 s con l'SDK che si aspetta 6,4 m/s
+        assertEquals(" media=1.5m/s eta_media=6.4m/s", NavMetrics.progressFields(NavMetrics.Progress(6_435, 0), g(6_420, 1_000), 10_000))
+        // Ricalcolo: il rimanente cresce, niente media
+        assertEquals(" media=-m/s eta_media=7.0m/s", NavMetrics.progressFields(NavMetrics.Progress(6_000, 0), g(7_000, 1_000), 10_000))
+        assertEquals(" media=-m/s eta_media=-m/s", NavMetrics.progressFields(null, g(7_000, null), 10_000))
+        assertEquals("", NavMetrics.progressFields(null, g(null, null), 10_000))
+        assertEquals("", NavMetrics.progressFields(null, NavState.Idle, 10_000))
+    }
 }

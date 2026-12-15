@@ -210,6 +210,28 @@ object LensStatus {
     /** Tasto di conferma della domanda "Fermo la navigazione?". */
     const val NAV_STOP_ACTION = "Ferma"
 
+    /** Tag della domanda locale "Avvio Jarvis Live?" (pinch sulla mappa, 0.7.4). */
+    const val NAV_LIVE_TAG = "nav-live"
+
+    /** Tasto di conferma della domanda "Avvio Jarvis Live?". */
+    const val NAV_LIVE_ACTION = "Avvia"
+
+    /**
+     * Domanda locale dopo il pinch dell'indice sulla mappa (richiesta di Marco del 15/12, 0.7.4):
+     * fuoco iniziale su Avvia, un pinch avvia la live (un gesto solo, come le conferme), lo swipe
+     * sposta il fuoco su Annulla. La navigazione continua e la mappa diventa la banda della live.
+     */
+    fun navLive(focus: Int = ConfirmFocus.CONFIRM): LensCard = LensCard(
+        title = "Avvio Jarvis Live?",
+        body = "La navigazione continua, la mappa resta in alto.",
+        meta = "Pinch su Avvia per avviare, swipe per cambiare tasto",
+        icon = LensIcon.CHECK,
+        kind = LensCard.Kind.CONFIRM,
+        actionLabel = NAV_LIVE_ACTION,
+        focus = focus,
+        tag = NAV_LIVE_TAG,
+    )
+
     /** Tag della card della live per una frase del modello del turno [turn] (vedi [LensEmphasis]). */
     fun turnTag(turn: Int): String = "turn:$turn"
 

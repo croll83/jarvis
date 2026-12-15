@@ -46,6 +46,36 @@ class LensAutoOffTest {
         assertNull(off.current())
     }
 
+    @Test fun nextWakeAt_onlyInTheFuture_staleOffAtNeverWakes() {
+        // P2 del 15/12 (0.7.4): dopo la prima live la risposta finale scade ma offAt() resta
+        // nell'istante passato finché non arriva una novità; il pilota della lente rimetteva a ogni
+        // giro una sveglia "fra 0 ms" e girava migliaia di volte al secondo con la navigazione
+        assertNull(off.nextWakeAt(now))
+        off.update(listening, busy = true)
+        now += 2_000
+        off.update(answer, busy = false)
+        val at = now + 8_000
+        assertEquals(at, off.nextWakeAt(now))
+        now = at - 1
+        assertEquals(at, off.nextWakeAt(now))
+        now = at
+        assertNull(off.current())
+        assertEquals(at, off.offAt())          // offAt resta nel passato...
+        assertNull(off.nextWakeAt(now))        // ...ma nessuna sveglia
+        // Un pilota che a ogni giro rimette la sveglia: con offAt() la sveglia "fra 0 ms" ripartiva
+        // a ogni giro, con nextWakeAt nessuna
+        var immediate = 0
+        repeat(10_000) {
+            now += 1
+            off.offAt()?.let { if (it - now <= 0) immediate++ }
+        }
+        assertEquals(10_000, immediate)
+        assertNull(off.nextWakeAt(now))
+        // La novità dopo rimette la sveglia nel futuro
+        off.update(listening, busy = true)
+        assertEquals(now + 15_000, off.nextWakeAt(now))
+    }
+
     @Test fun turn_endsWithoutAnswer_offAtOnce() {
         off.update(listening, busy = true)
         now += 1_000
