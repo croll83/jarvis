@@ -210,6 +210,13 @@ object LensStatus {
     /** Tasto di conferma della domanda "Fermo la navigazione?". */
     const val NAV_STOP_ACTION = "Ferma"
 
+    /**
+     * Navigazione a voce (DESIGN-nav-voce.md 3.4.3): tag della lista dei risultati
+     * (`navpick:<pick>`) e della conferma o del cambio di destinazione (`navgo:<pick>`).
+     */
+    const val NAV_PICK_TAG_PREFIX = "navpick:"
+    const val NAV_GO_TAG_PREFIX = "navgo:"
+
     /** Tag della domanda locale "Avvio Jarvis Live?" (pinch sulla mappa, 0.7.4). */
     const val NAV_LIVE_TAG = "nav-live"
 

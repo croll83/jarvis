@@ -250,9 +250,86 @@ class HubLensTest {
         c.end()
     }
 
+    // ── navigazione a voce (DESIGN-nav-voce.md 3.2.1 e 3.2.4) ─────────────────
+
+    @Test fun nav_offerEAccept_conLaCapacita() {
+        val navSpec = spec.copy(peerTools = HubClient.LENS_PEER_TOOLS + HubClient.NAV_PEER_TOOLS,
+            caps = HubClient.LENS_CAPS + HubClient.CAP_NAV)
+        val offer = JSONObject(navSpec.offerJson())
+        // esempio di 3.2.1
+        assertEquals(listOf("glasses_show_card", "glasses_show_list", "glasses_clear", "nav_search", "nav_choose", "nav_start", "nav_stop", "nav_status"),
+            offer.getJSONArray("peer_tools").toList())
+        assertEquals(listOf("captions_phrase", "confirm_tap", "look", "nav"), offer.getJSONArray("caps").toList())
+        // accept con tutti e otto gli strumenti: nessuno perso
+        val (c, _) = active("""{"type":"accept","call_id":"$CALL","peer_tools":["glasses_show_card","glasses_show_list","glasses_clear",
+            "nav_search","nav_choose","nav_start","nav_stop","nav_status"],"caps":["captions_phrase","confirm_tap","look","nav"]}""".replace("\n", "").replace("            ", ""))
+        assertEquals(8, c.acceptPeerTools!!.size)
+        assertTrue(c.hasCap(HubClient.CAP_NAV))
+        c.end()
+    }
+
+    /** Esempio di 3.1.2 come `result` (identico nei test di hub e server). */
+    private val navResult = JSONObject("""{
+      "op": "search", "status": "ok", "stage": "list", "lens": "shown", "worn": true, "pick": "k3f9a2", "mode_why": "near",
+      "results": [
+        {"n": 1, "name": "Farmacia Centrale", "address": "Via Roma 3, Milano", "distance_m": 350, "mode": "walking", "eta_min": 6, "place_id": "ChIJx..."},
+        {"n": 2, "name": "Farmacia Garibaldi", "address": "Corso Garibaldi 50, Milano", "distance_m": 820, "mode": "driving", "eta_min": 4, "place_id": "ChIJy..."}
+      ]}""")
+
+    @Test fun nav_toolCallEToolResultConIlBlocco() {
+        outcome = HubClient.ToolOutcome.ok("lista sulla lente", navResult)
+        val (c, hub) = active()
+        // 3.2.4, hub poi app
+        hub.send("""{"type":"tool_call","call_id":"$CALL","req_id":"p7","name":"nav_search","args":{"query":"farmacia","nearby":true,"open_now":true}}""")
+        assertEquals("tool:p7:nav_search:", next())
+        val r = hub.json()
+        // 3.2.4, app poi hub (riuscito)
+        val expected = JSONObject("""{"type":"tool_result","call_id":"$CALL","req_id":"p7","output":"lista sulla lente"}""").put("result", navResult)
+        assertJson(r, (expected))
+        c.end()
+    }
+
+    @Test fun nav_toolResultDErrore() {
+        // 3.2.4, app poi hub (non riuscito)
+        val j = JSONObject(HubClient.toolResultJson("C", "p7", HubClient.ToolOutcome.error("no_location",
+            JSONObject("""{"op":"search","status":"no_location","stage":"none","lens":"none"}"""))))
+        assertJson(j, (JSONObject("""{"type":"tool_result","call_id":"C","req_id":"p7","error":"no_location","result":{"op":"search","status":"no_location","stage":"none","lens":"none"}}""")))
+        // gli strumenti della lente restano senza result
+        assertFalse(JSONObject(HubClient.toolResultJson("C", "p1", HubClient.ToolOutcome.ok("x"))).has("result"))
+        // toString senza nomi
+        assertFalse(HubClient.ToolOutcome.ok("lista sulla lente", navResult).toString().contains("Farmacia"))
+    }
+
+    @Test fun nav_event() {
+        // 3.2.4, app poi hub
+        val e = JSONObject(HubClient.navEventJson("C", "chosen", "k3f9a2", 2, "walking", "neural_band", null))
+        assertJson(e, (JSONObject("""{"type":"nav_event","call_id":"C","event":"chosen","pick":"k3f9a2","n":2,"mode":"walking","via":"neural_band"}""")))
+        val f = JSONObject(HubClient.navEventJson("C", HubClient.NAV_EVENT_START_FAILED, "k3f9a2", 2, "walking", null, "needs_phone"))
+        assertEquals("needs_phone", f.getString("status"))
+        assertFalse(f.has("via"))
+        val x = JSONObject(HubClient.navEventJson("C", HubClient.NAV_EVENT_EXPIRED, "k3f9a2", null, null, null, null))
+        assertEquals(setOf("type", "call_id", "event", "pick"), x.keys().asSequence().toSet())
+        val (c, hub) = active()
+        assertTrue(c.sendControl(HubClient.navEventJson(CALL, "cancelled", "k3f9a2", null, null, "neural_band", null)))
+        assertEquals("nav_event", hub.json().getString("type"))
+        c.end()
+    }
+
     private fun JSONArray.toList(): List<String> = (0 until length()).map { getString(it) }
 
     private companion object {
         const val CALL = "a1b2c3d4"
+    }
+
+    /** Stesso JSON a meno dell'ordine delle chiavi (il JSONObject di android.jar non ha similar). */
+    private fun assertJson(actual: JSONObject, expected: JSONObject) {
+        fun canon(v: Any?): Any? = when (v) {
+            is JSONObject -> v.keys().asSequence().toList().sorted().associateWith { canon(v.opt(it)) }
+            is org.json.JSONArray -> (0 until v.length()).map { canon(v.opt(it)) }
+            JSONObject.NULL, null -> null
+            is Number -> v.toDouble()
+            else -> v
+        }
+        org.junit.Assert.assertEquals(canon(expected), canon(actual))
     }
 }

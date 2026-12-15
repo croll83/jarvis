@@ -1026,4 +1026,71 @@ class JarvisControllerLiveTapTest {
         c.endLiveSession()
         orch.next("live_session_end")
     }
+
+    // ── navigazione a voce (DESIGN-nav-voce.md 3.2.1): nav_* e capacità nav insieme ──
+
+    private fun navOffer(lensOn: Boolean, navOn: Boolean): Pair<HubPeer, JSONObject> {
+        orch.liveOnWake = false
+        c.liveDevice = HubLiveStart.DEVICE_GLASSES
+        c.livePeerTools = HubClient.LENS_PEER_TOOLS
+        c.livePeerToolsEnabled = { lensOn }
+        c.liveNavTools = HubClient.NAV_PEER_TOOLS
+        c.liveNavToolsEnabled = { navOn }
+        c.liveCaps = HubClient.LENS_CAPS
+        c.liveVideo = { true }
+        c.requestLive()
+        val req = orch.next("live_start").getString("req_id")
+        awaitCall("capture")
+        repeat(25) { c.feedMicFrame(voice()) }
+        orch.send(hubStart(req))
+        val hub = acceptHub()
+        return hub to hub.json()
+    }
+
+    private fun JSONObject.list(key: String): List<String> =
+        optJSONArray(key)?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList()
+
+    @Test fun nav_offerConINavECapacita_eNavEvent() {
+        build()
+        val (hub, offer) = navOffer(lensOn = true, navOn = true)
+        assertEquals(HubClient.LENS_PEER_TOOLS + HubClient.NAV_PEER_TOOLS, offer.list("peer_tools"))
+        assertEquals(listOf("captions_phrase", "confirm_tap", "look", "nav"), offer.list("caps"))
+        hub.send("""{"type":"accept","call_id":"$CALL","video":true,
+            "peer_tools":["glasses_show_card","glasses_show_list","glasses_clear","nav_search","nav_choose","nav_start","nav_stop","nav_status"],
+            "caps":["captions_phrase","confirm_tap","look","nav"]}""".replace("\n", "").replace("            ", ""))
+        orch.next("live_session_active")
+        // nav_event all'hub solo con la capacità presa
+        assertTrue(c.sendNavEvent("chosen", "k3f9a2", 2, "walking", "neural_band", null))
+        val e = hub.nextJson()!!
+        assertEquals("nav_event", e.getString("type"))
+        assertEquals("chosen", e.getString("event"))
+        assertEquals(2, e.getInt("n"))
+        c.endLiveSession()
+        orch.next("live_session_end")
+    }
+
+    @Test fun nav_spenta_niente_nav_niente_capacita() {
+        build()
+        val (hub, offer) = navOffer(lensOn = true, navOn = false)
+        assertEquals(HubClient.LENS_PEER_TOOLS, offer.list("peer_tools"))
+        assertEquals(HubClient.LENS_CAPS, offer.list("caps"))
+        // hub che non prende nav: niente nav_event
+        hub.send(fullAccept)
+        orch.next("live_session_active")
+        assertFalse(c.sendNavEvent("chosen", "k3f9a2", 1, null, null, null))
+        c.endLiveSession()
+        orch.next("live_session_end")
+    }
+
+    @Test fun nav_senzaContenutiDellaLente_soloINav() {
+        // le due preferenze sono separate: "Contenuti" spenta, navigazione a voce accesa
+        build()
+        val (hub, offer) = navOffer(lensOn = false, navOn = true)
+        assertEquals(HubClient.NAV_PEER_TOOLS, offer.list("peer_tools"))
+        assertTrue(offer.list("caps").contains("nav"))
+        hub.send("""{"type":"accept","call_id":"$CALL","video":true}""")
+        orch.next("live_session_active")
+        c.endLiveSession()
+        orch.next("live_session_end")
+    }
 }

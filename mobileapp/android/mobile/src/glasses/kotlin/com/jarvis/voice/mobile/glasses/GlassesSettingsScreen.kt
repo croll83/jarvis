@@ -75,6 +75,7 @@ fun GlassesSettingsScreen(resumeTick: Int, onWizard: () -> Unit, onClose: () -> 
     var cameraOn by remember { mutableStateOf(prefs.cameraEnabled) }
     var cameraReady by remember { mutableStateOf(prefs.cameraReadyInLive) }
     var lensFromJarvis by remember { mutableStateOf(prefs.lensFromJarvis) }
+    var navVoice by remember { mutableStateOf(prefs.navVoice) }
     var lensContentS by remember { mutableStateOf(prefs.lensContentS) }
     val cameraWarm by GlassesLink.camera.warm.collectAsState()
     var glassesId by remember(resumeTick) { mutableStateOf(config.glassesDeviceId) }
@@ -283,6 +284,22 @@ fun GlassesSettingsScreen(resumeTick: Int, onWizard: () -> Unit, onClose: () -> 
             Switch(
                 checked = lensFromJarvis,
                 onCheckedChange = { lensFromJarvis = it; prefs.lensFromJarvis = it },
+                modifier = Modifier.padding(start = 12.dp),
+            )
+        }
+        Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Navigazione a voce", color = JarvisColors.textPrimary, fontSize = 14.sp)
+                Text(
+                    "\"Portami a una farmacia\", \"mostrami la strada per il Duomo\": il telefono cerca il posto vicino a dove " +
+                        "sei, la lista compare sulla lente e un pinch avvia la navigazione. Vale nella live e da Hermes. " +
+                        "La posizione va solo a Google, come nella schermata Navigazione. Spento: Jarvis non la propone.",
+                    color = JarvisColors.textMuted, fontSize = 12.sp,
+                )
+            }
+            Switch(
+                checked = navVoice,
+                onCheckedChange = { navVoice = it; prefs.navVoice = it },
                 modifier = Modifier.padding(start = 12.dp),
             )
         }

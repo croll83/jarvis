@@ -32,6 +32,9 @@ import com.jarvis.voice.mobile.glasses.GlassesLink
 import com.jarvis.voice.mobile.glasses.GlassesPrefs
 import com.jarvis.voice.mobile.glasses.nav.Nav
 import com.jarvis.voice.mobile.glasses.nav.NavGuidance
+import com.jarvis.voice.mobile.glasses.nav.NavOutcome
+import com.jarvis.voice.mobile.glasses.nav.NavRequest
+import com.jarvis.voice.mobile.glasses.nav.NavVoiceFlow
 import com.jarvis.voice.mobile.service.JarvisForegroundService
 import com.jarvis.voice.shared.HeadState
 import com.jarvis.voice.shared.protocol.LiveWake
@@ -576,8 +579,10 @@ object RemoteControl {
     private fun onShow(m: RemotePush.Show, meta: PushMeta, receivedAt: Long) {
         wake()
         Log.i(TAG, "contenuto per la lente ${m.id}: prio ${meta.prio}, ${meta.latMs} ms da FCM")
-        // prefs di RemoteControl: da freddo (processo nato per FCM) GlassesLink non è inizializzato
-        if (!prefs.lensFromJarvis) {
+        // prefs di RemoteControl: da freddo (processo nato per FCM) GlassesLink non è inizializzato.
+        // Il tipo del contenuto si sa solo dopo lo scaricamento: `disabled` subito solo se sono
+        // spente sia "Contenuti di Jarvis sulla lente" sia "Navigazione a voce" (DESIGN-nav-voce.md 3.3.2)
+        if (!prefs.lensFromJarvis && !prefs.navVoice) {
             ackShowFromPush(ShowAck.fail(m.id, ShowAck.DISABLED).with(meta))
             return
         }
@@ -641,6 +646,9 @@ object RemoteControl {
 
     private object ShowEnv : LensShowDispatcher.Env {
         override fun enabled() = prefs.lensFromJarvis
+        override fun navEnabled() = prefs.navVoice
+        override fun nav(req: NavRequest, show: NavVoiceFlow.Show): NavOutcome =
+            NavVoiceFlow.get(appCtx).run(req, show.lensWaitMs, show)
         override fun fetch(id: String) = api.fetchShow(id)
         override fun glasses(): LensShowDispatcher.GlassesView {
             val all = GlassesSdk.devices.value.values
