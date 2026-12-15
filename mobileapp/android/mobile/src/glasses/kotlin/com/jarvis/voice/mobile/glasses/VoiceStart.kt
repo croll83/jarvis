@@ -29,9 +29,10 @@ sealed interface VoiceOutcome {
         /** GlassesLink.start ha rifiutato (service sparito nel frattempo). */
         START_FAILED,
         /**
-         * Solo l'intent, nessun LaunchApp sul canale entro [VoiceStartPolicy.LAUNCH_WAIT_MS], con
-         * il canale in ascolto o il telefono bloccato: non si avvia niente (l'intent si può
-         * falsificare). Nessuna risposta: non c'è un LaunchApp a cui darla.
+         * Nessun segnale che autorizzi l'avvio entro [VoiceStartPolicy.LAUNCH_WAIT_MS]. Fino alla
+         * 0.7.2 era l'intent senza LaunchApp col canale in ascolto o il telefono bloccato; dalla
+         * 0.7.3 l'intent da solo avvia dopo [VoiceStartPolicy.INTENT_ONLY_WAIT_MS], quindi resta solo
+         * come rete di sicurezza. Nessuna risposta: non c'è un LaunchApp a cui darla.
          */
         NO_LAUNCH,
         /** Nessun esito entro il tempo massimo (rete di sicurezza). */
@@ -50,11 +51,15 @@ data class VoiceReply(val success: Boolean, val text: String)
  * (MainActivity, l'activity del launcher) e il LaunchApp sul canale, che porta la risposta. Il
  * primo dei due apre un tentativo, l'altro si aggancia ([VoiceAttempts]).
  *
- * Chi avvia: il LaunchApp, che arriva dal canale verso gli occhiali e non si può falsificare.
- * L'intent (basta l'extra `source`, qualunque app lo può mettere) da solo prepara soltanto:
- * MainActivity in primo piano, anche sopra la schermata di blocco con una copertura nera, e il
- * service col microfono. Avvia da solo solo a telefono sbloccato e col canale non in ascolto
- * (avvio a freddo con il canale ancora da aprire), dopo [INTENT_ONLY_WAIT_MS].
+ * Chi avvia: il LaunchApp, che arriva dal canale verso gli occhiali e non si può falsificare, di
+ * solito 30-80 ms dopo l'intent (diario del 14-15/12). L'intent (basta l'extra `source`, qualunque
+ * app lo può mettere) prepara: MainActivity in primo piano, anche sopra la schermata di blocco con
+ * una copertura nera, e il service col microfono. Dalla 0.7.3 (decisione di Marco dopo la prova del
+ * 15/12, DESIGN-navigazione.md 10.9) se il LaunchApp non arriva entro [INTENT_ONLY_WAIT_MS]
+ * l'intent da solo fa l'azione comunque (mappa durante la navigazione, altrimenti live o turno),
+ * col telefono bloccato o sbloccato e col canale in ascolto o no: un "Hey Meta" perso costa più del
+ * rischio di un intent falsificato. Un LaunchApp arrivato dopo si aggancia al tentativo e riceve la
+ * sua risposta, senza un secondo avvio ([VoiceAttempts]).
  *
  * Il microfono: da Android 14 un foreground service `microphone` nasce o si riarma solo con
  * un'activity visibile (o dal tocco di una notifica). L'intent di Meta AI porta su MainActivity,
@@ -73,13 +78,19 @@ object VoiceStartPolicy {
     /** LaunchApp senza intent: tanto si aspetta l'activity di Meta AI prima di aprire WakeActivity. */
     const val INTENT_GRACE_MS = 1_500L
 
-    /** Solo l'intent, telefono sbloccato e canale non in ascolto: tanto si aspetta il LaunchApp. */
+    /** Solo l'intent: tanto si aspetta il LaunchApp prima di fare l'azione comunque. */
     const val INTENT_ONLY_WAIT_MS = 2_000L
+
+    /**
+     * Un secondo intent di Meta AI entro tanto dal primo è lo stesso "Hey Meta" (nel diario del
+     * 15/12 due intent a 81 ms e a 1,5 s l'uno dall'altro aprivano due tentativi).
+     */
+    const val INTENT_DEDUP_MS = 3_000L
 
     /** Attesa massima del service col microfono, dall'inizio del tentativo. */
     const val DEADLINE_MS = 6_000L
 
-    /** Solo l'intent: attesa massima del LaunchApp (a freddo il canale si apre dopo l'activity). */
+    /** Rete di sicurezza: un tentativo senza nessun segnale che lo autorizzi finisce qui (NO_LAUNCH). */
     const val LAUNCH_WAIT_MS = 10_000L
 
     /** Rete di sicurezza: oltre, il tentativo è fallito comunque (TIMEOUT). */
@@ -122,9 +133,9 @@ object VoiceStartPolicy {
         val canDrawOverlays: Boolean,
         /** Il LaunchApp è arrivato: solo lui autorizza l'avvio. */
         val launchSeen: Boolean = true,
-        /** Intent arrivato a telefono sbloccato. */
+        /** Intent arrivato a telefono sbloccato (dalla 0.7.3 solo per il log, non decide più). */
         val intentUnlocked: Boolean = false,
-        /** Canale delle invocazioni in ascolto adesso. */
+        /** Canale delle invocazioni in ascolto adesso (dalla 0.7.3 solo per il log, non decide più). */
         val channelListening: Boolean = true,
         /**
          * Navigazione attiva, nessun turno né live, mappa nascosta per scelta (GlassesLink.navMapHidden:
@@ -151,13 +162,15 @@ object VoiceStartPolicy {
         data object ShowMap : Step
     }
 
-    /** Solo l'intent può avviare: telefono sbloccato, canale non in ascolto, attesa passata. */
-    fun intentAloneMayStart(f: Facts): Boolean =
-        f.intentSeen && f.intentUnlocked && !f.channelListening && f.elapsedMs >= INTENT_ONLY_WAIT_MS
+    /**
+     * Solo l'intent può avviare: passati [INTENT_ONLY_WAIT_MS] senza LaunchApp, comunque siano
+     * telefono e canale (0.7.3; fino alla 0.7.2 solo a telefono sbloccato e canale non in ascolto).
+     */
+    fun intentAloneMayStart(f: Facts): Boolean = f.intentSeen && f.elapsedMs >= INTENT_ONLY_WAIT_MS
 
     fun decide(f: Facts, mode: GlassesLink.Mode): Step = when {
-        // Mappa nascosta: torna la mappa, senza microfono (DESIGN-navigazione.md, sezione 9). Solo
-        // col LaunchApp (o l'intent da solo, alle sue condizioni): l'intent si può falsificare.
+        // Mappa nascosta: torna la mappa, senza microfono (DESIGN-navigazione.md, sezione 9). Col
+        // LaunchApp subito, col solo intent dopo INTENT_ONLY_WAIT_MS.
         f.navMapHidden && !f.busy ->
             if (f.launchSeen || intentAloneMayStart(f)) Step.ShowMap
             else if (f.elapsedMs >= LAUNCH_WAIT_MS) Step.Done(VoiceOutcome.Failed(VoiceOutcome.Why.NO_LAUNCH, mode))
@@ -209,7 +222,9 @@ object VoiceStartPolicy {
 }
 
 /**
- * Tentativi di avvio a voce: aggancia intent e LaunchApp dello stesso "Hey Meta". Un segnale si
+ * Tentativi di avvio a voce: aggancia intent e LaunchApp dello stesso "Hey Meta". Un intent entro
+ * [dedupMs] dall'intent dell'ultimo tentativo è un doppione ([Join.duplicate]): stesso tentativo,
+ * niente da fare (anche a tentativo concluso: niente secondo avvio). Un segnale si
  * aggancia all'ultimo tentativo se è entro [windowMs] e non ha ancora un segnale del suo tipo;
  * in più un intent non si aggancia a un tentativo già concluso (non lo preparerebbe: niente
  * activity sopra la schermata di blocco né microfono), e un LaunchApp non si aggancia a un
@@ -217,10 +232,17 @@ object VoiceStartPolicy {
  * apre un tentativo nuovo (un secondo "Hey Meta" è un tentativo nuovo, che troverà la live in
  * corso). Sincronizzata: l'intent arriva dal thread principale, il LaunchApp da un thread del DAT.
  */
-class VoiceAttempts(private val windowMs: Long, private val clock: () -> Long) {
+class VoiceAttempts(
+    private val windowMs: Long,
+    private val clock: () -> Long,
+    private val dedupMs: Long = VoiceStartPolicy.INTENT_DEDUP_MS,
+) {
 
     class Attempt(val id: Int, val startedAt: Long) {
         @Volatile var intentSeen = false
+            internal set
+        /** Arrivo dell'intent (clock di [VoiceAttempts]), 0 = nessuno. */
+        @Volatile var intentAt = 0L
             internal set
         @Volatile var invocationSeen = false
             internal set
@@ -234,10 +256,18 @@ class VoiceAttempts(private val windowMs: Long, private val clock: () -> Long) {
         val result = CompletableDeferred<VoiceOutcome>()
         /** Risposta al LaunchApp partita (la partenza la aspetta al più [VoiceStartPolicy.ANSWER_FIRST_MS]). */
         val answered = CompletableDeferred<Unit>()
+        /**
+         * Chi ha autorizzato l'azione ([PATH_LAUNCH_APP] o [PATH_INTENT_ONLY]), scritto quando parte
+         * (avvio o mappa); null = nessuna azione (già attivo, fallito).
+         */
+        @Volatile var path: String? = null
     }
 
-    /** [isNew] = tocca a chi lo riceve avviarlo. */
-    data class Join(val attempt: Attempt, val isNew: Boolean)
+    /**
+     * [isNew] = tocca a chi lo riceve avviarlo; [duplicate] = intent ripetuto dello stesso
+     * "Hey Meta", da ignorare.
+     */
+    data class Join(val attempt: Attempt, val isNew: Boolean, val duplicate: Boolean = false)
 
     private var last: Attempt? = null
     private var nextId = 1
@@ -255,14 +285,26 @@ class VoiceAttempts(private val windowMs: Long, private val clock: () -> Long) {
     private fun join(intent: Boolean): Join {
         val now = clock()
         val a = last
+        if (intent && a != null && a.intentSeen && now - a.intentAt < dedupMs) {
+            return Join(a, isNew = false, duplicate = true)
+        }
         if (a != null && now - a.startedAt < windowMs && joinable(a, intent)) {
-            if (intent) a.intentSeen = true else a.invocationSeen = true
+            mark(a, intent, now)
             return Join(a, isNew = false)
         }
         val n = Attempt(nextId++, now)
-        if (intent) n.intentSeen = true else n.invocationSeen = true
+        mark(n, intent, now)
         last = n
         return Join(n, isNew = true)
+    }
+
+    private fun mark(a: Attempt, intent: Boolean, now: Long) {
+        if (intent) {
+            a.intentSeen = true
+            a.intentAt = now
+        } else {
+            a.invocationSeen = true
+        }
     }
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
@@ -276,4 +318,14 @@ class VoiceAttempts(private val windowMs: Long, private val clock: () -> Long) {
 
     /** Esito del tentativo; false = già deciso prima (resta il primo). */
     fun finish(a: Attempt, outcome: VoiceOutcome): Boolean = a.result.complete(outcome)
+
+    companion object {
+        /** Azione autorizzata dal LaunchApp. */
+        const val PATH_LAUNCH_APP = "launch_app"
+        /** Azione fatta col solo intent, senza LaunchApp entro [VoiceStartPolicy.INTENT_ONLY_WAIT_MS]. */
+        const val PATH_INTENT_ONLY = "intent_only"
+
+        /** Chi autorizza l'azione adesso. */
+        fun pathOf(a: Attempt): String = if (a.invocationSeen) PATH_LAUNCH_APP else PATH_INTENT_ONLY
+    }
 }

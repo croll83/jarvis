@@ -52,20 +52,34 @@ class VoiceStartTest {
         assertEquals(Step.Done(VoiceOutcome.AlreadyActive(live = true)), step)
     }
 
-    @Test fun navMapHidden_needsTheLaunchApp() {
+    @Test fun navMapHidden_intentAlone_showsTheMapAfterTheWait() {
+        // Col solo intent la mappa aspetta il LaunchApp per INTENT_ONLY_WAIT_MS, poi torna comunque
+        // (0.7.3), anche a telefono bloccato e col canale in ascolto
         assertEquals(Step.Wait, VoiceStartPolicy.decide(facts(navMapHidden = true, launchSeen = false, intentSeen = true), Mode.LIVE))
         assertEquals(
-            Step.Done(VoiceOutcome.Failed(VoiceOutcome.Why.NO_LAUNCH, Mode.LIVE)),
-            VoiceStartPolicy.decide(facts(navMapHidden = true, launchSeen = false, intentSeen = true, elapsedMs = VoiceStartPolicy.LAUNCH_WAIT_MS), Mode.LIVE),
+            Step.Wait,
+            VoiceStartPolicy.decide(facts(navMapHidden = true, launchSeen = false, intentSeen = true, elapsedMs = VoiceStartPolicy.INTENT_ONLY_WAIT_MS - 1), Mode.LIVE),
         )
-        // Solo l'intent, alle sue condizioni (sbloccato, canale non in ascolto, attesa passata)
+        for (unlocked in listOf(true, false)) for (listening in listOf(true, false)) {
+            assertEquals(
+                "sbloccato=$unlocked in ascolto=$listening",
+                Step.ShowMap,
+                VoiceStartPolicy.decide(
+                    facts(navMapHidden = true, launchSeen = false, intentSeen = true, intentUnlocked = unlocked,
+                        channelListening = listening, elapsedMs = VoiceStartPolicy.INTENT_ONLY_WAIT_MS),
+                    Mode.LIVE,
+                ),
+            )
+        }
+    }
+
+    @Test fun noSignalAtAll_stillEndsAsNoLaunch() {
+        // Rete di sicurezza: un tentativo senza intent né LaunchApp non si avvia mai
+        val f = facts(navMapHidden = true, launchSeen = false, intentSeen = false, elapsedMs = VoiceStartPolicy.LAUNCH_WAIT_MS)
+        assertEquals(Step.Done(VoiceOutcome.Failed(VoiceOutcome.Why.NO_LAUNCH, Mode.LIVE)), VoiceStartPolicy.decide(f, Mode.LIVE))
         assertEquals(
-            Step.ShowMap,
-            VoiceStartPolicy.decide(
-                facts(navMapHidden = true, launchSeen = false, intentSeen = true, intentUnlocked = true,
-                    channelListening = false, elapsedMs = VoiceStartPolicy.INTENT_ONLY_WAIT_MS),
-                Mode.LIVE,
-            ),
+            Step.Done(VoiceOutcome.Failed(VoiceOutcome.Why.NO_LAUNCH, Mode.TURN)),
+            VoiceStartPolicy.decide(f.copy(navMapHidden = false, ready = true), Mode.TURN),
         )
     }
 
@@ -128,19 +142,41 @@ class VoiceStartTest {
         assertTrue(VoiceStartPolicy.VOICE_GRACE_MS > VoiceStartPolicy.ANSWER_DEADLINE_MS)
     }
 
-    // ── solo l'intent (si può falsificare) ──────────────────────────────────
+    // ── solo l'intent (0.7.3: dopo 2 s senza LaunchApp fa l'azione comunque) ─
 
-    @Test fun intentAlone_withChannelListening_neverStarts() {
-        // Il LaunchApp autorizza: un intent con l'extra source, da solo, non accende la fotocamera
-        val f = facts(intentSeen = true, launchSeen = false, ready = true, intentUnlocked = true, channelListening = true, elapsedMs = 5_000)
+    @Test fun intentAlone_withChannelListening_startsAfterTheWait() {
+        // Prova del 15/12, 03:24:06: canale in ascolto, nessun LaunchApp, prima Failed(NO_LAUNCH) a 10 s
+        val f = facts(intentSeen = true, launchSeen = false, ready = true, intentUnlocked = true, channelListening = true, elapsedMs = 1_999)
         assertEquals(Step.Wait, VoiceStartPolicy.decide(f, Mode.LIVE))
-        val late = f.copy(elapsedMs = VoiceStartPolicy.LAUNCH_WAIT_MS)
-        assertEquals(Step.Done(VoiceOutcome.Failed(VoiceOutcome.Why.NO_LAUNCH, Mode.LIVE)), VoiceStartPolicy.decide(late, Mode.LIVE))
+        assertEquals(Step.StartNow, VoiceStartPolicy.decide(f.copy(elapsedMs = VoiceStartPolicy.INTENT_ONLY_WAIT_MS), Mode.LIVE))
+        assertEquals(Step.StartNow, VoiceStartPolicy.decide(f.copy(elapsedMs = VoiceStartPolicy.LAUNCH_WAIT_MS), Mode.TURN))
     }
 
-    @Test fun intentAlone_phoneLocked_neverStarts() {
-        val f = facts(intentSeen = true, launchSeen = false, ready = true, intentUnlocked = false, channelListening = false, elapsedMs = 5_000)
+    @Test fun intentAlone_phoneLocked_startsAfterTheWait() {
+        val f = facts(intentSeen = true, launchSeen = false, ready = true, intentUnlocked = false, channelListening = false, elapsedMs = 1_000)
         assertEquals(Step.Wait, VoiceStartPolicy.decide(f, Mode.LIVE))
+        assertEquals(Step.StartNow, VoiceStartPolicy.decide(f.copy(elapsedMs = VoiceStartPolicy.INTENT_ONLY_WAIT_MS), Mode.LIVE))
+    }
+
+    @Test fun intentAlone_waitsTheMic_thenAsksTapAtTheDeadline() {
+        // Solo l'intent, telefono bloccato: il microfono lo prende l'activity sopra la schermata di blocco
+        val f = facts(intentSeen = true, launchSeen = false, ready = false, elapsedMs = VoiceStartPolicy.INTENT_ONLY_WAIT_MS)
+        assertEquals(Step.Wait, VoiceStartPolicy.decide(f, Mode.LIVE))
+        assertEquals(Step.AskTap, VoiceStartPolicy.decide(f.copy(elapsedMs = VoiceStartPolicy.DEADLINE_MS), Mode.LIVE))
+    }
+
+    @Test fun intentAlone_withoutMicPermission_fails() {
+        val f = facts(intentSeen = true, launchSeen = false, micPermission = false, elapsedMs = VoiceStartPolicy.INTENT_ONLY_WAIT_MS)
+        assertEquals(Step.Done(VoiceOutcome.Failed(VoiceOutcome.Why.NO_MIC_PERMISSION, Mode.LIVE)), VoiceStartPolicy.decide(f, Mode.LIVE))
+    }
+
+    @Test fun intentOnlyWait_isTwoSeconds_andWellAboveTheUsualLaunchAppDelay() {
+        // Nel diario del 14-15/12 il LaunchApp arriva 30-80 ms dopo l'intent
+        assertEquals(2_000L, VoiceStartPolicy.INTENT_ONLY_WAIT_MS)
+        assertTrue(VoiceStartPolicy.INTENT_ONLY_WAIT_MS < VoiceStartPolicy.ANSWER_DEADLINE_MS)
+        // Il doppione dura meno del tentativo e meno della finestra di aggancio
+        assertTrue(VoiceStartPolicy.INTENT_DEDUP_MS > VoiceStartPolicy.INTENT_ONLY_WAIT_MS)
+        assertTrue(VoiceStartPolicy.INTENT_DEDUP_MS < VoiceStartPolicy.JOIN_WINDOW_MS)
     }
 
     @Test fun intentAlone_unlocked_channelDown_startsAfterTheWait() {
@@ -261,6 +297,97 @@ class VoiceStartTest {
         val l = a.onInvocation()
         assertTrue(l.isNew)
         assertNotSame(first, l.attempt)
+    }
+
+    // ── doppioni e LaunchApp in ritardo (0.7.3) ─────────────────────────────
+
+    @Test fun duplicateIntent_isTheSameAttempt() {
+        // Diario del 15/12: due intent a 81 ms (03:24:06) e a 1,5 s (03:19:03-05) aprivano due tentativi
+        val a = attempts()
+        val first = a.onIntent()
+        assertTrue(first.isNew)
+        now += 81
+        val dup = a.onIntent()
+        assertTrue(dup.duplicate)
+        assertFalse(dup.isNew)
+        assertSame(first.attempt, dup.attempt)
+        now += 1_400
+        assertTrue(a.onIntent().duplicate)
+    }
+
+    @Test fun duplicateIntent_afterTheIntentOnlyStart_doesNotStartAgain() {
+        val a = attempts()
+        val att = a.onIntent().attempt
+        now += VoiceStartPolicy.INTENT_ONLY_WAIT_MS
+        a.finish(att, VoiceOutcome.Started(Mode.LIVE))
+        now += 500
+        val dup = a.onIntent()
+        assertTrue(dup.duplicate)
+        assertFalse(dup.isNew)
+        assertSame(att, dup.attempt)
+    }
+
+    @Test fun duplicateWindow_isCountedFromTheIntent() {
+        val a = attempts()
+        val first = a.onIntent().attempt
+        now += VoiceStartPolicy.INTENT_DEDUP_MS
+        val next = a.onIntent()
+        assertFalse(next.duplicate)
+        assertTrue(next.isNew)
+        assertNotSame(first, next.attempt)
+    }
+
+    @Test fun launchAppFirst_thenTwoIntents_secondIsADuplicate() {
+        val a = attempts()
+        val l = a.onInvocation()
+        now += 40
+        val i = a.onIntent()
+        assertFalse(i.isNew)
+        assertFalse(i.duplicate)
+        now += 80
+        val dup = a.onIntent()
+        assertTrue(dup.duplicate)
+        assertSame(l.attempt, dup.attempt)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun lateLaunchApp_afterIntentOnlyStart_getsThatOutcome_once() {
+        // Solo l'intent per 2 s, avvio; il LaunchApp arriva dopo (canale ricreato): si aggancia,
+        // risponde "Jarvis Live si avvia" e non apre un secondo tentativo
+        val a = attempts()
+        val att = a.onIntent().attempt
+        now += VoiceStartPolicy.INTENT_ONLY_WAIT_MS
+        assertEquals(VoiceAttempts.PATH_INTENT_ONLY, VoiceAttempts.pathOf(att))
+        assertTrue(a.finish(att, VoiceOutcome.Started(Mode.LIVE)))
+        now += 3_000
+        val late = a.onInvocation()
+        assertFalse(late.isNew)
+        assertSame(att, late.attempt)
+        assertTrue(late.attempt.result.isCompleted)
+        assertEquals(VoiceReply(true, "Jarvis Live si avvia"), VoiceStartPolicy.reply(late.attempt.result.getCompleted()))
+        // Un secondo LaunchApp dello stesso tentativo non si aggancia: è un "Hey Meta" nuovo
+        now += 500
+        assertTrue(a.onInvocation().isNew)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun lateLaunchApp_afterIntentOnlyMap_answersMapOnLens() {
+        val a = attempts()
+        val att = a.onIntent().attempt
+        now += VoiceStartPolicy.INTENT_ONLY_WAIT_MS
+        a.finish(att, VoiceOutcome.NavMapShown)
+        now += 1_000
+        val late = a.onInvocation()
+        assertSame(att, late.attempt)
+        assertEquals(VoiceReply(true, VoiceStartPolicy.NAV_MAP_REPLY), VoiceStartPolicy.reply(late.attempt.result.getCompleted()))
+    }
+
+    @Test fun path_isLaunchApp_whenItArrivedInTime() {
+        val a = attempts()
+        val att = a.onIntent().attempt
+        now += 60
+        a.onInvocation()
+        assertEquals(VoiceAttempts.PATH_LAUNCH_APP, VoiceAttempts.pathOf(att))
     }
 
     @Test fun intentUnlocked_isRecorded() {

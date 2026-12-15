@@ -97,6 +97,96 @@ class VoiceReopen(
 }
 
 /**
+ * Canale fermo senza un errore (0.7.3, prova sul campo del 15/12): dopo uno scollegamento degli
+ * occhiali il flusso del DAT passa a STOPPED ([VoiceChannelState.NO_DEVICE]) e torna in ascolto
+ * quando vuole lui, anche con gli occhiali di nuovo collegati (03:18:01-03:20:15, più di due
+ * minuti, con due "Hey Meta" persi nel mezzo). [VoiceReopen] non c'entra: nessun errore, nessuna
+ * attesa da tagliare. Di solito il DAT torna in ascolto da solo entro un secondo (diario del
+ * 14-15/12: da NO_DEVICE a LISTENING in 0,4-0,8 s, anche all'apertura di un flusso nuovo). Quindi
+ * il canale si ricrea (chiuso e aperto di nuovo, senza attesa):
+ *  - con gli occhiali collegati e il canale [VoiceChannelState.NO_DEVICE] da almeno
+ *    [noDeviceGraceMs] (contati anche dal ricollegamento degli occhiali), la prima volta subito
+ *    dopo, poi a distanza di [backoffMs] (2, 4, 8, 15 e 30 s, poi sempre 30 s) finché non torna in
+ *    ascolto;
+ *  - con gli occhiali collegati e il canale [VoiceChannelState.STARTING] da almeno
+ *    [startingGraceMs] (un flusso appeso in apertura), con le stesse distanze;
+ *  - all'intent di Meta AI col canale fermo ([recreatesOnIntent]), subito e senza guardare le
+ *    distanze: Meta AI ha appena mandato il LaunchApp e aspetta la risposta su quel canale.
+ * Il canale in ascolto e ogni cambio del collegamento degli occhiali azzerano il conto ([reset]).
+ * Solo logica: testabile in JVM.
+ */
+class VoiceRevive(
+    private val backoffMs: List<Long> = BACKOFF_MS,
+    private val startingGraceMs: Long = STARTING_GRACE_MS,
+    private val noDeviceGraceMs: Long = NO_DEVICE_GRACE_MS,
+) {
+    private var count = 0
+    private var lastAt: Long? = null
+
+    /** Ricreazioni fatte dall'ultimo [reset]. */
+    val recreations: Int @Synchronized get() = count
+
+    /** Canale in ascolto, occhiali ricollegati o scollegati: la prossima ricreazione è subito. */
+    @Synchronized
+    fun reset() {
+        count = 0
+        lastAt = null
+    }
+
+    /**
+     * Millisecondi prima della prossima ricreazione (0 = adesso), null = niente da fare: occhiali
+     * non collegati ([connected]) o canale non fermo ([state], così da [inStateMs]; chi chiama lo
+     * conta dal più recente fra il cambio di stato e il cambio del collegamento).
+     */
+    @Synchronized
+    fun dueIn(connected: Boolean, state: VoiceChannelState, inStateMs: Long, now: Long): Long? {
+        if (!connected || !stuck(state)) return null
+        val grace = if (state == VoiceChannelState.STARTING) startingGraceMs else noDeviceGraceMs
+        val byState = grace - inStateMs
+        val byGap = lastAt?.let { it + gapAfter(count) - now } ?: 0L
+        return maxOf(byState, byGap, 0L)
+    }
+
+    /** Canale ricreato adesso ([now], elapsedRealtime). */
+    @Synchronized
+    fun onRecreate(now: Long) {
+        count++
+        lastAt = now
+    }
+
+    /** Distanza minima dopo la ricreazione numero [n] (da 1). */
+    private fun gapAfter(n: Int): Long = backoffMs[(n - 1).coerceIn(0, backoffMs.lastIndex)]
+
+    companion object {
+        /** Distanze fra una ricreazione e la successiva: niente attese di minuti. */
+        val BACKOFF_MS = listOf(2_000L, 4_000L, 8_000L, 15_000L, 30_000L)
+
+        /** Un canale in apertura da tanto senza esito è appeso (di solito passa in ascolto in 1 ms). */
+        const val STARTING_GRACE_MS = 4_000L
+
+        /**
+         * NO_DEVICE con gli occhiali collegati: tanto si lascia al DAT per tornare in ascolto da solo
+         * (lo fa in 0,4-0,8 s, anche all'apertura di ogni flusso nuovo).
+         */
+        const val NO_DEVICE_GRACE_MS = 1_500L
+
+        /** Canale fermo: STOPPED dal DAT, o in apertura (appeso se ci resta). */
+        fun stuck(state: VoiceChannelState): Boolean =
+            state == VoiceChannelState.NO_DEVICE || state == VoiceChannelState.STARTING
+
+        /**
+         * true = l'intent di Meta AI ricrea il canale adesso: [VoiceChannelState.NO_DEVICE], oppure
+         * [VoiceChannelState.STARTING] da almeno [STARTING_GRACE_MS] (un'apertura appena partita,
+         * anche da un intent di un attimo prima, si lascia finire). In attesa di riapertura
+         * ([VoiceChannelState.REOPENING]) basta il [VoiceReopen.kick], che taglia l'attesa.
+         */
+        fun recreatesOnIntent(state: VoiceChannelState, inStateMs: Long): Boolean =
+            state == VoiceChannelState.NO_DEVICE ||
+                (state == VoiceChannelState.STARTING && inStateMs >= STARTING_GRACE_MS)
+    }
+}
+
+/**
  * Riassunto per il diario remoto delle cadute ripetute del canale (DIAGNOSI-066.md, revisione
  * 0.6.7): con un errore di init che non passa il canale riprova ogni 60 s, e ogni giro farebbe
  * quattro eventi (STARTING, errore, REOPENING, attesa) e un invio. Le prime [loudFirst] cadute
