@@ -152,6 +152,35 @@ object PhoneGeo {
             ?: if (allowLast) lastKnown(context) else null
     }
 
+    /**
+     * Posizione per la ricerca della navigazione a voce (DESIGN-nav-voce.md 3.4.9). Solo il
+     * permesso Android, NON l'opzione "Posizione del telefono per Jarvis" (che riguarda l'invio
+     * all'hub e a Hermes): queste coordinate vanno solo a Google Places e restano nel processo,
+     * come nella schermata Navigazione. Lettura bilanciata (fix in cache di 30 s), attesa al più
+     * [waitMs], poi l'ultima posizione nota di al più 10 minuti. Bloccante: mai dal thread
+     * principale. null = permesso assente o nessun fix. Il fix agganciato della guida lo passa il
+     * chiamante, quando c'è.
+     */
+    fun forNav(context: Context, waitMs: Long = NAV_WAIT_MS): LiveGeo? {
+        if (permission(context) == Permission.NONE) {
+            Log.i(TAG, "navigazione a voce: permesso di posizione non concesso")
+            return null
+        }
+        val r = reading(context)
+        val geo = runBlocking {
+            withTimeoutOrNull(waitMs.coerceAtLeast(1L)) { r.fix.await() }?.let(::toGeo)?.also { log("navigazione a voce", it, "fix attuale") }
+                ?: lastKnown(context)?.also { log("navigazione a voce", it, "ultima posizione nota") }
+        }
+        if (geo == null) {
+            Log.i(TAG, "navigazione a voce: nessun fix in $waitMs ms né recente" +
+                if (locationEnabled(context)) "" else " (posizione spenta sul telefono)")
+        }
+        return geo
+    }
+
+    /** Attesa del fix per la ricerca della navigazione a voce (3.6). */
+    const val NAV_WAIT_MS = 2_000L
+
     /** Lettura in corso o appena finita, altrimenti una nuova. */
     @SuppressLint("MissingPermission")
     private fun reading(context: Context): Reading = synchronized(lock) {

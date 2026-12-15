@@ -117,11 +117,18 @@ class HubClient(
         }
     }
 
-    /** Esito di un `tool_call`: [output] (testo fisso per Gemini) oppure [error] (`no_lens`, `bad_args`, `disabled`). */
-    class ToolOutcome private constructor(val output: String?, val error: String?) {
+    /**
+     * Esito di un `tool_call`: [output] (testo fisso per Gemini) oppure [error] (`no_lens`,
+     * `bad_args`, `disabled`; per i `nav_*` i codici di DESIGN-nav-voce.md 3.1.2). [result] = blocco
+     * `nav` (3.1.2), sempre presente per gli strumenti della navigazione, anche con [error].
+     */
+    class ToolOutcome private constructor(val output: String?, val error: String?, val result: JSONObject? = null) {
         val ok: Boolean get() = error == null
 
-        override fun toString(): String = if (ok) "ok($output)" else "error($error)"
+        /** Senza [result]: nomi e indirizzi delle destinazioni non vanno nei log. */
+        override fun toString(): String = (if (ok) "ok($output)" else "error($error)") +
+            (result?.let { r -> " nav(status=${r.optString("status")}, stage=${r.optString("stage")}, lens=${r.optString("lens")}, " +
+                "results=${r.optJSONArray("results")?.length() ?: 0})" } ?: "")
 
         companion object {
             const val NO_LENS = "no_lens"
@@ -130,6 +137,8 @@ class HubClient(
 
             fun ok(output: String) = ToolOutcome(output, null)
             fun error(code: String) = ToolOutcome(null, code)
+            fun ok(output: String, result: JSONObject?) = ToolOutcome(output, null, result)
+            fun error(code: String, result: JSONObject?) = ToolOutcome(null, code, result)
         }
     }
 
@@ -430,6 +439,31 @@ class HubClient(
         val LENS_PEER_TOOLS = listOf(TOOL_SHOW_CARD, TOOL_SHOW_LIST, TOOL_CLEAR)
         /** Capacità che l'app degli occhiali dichiara nell'offer. */
         val LENS_CAPS = listOf(CAP_CAPTIONS_PHRASE, CAP_CONFIRM_TAP, CAP_LOOK)
+
+        // ── navigazione a voce (DESIGN-nav-voce.md 3.2): strumenti e capacità, sempre insieme ──
+        const val CAP_NAV = "nav"
+        const val TOOL_NAV_SEARCH = "nav_search"
+        const val TOOL_NAV_CHOOSE = "nav_choose"
+        const val TOOL_NAV_START = "nav_start"
+        const val TOOL_NAV_STOP = "nav_stop"
+        const val TOOL_NAV_STATUS = "nav_status"
+        /** I cinque strumenti della navigazione: nell'offer tutti o nessuno, con [CAP_NAV]. */
+        val NAV_PEER_TOOLS = listOf(TOOL_NAV_SEARCH, TOOL_NAV_CHOOSE, TOOL_NAV_START, TOOL_NAV_STOP, TOOL_NAV_STATUS)
+
+        /** `nav_event.event` (3.2.4). */
+        const val NAV_EVENT_CHOSEN = "chosen"
+        const val NAV_EVENT_MODE = "mode"
+        const val NAV_EVENT_STARTED = "started"
+        const val NAV_EVENT_CANCELLED = "cancelled"
+        const val NAV_EVENT_EXPIRED = "expired"
+        const val NAV_EVENT_START_FAILED = "start_failed"
+        const val NAV_EVENT_ARRIVED = "arrived"
+        /** `nav_event.via`. */
+        const val VIA_NEURAL_BAND = "neural_band"
+        const val VIA_TOUCHPAD = "touchpad"
+        const val VIA_LENS_CLICK = "lens_click"
+        const val VIA_VOICE = "voice"
+        const val VIA_REMOTE = "remote"
         /** TTL della card di conferma se l'hub non lo manda. */
         const val CONFIRM_TTL_S = 60
 
@@ -447,10 +481,11 @@ class HubClient(
         const val VIDEO_ERROR = "error"
         const val VIDEO_USER_OFF = "user_off"
 
-        private const val MAX_LIST = 8
+        // 12: i tre strumenti della lente più i cinque della navigazione sono già 8 (3.2.1)
+        private const val MAX_LIST = 12
         private const val MAX_LIST_ITEM = 40
 
-        /** Lista di stringhe (al più 8, ognuna al più 40 caratteri) da [key]; null = campo assente o non lista. */
+        /** Lista di stringhe (al più 12, ognuna al più 40 caratteri) da [key]; null = campo assente o non lista. */
         internal fun stringList(msg: JSONObject, key: String): List<String>? {
             val arr = msg.optJSONArray(key) ?: return null
             return (0 until minOf(arr.length(), MAX_LIST))
@@ -461,6 +496,21 @@ class HubClient(
         fun toolResultJson(callId: String, reqId: String, outcome: ToolOutcome): String {
             val o = JSONObject().put("type", "tool_result").put("call_id", callId).put("req_id", reqId)
             if (outcome.ok) o.put("output", outcome.output) else o.put("error", outcome.error)
+            outcome.result?.let { o.put("result", it) }
+            return o.toString()
+        }
+
+        /**
+         * Evento della scelta sulla lente per l'hub (3.2.4): `{"type":"nav_event","call_id","event",
+         * "pick","n"?,"mode"?,"via"?,"status"?}`. Campi vuoti o nulli non mandati. Mai nomi.
+         */
+        fun navEventJson(callId: String, event: String, pick: String, n: Int?, mode: String?, via: String?, status: String?): String {
+            val o = JSONObject().put("type", "nav_event").put("call_id", callId).put("event", event)
+            if (pick.isNotEmpty()) o.put("pick", pick)
+            n?.let { o.put("n", it) }
+            mode?.takeIf { it.isNotEmpty() }?.let { o.put("mode", it) }
+            via?.takeIf { it.isNotEmpty() }?.let { o.put("via", it) }
+            status?.takeIf { it.isNotEmpty() }?.let { o.put("status", it) }
             return o.toString()
         }
 

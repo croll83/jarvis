@@ -107,6 +107,15 @@ class GlassesPrefs(context: Context) {
         set(v) = prefs.edit().putBoolean(KEY_LENS_FROM_JARVIS, v).apply()
 
     /**
+     * "Navigazione a voce" (DESIGN-nav-voce.md 3.2.1): nella live gli strumenti `nav_*` e la
+     * capacità `nav`, da Hermes il contenuto `kind:"nav"`. Accesa di default; spenta = la live non
+     * li dichiara e Hermes riceve `disabled`.
+     */
+    var navVoice: Boolean
+        get() = prefs.getBoolean(KEY_NAV_VOICE, true)
+        set(v) = prefs.edit().putBoolean(KEY_NAV_VOICE, v).apply()
+
+    /**
      * "Posizione del telefono per Jarvis" (14/12): con il permesso di posizione concesso, la live
      * manda all'hub la posizione del telefono (`geo` nell'offer e poi durante la live, vedi
      * [PhoneGeo]). Accesa di default; senza permesso non manda niente.
@@ -204,6 +213,7 @@ class GlassesPrefs(context: Context) {
         private const val KEY_CAMERA = "camera_enabled"
         private const val KEY_CAMERA_READY = "camera_ready_in_live"
         private const val KEY_LENS_FROM_JARVIS = "lens_from_jarvis"
+        private const val KEY_NAV_VOICE = "nav_voice"
         private const val KEY_LENS_CONTENT_S = "lens_content_s"
         private const val KEY_PHONE_LOCATION = "phone_location"
         private const val KEY_REMOTE_ENABLED = "remote_enabled"

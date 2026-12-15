@@ -72,6 +72,43 @@ class NavDestinationsTest {
         assertEquals("IT", b.getString("regionCode"))
         assertEquals(30_000.0, b.getJSONObject("locationBias").getJSONObject("circle").getDouble("radius"), 0.0)
         assertFalse(NavDestinations.searchBody("x", null).has("locationBias"))
+        // pageSize al posto di maxResultCount (deprecato), niente rankPreference né openNow di default
+        assertEquals(5, b.getInt("pageSize"))
+        assertFalse(b.has("maxResultCount"))
+        assertFalse(b.has("rankPreference"))
+        assertFalse(b.has("openNow"))
+    }
+
+    @Test
+    fun corpoDellaRicercaVicinoEAperto() {
+        // DESIGN-nav-voce.md 3.4.10: "vicino" = per distanza con bias di 5 km, "aperto" = filtro openNow
+        val near = NavDestinations.searchBody("farmacia", GeoPoint(45.4, 9.1), NavSearchOptions(nearby = true))
+        assertEquals("DISTANCE", near.getString("rankPreference"))
+        assertEquals(5_000.0, near.getJSONObject("locationBias").getJSONObject("circle").getDouble("radius"), 0.0)
+        assertFalse(near.has("openNow"))
+        val open = NavDestinations.searchBody("farmacia", GeoPoint(45.4, 9.1), NavSearchOptions(openNow = true))
+        assertTrue(open.getBoolean("openNow"))
+        assertFalse(open.has("rankPreference"))
+        assertEquals(30_000.0, open.getJSONObject("locationBias").getJSONObject("circle").getDouble("radius"), 0.0)
+        val both = NavDestinations.searchBody("bar", GeoPoint(45.4, 9.1), NavSearchOptions(nearby = true, openNow = true))
+        assertTrue(both.getBoolean("openNow"))
+        assertEquals("DISTANCE", both.getString("rankPreference"))
+        assertEquals(4, NavDestinations.MAX_SHOWN)
+        assertEquals("places.id,places.location,places.displayName,places.shortFormattedAddress", NavDestinations.FIELD_MASK)
+    }
+
+    @Test
+    fun indirizzoEPosizioneAssenti() {
+        val places = NavDestinations.parsePlaces("""{"places":[
+            {"id":"A","displayName":{"text":"Con tutto"},"location":{"latitude":45.1,"longitude":9.1},"shortFormattedAddress":" Via Roma 3, Milano "},
+            {"id":"B","displayName":{"text":"Senza indirizzo"},"location":{"latitude":45.2,"longitude":9.2}},
+            {"id":"C","displayName":{"text":"Senza posizione"},"shortFormattedAddress":"Corso Como 1"}
+        ]}""")
+        assertEquals("Via Roma 3, Milano", places[0].address)
+        assertEquals("", places[1].address)
+        assertTrue(places[1].point != null)
+        assertNull(places[2].point)
+        assertEquals("Corso Como 1", places[2].address)
     }
 
     @Test

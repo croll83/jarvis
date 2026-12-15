@@ -138,4 +138,62 @@ class LensContentTest {
         assertEquals(LensContent.Tool.Clear, LensContent.fromTool("glasses_clear", JSONObject()))
         assertNull(LensContent.fromTool("glasses_razzo", JSONObject()))
     }
+
+    // ── navigazione a voce: kind "nav" (DESIGN-nav-voce.md 3.3.1) ──
+
+    @Test fun nav_valid() {
+        // esempio di 3.3.1
+        val c = ok("""{"v": 1, "kind": "nav", "nav": {"op": "search", "query": "farmacia", "nearby": true, "open_now": true}, "ttl_s": 45}""")
+        assertEquals(LensContent.Kind.NAV, c.kind)
+        assertEquals(45, c.ttlS)
+        assertEquals("farmacia", c.nav!!.getString("query"))
+        // ttl di default della lista: 45 s
+        assertEquals(45, ok("""{"v":1,"kind":"nav","nav":{"op":"status"}}""").ttlS)
+        ok("""{"v":1,"kind":"nav","nav":{"op":"choose","n":2,"mode":"cycling","pick":"k3f9a2"}}""")
+        ok("""{"v":1,"kind":"nav","nav":{"op":"start","n":4,"mode":"walking","pick":"k3f9a2"}}""")
+        ok("""{"v":1,"kind":"nav","nav":{"op":"choose","mode":"driving"}}""")
+        ok("""{"v":1,"kind":"nav","nav":{"op":"start"}}""")
+        ok("""{"v":1,"kind":"nav","nav":{"op":"stop"}}""")
+        ok("""{"v":1,"kind":"nav","nav":{"op":"search","query":"${"q".repeat(120)}"}}""")
+        // niente query nel toString
+        assertTrue(!c.toString().contains("farmacia"))
+    }
+
+    @Test fun nav_invalid() {
+        // chiavi vietate con kind nav
+        for (k in listOf(""""title":"t"""", """"body":"b"""", """"items":["a"]""", """"icon":"posto"""",
+                """"image":{"mime":"image/png","b64":"AA"}""")) {
+            bad("""{"v":1,"kind":"nav","nav":{"op":"stop"},$k}""")
+        }
+        bad("""{"v":1,"kind":"nav"}""")
+        bad("""{"v":1,"kind":"nav","nav":"stop"}""")
+        // nav con gli altri kind
+        bad("""{"v":1,"kind":"card","title":"t","body":"x","nav":{"op":"stop"}}""")
+        // n 0 e 5, query vuota o lunga, stop con altri campi
+        bad("""{"v":1,"kind":"nav","nav":{"op":"choose","n":0}}""")
+        bad("""{"v":1,"kind":"nav","nav":{"op":"choose","n":5}}""")
+        bad("""{"v":1,"kind":"nav","nav":{"op":"choose","n":"2"}}""")
+        bad("""{"v":1,"kind":"nav","nav":{"op":"search","query":""}}""")
+        bad("""{"v":1,"kind":"nav","nav":{"op":"search","query":"${"q".repeat(121)}"}}""")
+        bad("""{"v":1,"kind":"nav","nav":{"op":"search","query":"a\tb"}}""")
+        bad("""{"v":1,"kind":"nav","nav":{"op":"stop","query":"x"}}""")
+        bad("""{"v":1,"kind":"nav","nav":{"op":"stop","n":1}}""")
+        bad("""{"v":1,"kind":"nav","nav":{"op":"status","pick":"k3f9a2"}}""")
+        bad("""{"v":1,"kind":"nav","nav":{"op":"choose"}}""")
+        bad("""{"v":1,"kind":"nav","nav":{"op":"choose","n":1,"pick":"K3F9A2"}}""")
+        bad("""{"v":1,"kind":"nav","nav":{"op":"search","query":"x","mode":"bici"}}""")
+        bad("""{"v":1,"kind":"nav","nav":{"op":"search","query":"x","open_now":1}}""")
+        bad("""{"v":1,"kind":"nav","nav":{"op":"search","query":"x","extra":1}}""")
+        bad("""{"v":1,"kind":"nav","nav":{"op":"go"}}""")
+        bad("""{"v":1,"kind":"nav","nav":{"op":"stop"},"ttl_s":4}""")
+        bad("""{"v":1,"kind":"nav","nav":{"op":"stop"},"ttl_s":121}""")
+    }
+
+    @Test fun nav_validateNavPerLaLive() {
+        // argomenti della live: l'op dal nome dello strumento, niente op né pick
+        assertNull(LensContent.validateNav(JSONObject("""{"query":"x"}"""), withOp = false, allowPick = false, op = "search"))
+        assertTrue(LensContent.validateNav(JSONObject("""{"op":"search","query":"x"}"""), withOp = false, allowPick = false, op = "search") != null)
+        assertTrue(LensContent.validateNav(JSONObject("""{"n":1,"pick":"k3f9a2"}"""), withOp = false, allowPick = false, op = "choose") != null)
+        assertNull(LensContent.validateNav(JSONObject("{}"), withOp = false, allowPick = false, op = "start"))
+    }
 }

@@ -3,6 +3,7 @@ package com.jarvis.voice.mobile.glasses.nav
 import android.content.Context
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -20,12 +21,22 @@ data class NavFavorite(val name: String, val point: GeoPoint, val aliases: List<
     fun destination(): NavDestination = NavDestination.Coordinates(point, name)
 }
 
-/** Un risultato della ricerca Places (New). toString senza coordinate. */
-data class NavPlace(val placeId: String, val name: String, val point: GeoPoint?) {
+/**
+ * Un risultato della ricerca Places (New). [address] = `shortFormattedAddress`, vuoto se manca.
+ * toString senza coordinate.
+ */
+data class NavPlace(val placeId: String, val name: String, val point: GeoPoint?, val address: String = "") {
     override fun toString(): String = "NavPlace(name=$name)"
 
     fun destination(): NavDestination = NavDestination.Place(placeId, name)
 }
+
+/**
+ * Opzioni della ricerca (DESIGN-nav-voce.md 3.4.10): [nearby] = ricerca per categoria intorno a
+ * Marco (`rankPreference: DISTANCE`, bias di 5 km), [openNow] = solo posti aperti adesso (filtro
+ * della richiesta, non un campo: nessun costo in più).
+ */
+data class NavSearchOptions(val nearby: Boolean = false, val openNow: Boolean = false)
 
 /** Esito di una ricerca. */
 sealed interface NavSearchResult {
@@ -40,11 +51,12 @@ sealed interface NavSearchResult {
  * 1. Preferiti locali in [NavPrefs.favoritesJson] (file `jarvis_nav`, escluso dal backup), mai
  *    nel repo e mai nei log. "casa" è un preferito come gli altri, salvato da Marco.
  * 2. Places API (New) Text Search via REST con OkHttp: `X-Goog-FieldMask` limitato a id,
- *    posizione e nome, `locationBias` di 30 km intorno all'ultimo fix, chiave ristretta ad
- *    Android quindi con `X-Android-Package` e `X-Android-Cert` ([NavKeys.androidHeaders]).
+ *    posizione, nome e indirizzo breve (tutti Text Search Pro), `locationBias` di 30 km intorno
+ *    all'ultimo fix (5 km per le ricerche "vicino"), chiave ristretta ad Android quindi con
+ *    `X-Android-Package` e `X-Android-Cert` ([NavKeys.androidHeaders]).
  *
- * Nel log solo il numero di risultati e il codice HTTP, mai il testo cercato (può essere un
- * indirizzo) né le coordinate.
+ * Nel log solo il numero di risultati, il codice HTTP, le opzioni e il tempo, mai il testo cercato
+ * (può essere un indirizzo), i nomi né le coordinate.
  */
 class NavDestinations(
     private val prefs: NavPrefs,
@@ -83,15 +95,31 @@ class NavDestinations(
      * Text Search. [near] = ultimo fix per il `locationBias` (30 km), null = nessun bias.
      * Thread IO, sospende.
      */
-    suspend fun search(query: String, near: GeoPoint?): NavSearchResult =
-        search(client, baseUrl, apiKey(), headers(), query, near)
+    suspend fun search(query: String, near: GeoPoint?, opts: NavSearchOptions = NavSearchOptions()): NavSearchResult =
+        search(client, baseUrl, apiKey(), headers(), query, near, opts)
+
+    /**
+     * Text Search della navigazione a voce: al più [timeoutMs] in tutto (5 s), con un client
+     * con quel timeout. Bloccante: mai dal thread principale.
+     */
+    fun searchBlocking(query: String, near: GeoPoint, opts: NavSearchOptions, timeoutMs: Long = VOICE_TIMEOUT_MS): NavSearchResult {
+        val c = client.newBuilder().callTimeout(timeoutMs, TimeUnit.MILLISECONDS).build()
+        return runBlocking { search(c, baseUrl, apiKey(), headers(), query, near, opts) }
+    }
 
     companion object {
         private const val TAG = "JarvisNavDest"
         const val PLACES_URL = "https://places.googleapis.com/v1/places:searchText"
-        const val FIELD_MASK = "places.id,places.location,places.displayName"
+        const val FIELD_MASK = "places.id,places.location,places.displayName,places.shortFormattedAddress"
         const val BIAS_RADIUS_M = 30_000.0
+        /** Bias delle ricerche per categoria intorno a Marco (`nearby`). */
+        const val NEARBY_RADIUS_M = 5_000.0
+        /** Risultati chiesti (`pageSize`, al posto di `maxResultCount`, deprecato). */
         const val MAX_RESULTS = 5
+        /** Risultati mostrati sulla lente (DESIGN-nav-voce.md 3.6). */
+        const val MAX_SHOWN = 4
+        /** Tempo massimo della ricerca della navigazione a voce. */
+        const val VOICE_TIMEOUT_MS = 5_000L
         private val JSON = "application/json; charset=utf-8".toMediaType()
 
         private val defaultClient: OkHttpClient by lazy {
@@ -109,9 +137,12 @@ class NavDestinations(
             headers: Map<String, String>,
             query: String,
             near: GeoPoint?,
+            opts: NavSearchOptions = NavSearchOptions(),
         ): NavSearchResult = withContext(Dispatchers.IO) {
             if (key.isEmpty()) return@withContext NavSearchResult.Failed(NavKeys.MISSING_KEY_MESSAGE)
-            val body = searchBody(query, near).toString().toRequestBody(JSON)
+            val t0 = System.nanoTime()
+            fun ms() = (System.nanoTime() - t0) / 1_000_000
+            val body = searchBody(query, near, opts).toString().toRequestBody(JSON)
             val req = Request.Builder().url(url).post(body)
                 .header("X-Goog-Api-Key", key)
                 .header("X-Goog-FieldMask", FIELD_MASK)
@@ -121,33 +152,39 @@ class NavDestinations(
                 client.newCall(req).execute().use { resp ->
                     val text = resp.body?.string().orEmpty()
                     if (!resp.isSuccessful) {
-                        Log.w(TAG, "ricerca Places: HTTP ${resp.code}")
+                        NavLog.i(TAG, "ricerca Places: HTTP ${resp.code} nearby=${opts.nearby} open_now=${opts.openNow} ms=${ms()}")
                         return@withContext NavSearchResult.Failed(httpMessage(resp.code), resp.code)
                     }
                     val places = parsePlaces(text)
-                    NavLog.i(TAG, "ricerca Places: ${places.size} risultati")
+                    NavLog.i(TAG, "ricerca Places: ${places.size} risultati HTTP ${resp.code} nearby=${opts.nearby} open_now=${opts.openNow} ms=${ms()}")
                     NavSearchResult.Found(places)
                 }
             } catch (e: Exception) {
-                Log.w(TAG, "ricerca Places fallita: ${e.javaClass.simpleName}")
+                Log.w(TAG, "ricerca Places fallita: ${e.javaClass.simpleName} ms=${ms()}")
                 NavSearchResult.Failed("Ricerca non riuscita: rete non disponibile")
             }
         }
 
-        /** Corpo della richiesta Text Search (italiano, Italia, bias di 30 km). */
-        fun searchBody(query: String, near: GeoPoint?): JSONObject = JSONObject().apply {
+        /**
+         * Corpo della richiesta Text Search (italiano, Italia, `pageSize` 5). Bias di 30 km, di 5 km
+         * con [NavSearchOptions.nearby] (più `rankPreference: DISTANCE`, che Google consiglia solo
+         * per le query di categoria); `openNow` solo se chiesto.
+         */
+        fun searchBody(query: String, near: GeoPoint?, opts: NavSearchOptions = NavSearchOptions()): JSONObject = JSONObject().apply {
             put("textQuery", query.trim())
             put("languageCode", "it")
             put("regionCode", "IT")
-            put("maxResultCount", MAX_RESULTS)
+            put("pageSize", MAX_RESULTS)
             if (near != null) {
                 put("locationBias", JSONObject().put("circle", JSONObject()
                     .put("center", JSONObject().put("latitude", near.lat).put("longitude", near.lng))
-                    .put("radius", BIAS_RADIUS_M)))
+                    .put("radius", if (opts.nearby) NEARBY_RADIUS_M else BIAS_RADIUS_M)))
             }
+            if (opts.nearby) put("rankPreference", "DISTANCE")
+            if (opts.openNow) put("openNow", true)
         }
 
-        /** Risposta di Text Search: `places[].id`, `displayName.text`, `location`. */
+        /** Risposta di Text Search: `places[].id`, `displayName.text`, `location`, `shortFormattedAddress`. */
         fun parsePlaces(json: String): List<NavPlace> {
             if (json.isBlank()) return emptyList()
             val arr = JSONObject(json).optJSONArray("places") ?: return emptyList()
@@ -160,7 +197,7 @@ class NavDestinations(
                 val point = if (loc != null && loc.has("latitude") && loc.has("longitude")) {
                     GeoPoint(loc.getDouble("latitude"), loc.getDouble("longitude"))
                 } else null
-                out.add(NavPlace(id, name, point))
+                out.add(NavPlace(id, name, point, p.optString("shortFormattedAddress").trim()))
             }
             return out
         }

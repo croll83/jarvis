@@ -144,6 +144,16 @@
             android:label="Navigazione"
             android:theme="@style/Theme.JarvisVoice" />
 
+        <!-- Navigazione a voce: avvio dal primo piano dalla notifica "tocca per partire" (DESIGN-nav-voce.md
+             3.4.8), finestra trasparente che avvia e si chiude -->
+        <activity
+            android:name=".glasses.nav.NavStartActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:taskAffinity="com.jarvis.voice.nav.start"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
         <!-- Navigazione: azioni "Ferma", "Solo voce", "Riprendi lente" della notifica del service -->
         <receiver
             android:name=".glasses.NavNotificationReceiver"

@@ -12,6 +12,7 @@ import com.jarvis.voice.mobile.R
 import com.jarvis.voice.mobile.glasses.nav.Nav
 import com.jarvis.voice.mobile.glasses.nav.NavDebugActivity
 import com.jarvis.voice.mobile.glasses.nav.NavLog
+import com.jarvis.voice.mobile.glasses.nav.NavStartActivity
 
 /**
  * Navigazione nella notifica del foreground service (DESIGN-navigazione.md 1.8 e 2): a
@@ -87,6 +88,46 @@ object NavNotification {
             nm.notify(INTERRUPTED_ID, n)
             NavLog.i(TAG, "navigazione interrotta dalla chiusura del processo: notifica per riprenderla")
         }.onFailure { Log.w(TAG, "notifica della navigazione interrotta non mostrata: ${it.javaClass.simpleName}") }
+    }
+
+    private const val CHANNEL_NAV_START = "jarvis_nav_start"
+    private const val NEEDS_PHONE_ID = 4712
+
+    /**
+     * Navigazione avviata a voce che non parte da telefono bloccato (DESIGN-nav-voce.md 3.4.8):
+     * notifica ad alta priorità "Navigazione verso <nome>: tocca per partire" che apre
+     * [NavStartActivity] (avvio dal primo piano della destinazione tenuta in memoria). Sulla
+     * schermata di blocco la versione pubblica, senza la destinazione. Scade dopo
+     * [NavStartActivity.KEEP_MS]. Thread qualsiasi.
+     */
+    fun postNeedsPhone(context: Context, label: String) {
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        runCatching {
+            nm.createNotificationChannel(NotificationChannel(CHANNEL_NAV_START, "Navigazione da avviare", NotificationManager.IMPORTANCE_HIGH))
+            val open = PendingIntent.getActivity(
+                context, 15, NavStartActivity.intent(context),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+            val public = NotificationCompat.Builder(context, CHANNEL_NAV_START)
+                .setSmallIcon(R.drawable.ic_glasses)
+                .setContentTitle("JARVIS: navigazione")
+                .setContentText("Tocca per partire")
+                .build()
+            val n = NotificationCompat.Builder(context, CHANNEL_NAV_START)
+                .setSmallIcon(R.drawable.ic_glasses)
+                .setContentTitle("Navigazione verso ${label.take(60)}")
+                .setContentText("Tocca per partire")
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setCategory(NotificationCompat.CATEGORY_NAVIGATION)
+                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                .setPublicVersion(public)
+                .setContentIntent(open)
+                .setAutoCancel(true)
+                .setTimeoutAfter(NavStartActivity.KEEP_MS)
+                .build()
+            nm.notify(NEEDS_PHONE_ID, n)
+            NavLog.i(TAG, "navigazione a voce non partita da bloccato: notifica per partire dal telefono")
+        }.onFailure { Log.w(TAG, "notifica per partire non mostrata: ${it.javaClass.simpleName}") }
     }
 
     /** Toglie "Navigazione interrotta" (ripresa, oppure una navigazione nuova). */

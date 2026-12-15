@@ -2,6 +2,11 @@ package com.jarvis.voice.mobile.glasses.remote
 
 import android.util.Log
 import com.jarvis.voice.glasses.LensContent
+import com.jarvis.voice.mobile.glasses.nav.NavLensField
+import com.jarvis.voice.mobile.glasses.nav.NavOp
+import com.jarvis.voice.mobile.glasses.nav.NavOutcome
+import com.jarvis.voice.mobile.glasses.nav.NavRequest
+import com.jarvis.voice.mobile.glasses.nav.NavVoiceFlow
 import org.json.JSONObject
 
 /**
@@ -11,6 +16,11 @@ import org.json.JSONObject
  * ack con l'esito. Bloccante (HTTP e attesa della lente): mai dal thread principale.
  *
  * Le dipendenze Android stanno dietro [Env], così il flusso si prova sulla JVM.
+ *
+ * `kind:"nav"` (DESIGN-nav-voce.md 3.3.2): preferenza "Navigazione a voce" (spenta = `disabled`,
+ * nessuna ricerca), scaricamento, validazione, ricerca di [NavVoiceFlow], poi i controlli sugli
+ * occhiali e la lente; l'ack porta il blocco `nav` anche senza lente, così Hermes ha i risultati
+ * per la chat. Op `start`, `stop`, `status`: niente controlli sugli occhiali, `result:"done"`.
  */
 class LensShowDispatcher(
     private val env: Env,
@@ -22,6 +32,10 @@ class LensShowDispatcher(
     interface Env {
         /** Preferenza "Contenuti di Jarvis sulla lente". */
         fun enabled(): Boolean
+        /** Preferenza "Navigazione a voce". */
+        fun navEnabled(): Boolean
+        /** Richiesta `nav` a [NavVoiceFlow.run] (bloccante). */
+        fun nav(req: NavRequest, show: NavVoiceFlow.Show): NavOutcome
         fun fetch(id: String): RemoteApi.ShowFetch
         fun glasses(): GlassesView
         /** Card sulla lente (sessione aperta se serve), attesa al più [waitMs]; true = mostrata. */
@@ -35,13 +49,14 @@ class LensShowDispatcher(
      */
     fun run(id: String, receivedAt: Long, meta: PushMeta? = null): ShowAck {
         val ack = decide(id, receivedAt).with(meta)
-        Log.i(TAG, "contenuto $id: " + if (ack.ok) "sulla lente in ${ack.latMs} ms" else ack.reason)
+        Log.i(TAG, "contenuto $id: ${ack.logText()}")
         env.ack(ack)
         return ack
     }
 
     private fun decide(id: String, receivedAt: Long): ShowAck {
-        if (!env.enabled()) return ShowAck.fail(id, ShowAck.DISABLED)
+        // Il tipo si sa solo dopo lo scaricamento: senza nessuna delle due preferenze niente fetch
+        if (!env.enabled() && !env.navEnabled()) return ShowAck.fail(id, ShowAck.DISABLED)
         val json: JSONObject = when (val f = env.fetch(id)) {
             is RemoteApi.ShowFetch.Ok -> f.content
             RemoteApi.ShowFetch.Gone -> return ShowAck.fail(id, ShowAck.EXPIRED)
@@ -58,15 +73,54 @@ class LensShowDispatcher(
                 return ShowAck.fail(id, ShowAck.BAD_CONTENT)
             }
         }
-        val g = env.glasses()
-        when {
-            g.known && !g.connected -> return ShowAck.fail(id, ShowAck.GLASSES_DISCONNECTED)
-            g.hingeOpen == false -> return ShowAck.fail(id, ShowAck.FOLDED)
-            // "indossati" sconosciuto: si prova lo stesso
-            g.worn == false -> return ShowAck.fail(id, ShowAck.NOT_WORN)
-        }
+        if (content.kind == LensContent.Kind.NAV) return decideNav(id, content, receivedAt)
+        if (!env.enabled()) return ShowAck.fail(id, ShowAck.DISABLED)
+        glassesReason()?.let { return ShowAck.fail(id, it) }
         if (!env.show(content, id, lensWaitMs(receivedAt))) return ShowAck.fail(id, ShowAck.LENS_FAILED)
         return ShowAck.shown(id, clock() - receivedAt)
+    }
+
+    /** Occhiali scollegati, piegati o non indossati: il motivo; null = si prova. */
+    private fun glassesReason(): String? {
+        val g = env.glasses()
+        return when {
+            g.known && !g.connected -> ShowAck.GLASSES_DISCONNECTED
+            g.hingeOpen == false -> ShowAck.FOLDED
+            // "indossati" sconosciuto: si prova lo stesso
+            g.worn == false -> ShowAck.NOT_WORN
+            else -> null
+        }
+    }
+
+    /** `kind:"nav"` (3.3.2): prima la ricerca, poi gli occhiali; l'ack porta sempre il blocco. */
+    private fun decideNav(id: String, content: LensContent, receivedAt: Long): ShowAck {
+        if (!env.navEnabled()) return ShowAck.fail(id, ShowAck.DISABLED)
+        val req = when (val p = NavRequest.fromContent(content.nav ?: JSONObject())) {
+            is NavRequest.Parsed.Ok -> p.request
+            is NavRequest.Parsed.Bad -> {
+                Log.w(TAG, "contenuto $id: blocco nav non valido: ${p.why}")
+                return ShowAck.fail(id, ShowAck.BAD_CONTENT)
+            }
+        }
+        val lens = req.op == NavOp.SEARCH || req.op == NavOp.CHOOSE
+        val show = NavVoiceFlow.Show(
+            live = false,
+            lensWaitMs = lensWaitMs(receivedAt),
+            // Dopo la ricerca: occhiali, poi "Contenuti di Jarvis sulla lente" spenta
+            gate = { glassesReason() ?: if (!env.enabled()) ShowAck.DISABLED else null },
+            closeIfLate = true,
+            listTtlMs = content.ttlS * 1_000L,
+        )
+        val out = env.nav(req, show)
+        val block = out.toJson()
+        if (!out.ok) return ShowAck(id, false, reason = ShowAck.NAV_FAILED, nav = block)
+        if (!lens) return ShowAck(id, true, latMs = clock() - receivedAt, result = ShowAck.RESULT_DONE, nav = block)
+        out.lensReason?.let { return ShowAck(id, false, reason = it, nav = block) }
+        return when {
+            out.deferred -> ShowAck(id, true, latMs = clock() - receivedAt, result = ShowAck.RESULT_DEFERRED, nav = block)
+            out.lens == NavLensField.SHOWN -> ShowAck(id, true, latMs = clock() - receivedAt, result = ShowAck.RESULT_SHOWN, nav = block)
+            else -> ShowAck(id, false, reason = ShowAck.LENS_FAILED, nav = block)
+        }
     }
 
     /**

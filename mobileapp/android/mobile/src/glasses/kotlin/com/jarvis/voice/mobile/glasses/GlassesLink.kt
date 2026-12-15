@@ -41,6 +41,7 @@ import com.jarvis.voice.glasses.LiveGlassesHealth
 import com.jarvis.voice.glasses.LensLossCause
 import com.jarvis.voice.glasses.NavLensInput
 import com.jarvis.voice.glasses.NavLensVisibility
+import com.jarvis.voice.glasses.NavPickCards
 import com.jarvis.voice.glasses.NavRecoveryAction
 import com.jarvis.voice.glasses.NavRecoveryInput
 import com.jarvis.voice.glasses.PilotWake
@@ -55,6 +56,10 @@ import com.jarvis.voice.mobile.glasses.nav.NavFrame
 import com.jarvis.voice.mobile.glasses.nav.NavFrameInfo
 import com.jarvis.voice.mobile.glasses.nav.NavFrameMode
 import com.jarvis.voice.mobile.glasses.nav.NavGuidance
+import com.jarvis.voice.mobile.glasses.nav.NavEvent
+import com.jarvis.voice.mobile.glasses.nav.NavKeys
+import com.jarvis.voice.mobile.glasses.nav.NavModeRule
+import com.jarvis.voice.mobile.glasses.nav.NavVoiceFlow
 import com.jarvis.voice.mobile.glasses.nav.NavLensFrames
 import com.jarvis.voice.mobile.glasses.nav.NavLensLifecycle
 import com.jarvis.voice.mobile.glasses.nav.NavLensOpener
@@ -208,6 +213,9 @@ object GlassesLink {
             it.livePeerTools = HubClient.LENS_PEER_TOOLS
             it.livePeerToolsEnabled = { prefs.lensFromJarvis }
             it.liveCaps = HubClient.LENS_CAPS
+            // Navigazione a voce (DESIGN-nav-voce.md 3.2.1): i cinque nav_* e la capacità nav insieme
+            it.liveNavTools = HubClient.NAV_PEER_TOOLS
+            it.liveNavToolsEnabled = ::navVoiceAvailable
         }
     }
 
@@ -224,7 +232,7 @@ object GlassesLink {
             // Con la navigazione vale anche senza i comandi degli occhiali: il medio della Neural
             // Band chiude l'app lo stesso, e contarlo come "altra sessione" riaprirebbe la mappa
             // contro la volontà di chi indossa (review della 0.7.1, punto 10)
-            it.wearerCloseEnabled = { (prefs.glassesControls || navActive()) && !HeyMeta.inVoiceGrace() }
+            it.wearerCloseEnabled = { (prefs.glassesControls || navActive() || navPickCard != null) && !HeyMeta.inVoiceGrace() }
             it.onEndedByWearer = ::onEndedByWearer
             // Navigazione attiva: niente riaggancio automatico, decide NavLensRecovery
             it.navRecovery = { navActive() }
@@ -271,8 +279,15 @@ object GlassesLink {
     @Volatile private var content: Content? = null
 
     private val _lensContentActive = MutableStateFlow(false)
-    /** Un contenuto (strumento dell'hub o Hermes) è sulla lente: il foreground service non va fermato. */
+    /**
+     * Un contenuto (strumento dell'hub o Hermes) o una scelta della navigazione a voce è sulla
+     * lente: il foreground service non va fermato.
+     */
     val lensContentActive: StateFlow<Boolean> = _lensContentActive.asStateFlow()
+
+    private fun refreshLensContentActive() {
+        _lensContentActive.value = content != null || navPickCard != null || NavVoiceFlow.peek()?.active() == true
+    }
 
     /**
      * Conferma a tocco in corso (C3): id del Pending dell'hub, testo, scadenza, fuoco (iniziale su
@@ -291,6 +306,18 @@ object GlassesLink {
     @Volatile private var lensConfirmId: String? = null
     /** Ultima risposta a una conferma con un gesto: un tocco singolo subito dopo è l'eco di quel gesto. */
     @Volatile private var confirmAnsweredAt = 0L
+
+    /**
+     * Navigazione a voce (DESIGN-nav-voce.md 3.4.5): card della scelta (lista, conferma, "Cambio
+     * destinazione?") messa da [NavVoiceFlow]. Va all'arbitro come conferma quando non c'è una
+     * conferma L3 dell'hub. [navPickSince] = prima comparsa nello slot (attesa dietro la manovra al
+     * più 15 s, come le conferme); [navPickOnLensTag] e [navPickShownAt] = la card della scelta
+     * davvero sulla lente e da quando (armamento del pinch, dal primo invio di quel tag).
+     */
+    @Volatile private var navPickCard: LensCard? = null
+    @Volatile private var navPickSince = 0L
+    @Volatile private var navPickOnLensTag: String? = null
+    @Volatile private var navPickShownAt = 0L
 
     /** Attese di "card mostrata davvero" per tag (risposta allo strumento, ack di D). */
     private val shownWaiters = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
@@ -807,6 +834,8 @@ object GlassesLink {
         confirm = null
         taps.wide = false
         clearContent("service fermato")
+        // La scelta della navigazione a voce senza servizio non si vede più
+        NavVoiceFlow.peek()?.onCancel(HubClient.VIA_REMOTE, "service fermato")
         _healthWarning.value = null
         camera.stop()
         // Apertura della navigazione in corso: interrotta (GlassesSession smonta quello che aveva aperto)
@@ -904,7 +933,7 @@ object GlassesLink {
      * Turno, live o navigazione in corso: il foreground service non va fermato (compito 12,
      * `onRearmFailed` di DatGlassesBridge, finestra calda del telecomando).
      */
-    fun isBusyOrNavigating(): Boolean = isBusy() || navActive()
+    fun isBusyOrNavigating(): Boolean = isBusy() || navActive() || NavVoiceFlow.peek()?.active() == true
 
     /** "Riprendi lente" (notifica, Web App): via contesa e lente nascosta, si riapre appena si può. */
     fun resumeNavLens() {
@@ -1066,6 +1095,12 @@ object GlassesLink {
      * non scatta), quindi niente deduplica.
      */
     private fun onCardButton(card: LensCard) {
+        // "Chiudi" della lista della navigazione a voce: annulla la scelta
+        if (NavPickCards.pickOf(card.tag) != null) {
+            NavLog.i(NavVoiceFlow.TAG, "tasto Chiudi della scelta")
+            NavVoiceFlow.peek()?.onCancel(HubClient.VIA_LENS_CLICK, "chiudi")
+            return
+        }
         // La mappa piena non ha più tasti dalla 0.7.3 (niente "Nascondi"): un onClick vecchio non fa niente
         if (card.kind == LensCard.Kind.NAV) {
             NavLog.i(NAV_INPUT_TAG, "tasto della mappa: niente (la mappa si chiude col medio)")
@@ -1095,6 +1130,13 @@ object GlassesLink {
 
     /** Sessione chiusa dagli occhiali (gesto di uscita della band, "Hey Meta"): live o turno chiusi. */
     private fun onEndedByWearer() {
+        // Scelta della navigazione a voce sulla lente: il medio annulla solo lei (DESIGN-nav-voce.md
+        // 3.4.4), la live o il turno continuano e con "Cambio destinazione?" anche la navigazione
+        if (navPickVisible() && NavVoiceFlow.peek()?.onCancel(HubClient.VIA_NEURAL_BAND, "medio") == true) {
+            NavLog.i(NavVoiceFlow.TAG, "sessione chiusa dagli occhiali con la scelta sulla lente: scelta annullata, resta il resto")
+            lensKick.trySend(Unit)
+            return
+        }
         if (navActive()) {
             // DESIGN 2, punto 5: chiude la live come sempre, la navigazione passa a "lente nascosta
             // fino alla prossima finestra di manovra" (va bene sia se è stato Marco sia Meta AI)
@@ -1149,6 +1191,13 @@ object GlassesLink {
             return
         }
         if (input is GlassesInput.Nav && navOnOverlay(input.direction)) return
+        // Back (medio come tasto, touchpad) sulla scelta della navigazione a voce: annulla solo lei
+        if (input is GlassesInput.Back && navPickVisible() &&
+            NavVoiceFlow.peek()?.onCancel(ConfirmFocus.sourceOf(input.source), "back") == true
+        ) {
+            lensKick.trySend(Unit)
+            return
+        }
         if (input is GlassesInput.Nav && navActive()) {
             val c = controller
             val a = GlassesControls.decideNavSwipe(
@@ -1413,12 +1462,15 @@ object GlassesLink {
             navAsk = null
         }
         val ask = navAsk?.takeIf { now < it.until }
+        // Scelta della navigazione a voce: al livello conferma se non c'è una conferma L3 (la
+        // sicurezza vince e la scelta aspetta dietro), DESIGN-nav-voce.md 3.4.5
+        val pickCard = if (conf == null) navPickCard else null
         val input = LensArbiterInput(
             nowMs = now,
             nav = nav,
             alert = alertCard,
-            confirm = conf?.let { LensStatus.confirm(it.id, it.text, it.focus, controlsActive()) },
-            confirmSinceMs = conf?.at ?: 0L,
+            confirm = conf?.let { LensStatus.confirm(it.id, it.text, it.focus, controlsActive()) } ?: pickCard,
+            confirmSinceMs = conf?.at ?: if (pickCard != null) navPickSince else 0L,
             content = contentCard,
             contentChoose = cnt?.choose == true,
             live = statusCard(now),
@@ -1444,6 +1496,8 @@ object GlassesLink {
         lastDecisionAt = now
         if (nav != null && before != null && dt in 1..NAV_DEFER_STEP_MAX_MS) {
             if (before.contentDeferred) content?.let { c -> c.until += dt }
+            // La scelta dietro la manovra non scade intanto (come gli avvisi trattenuti)
+            if (before.confirmDeferred && conf == null && pickCard != null) NavVoiceFlow.peek()?.holdTtl(dt)
             if (before.alertDeferred) alert?.let { a -> if (now < a.second + dt) alert = a.first to a.second + dt }
         }
         // Nota della notifica: nascosta o contesa, ricalcolata a ogni decisione (non solo all'apertura)
@@ -1662,6 +1716,7 @@ object GlassesLink {
                 // stato è uguale
                 navStatesWithId(eng.state, eng.navId).collect { (st, id) ->
                     onNavState(st, id)
+                    NavVoiceFlow.peek()?.onEngineState(st, id)
                     _navNotifyKey.value = if (st is NavState.Guiding) "Guiding${st.rerouting}" else st.javaClass.simpleName
                     lensKick.trySend(Unit)
                 }
@@ -1863,6 +1918,7 @@ object GlassesLink {
      * risposta parte quando la card è sulla lente, al più dopo [TOOL_SHOW_WAIT_MS].
      */
     private fun onToolCall(reqId: String, name: String, args: JSONObject): HubClient.ToolOutcome {
+        if (name in HubClient.NAV_PEER_TOOLS) return navTool(name, args)
         if (!prefs.lensFromJarvis) return HubClient.ToolOutcome.error(HubClient.ToolOutcome.DISABLED)
         val tool = LensContent.fromTool(name, args) ?: return HubClient.ToolOutcome.error(HubClient.ToolOutcome.BAD_ARGS)
         val card: LensCard
@@ -1955,7 +2011,7 @@ object GlassesLink {
         val c = Content(card, fromTool, ttlMs, SystemClock.elapsedRealtime() + ttlMs)
         content?.let { old -> if (old.card.tag != card.tag) shownWaiters.remove(old.card.tag)?.complete(false) }
         content = c
-        _lensContentActive.value = true
+        refreshLensContentActive()
         pageIndex = 0
         lensKick.trySend(Unit)
         scope.launch {
@@ -1973,11 +2029,94 @@ object GlassesLink {
         val c = content ?: return
         if (tag.isNotEmpty() && c.card.tag != tag) return
         content = null
-        _lensContentActive.value = false
+        refreshLensContentActive()
         pageIndex = 0
         shownWaiters.remove(c.card.tag)?.complete(false)
         Log.i(TAG, "contenuto ${c.card.tag} tolto dalla lente ($why)")
         lensKick.trySend(Unit)
+    }
+
+    // ── navigazione a voce (DESIGN-nav-voce.md 3.4) ─────────────────────────────
+
+    /**
+     * Strumenti `nav_*` dichiarabili nell'offer (3.2.1): preferenza "Navigazione a voce", chiave
+     * Maps nella build, termini Google accettati, permesso di posizione. Sul thread dell'offer.
+     */
+    fun navVoiceAvailable(): Boolean {
+        if (!::appCtx.isInitialized || !prefs.navVoice) return false
+        if (!NavKeys.hasMapsApiKey(appCtx)) return false
+        if (PhoneGeo.permission(appCtx) == PhoneGeo.Permission.NONE) return false
+        return runCatching { navEngine?.termsAccepted() == true }.getOrDefault(false)
+    }
+
+    /**
+     * Strumento `nav_*` della live (thread del HubClient): [NavVoiceFlow] cerca, mostra e risponde con
+     * il blocco `nav`. Lente non usabile (non registrati, scollegati, piegati, non indossati,
+     * "Contenuti di Jarvis sulla lente" spenta): la ricerca va lo stesso, `lens:"none"`.
+     */
+    private fun navTool(name: String, args: JSONObject): HubClient.ToolOutcome {
+        val show = NavVoiceFlow.Show(live = true, lensWaitMs = NavVoiceFlow.LENS_WAIT_MS, gate = ::navLensGate)
+        return NavVoiceFlow.get(appCtx).runTool(name, args, show)
+    }
+
+    /** null = la scelta si può mostrare sulla lente, altrimenti perché no (solo per il log e `lens:none`). */
+    private fun navLensGate(): String? {
+        if (!_attached.value || !lensUsable()) return "no_lens"
+        val g = GlassesSdk.firstGlasses()
+        return when {
+            g?.hingeOpen == false -> "folded"
+            g?.worn == false -> "not_worn"
+            !prefs.lensFromJarvis -> "disabled"
+            else -> null
+        }
+    }
+
+    /** Da [NavVoiceFlow]: card della scelta nello slot (null = via). Thread qualsiasi. */
+    fun setNavPick(card: LensCard?) {
+        val old = navPickCard
+        if (card != null && old?.tag != card.tag) navPickSince = SystemClock.elapsedRealtime()
+        navPickCard = card
+        if (card == null) navPickOnLensTag = null
+        refreshLensContentActive()
+        lensKick.trySend(Unit)
+    }
+
+    /** Dov'è adesso la card della scelta [tag] (per la risposta allo strumento e l'ack). */
+    fun navPickLensState(tag: String): NavVoiceFlow.Lens {
+        if (!_attached.value || !lensUsable()) return NavVoiceFlow.Lens.NONE
+        if (navPickOnLensTag == tag && session.status.value == GlassesSession.Status.READY) return NavVoiceFlow.Lens.SHOWN
+        val d = lastDecision
+        if (navActive() && confirm == null && navPickCard?.tag == tag && d?.confirmDeferred == true) return NavVoiceFlow.Lens.DEFERRED
+        return NavVoiceFlow.Lens.PENDING
+    }
+
+    /** La scelta è la card che l'arbitro ha messo sulla lente: tocchi e swipe vanno a lei. */
+    private fun navPickVisible(): Boolean {
+        val pc = navPickCard ?: return false
+        return confirm?.takeIf { SystemClock.elapsedRealtime() < it.until } == null && lastDecision?.card?.tag == pc.tag
+    }
+
+    /** Comandi degli occhiali attivi: testi delle card della scelta. */
+    fun navPickControls(): Boolean = ::appCtx.isInitialized && controlsActive()
+
+    /** Avviso breve della navigazione a voce ("Si parte", "Navigazione non partita"). */
+    fun navVoiceNotice(title: String, ms: Long) {
+        if (!_attached.value) return
+        val until = SystemClock.elapsedRealtime() + ms
+        val icon = if (title == NavVoiceFlow.NOTICE_STARTED) LensIcon.CHECK else LensIcon.ERROR
+        alert = LensCard(title, "", icon = icon, actionLabel = autoOff.current()?.actionLabel ?: "") to until
+        lensKick.trySend(Unit)
+        scope.launch {
+            delay(ms)
+            if (alert?.second == until) alert = null
+            lensKick.trySend(Unit)
+        }
+    }
+
+    /** `nav_event` all'hub (solo con la capacità `nav` presa). */
+    fun sendNavEvent(e: NavEvent) {
+        if (!::appCtx.isInitialized) return
+        controller.sendNavEvent(e.event, e.pick, e.n, e.mode?.let(NavModeRule::wire), e.via, e.status)
     }
 
     // ── C3: conferma a tocco ────────────────────────────────────────────────────
@@ -2030,6 +2169,17 @@ object GlassesLink {
     }
 
     private fun onConfirmTapped(card: LensCard, yes: Boolean) {
+        if (NavPickCards.isGoTag(card.tag)) {
+            // Avvia dal tasto: come il pinch, non nei primi 800 ms dalla comparsa
+            val now = SystemClock.elapsedRealtime()
+            if (yes && !ConfirmFocus.acceptsSingleTap(navPickOnLensTag == card.tag, navPickShownAt, now)) {
+                NavLog.i(NavVoiceFlow.TAG, "tasto Avvia della conferma ignorato: troppo presto")
+                return
+            }
+            confirmAnsweredAt = now
+            NavVoiceFlow.peek()?.onConfirmButton(card.tag, yes, HubClient.VIA_LENS_CLICK)
+            return
+        }
         if (card.tag == LensStatus.NAV_STOP_TAG || card.tag == LensStatus.NAV_LIVE_TAG) {
             val a = navAsk?.takeIf { it.kind.tag == card.tag } ?: return
             // Il sì dal tasto aspetta come il pinch i primi 800 ms dalla comparsa (review della 0.7.4,
@@ -2047,6 +2197,11 @@ object GlassesLink {
     }
 
     private fun onItemTapped(card: LensCard, index: Int) {
+        if (NavPickCards.isListTag(card.tag)) {
+            confirmAnsweredAt = SystemClock.elapsedRealtime()
+            NavVoiceFlow.peek()?.onItem(card.tag, index, HubClient.VIA_LENS_CLICK)
+            return
+        }
         val c = content ?: return
         if (c.card.tag != card.tag || !c.choose) return
         choose(c, index)
@@ -2138,6 +2293,8 @@ object GlassesLink {
                 return true
             }
         }
+        // Scelta della navigazione a voce: fuoco della lista o mezzo della conferma (3.4.4)
+        if (navPickVisible() && NavVoiceFlow.peek()?.onFocus(direction) == true) return true
         content?.let { c ->
             if (c.choose && now < c.until && contentVisible()) {
                 c.focus = ListFocus.onNav(c.focus, direction, c.card.items.size)
@@ -2192,6 +2349,38 @@ object GlassesLink {
                 Log.i(TAG, "$what sulla conferma ${c.id}")
                 replyConfirm(yes, source)
                 return true
+            }
+        }
+        if (navPickVisible()) {
+            val nv = NavVoiceFlow.peek()
+            val pc = navPickCard
+            if (nv != null && pc != null) {
+                val via = ConfirmFocus.sourceOf(source)
+                if (tap == GlassesControls.Tap.DOUBLE) {
+                    nv.onCancel(via, "doppio tocco")
+                    confirmAnsweredAt = now
+                    lensKick.trySend(Unit)
+                    return true
+                }
+                val sinceAnswer = now - confirmAnsweredAt
+                if (sinceAnswer in 0 until ConfirmFocus.ECHO_MS) {
+                    NavLog.i(NavVoiceFlow.TAG, "$what $sinceAnswer ms dopo la scelta: eco, ignorato")
+                    return true
+                }
+                val onLens = navPickOnLensTag == pc.tag && alert?.let { now < it.second } != true &&
+                    session.status.value == GlassesSession.Status.READY
+                // La conferma vuole la card sulla lente da almeno 800 ms: il pinch che ha scelto
+                // nella lista non avvia anche lei
+                val accepted = if (NavPickCards.isGoTag(pc.tag)) ConfirmFocus.acceptsSingleTap(onLens, navPickShownAt, now) else onLens
+                if (!accepted) {
+                    NavLog.i(NavVoiceFlow.TAG, "$what sulla scelta ignorato: " + if (onLens) "troppo presto" else "la scelta non è sulla lente")
+                    return true
+                }
+                if (nv.onSelect(via)) {
+                    confirmAnsweredAt = now
+                    lensKick.trySend(Unit)
+                    return true
+                }
             }
         }
         content?.let { c ->
@@ -2407,6 +2596,15 @@ object GlassesLink {
      * cambio di fuoco. Qualsiasi altra card la toglie dalla vista.
      */
     private fun markConfirmShown(card: LensCard) {
+        if (NavPickCards.pickOf(card.tag) != null) {
+            // Scelta della navigazione a voce: la comparsa si conta al primo invio di quel tag (il
+            // cambio di mezzo o di fuoco non la riarma)
+            if (navPickOnLensTag != card.tag) navPickShownAt = SystemClock.elapsedRealtime()
+            navPickOnLensTag = card.tag
+            lensConfirmId = null
+            return
+        }
+        navPickOnLensTag = null
         if (card.tag == LensStatus.NAV_STOP_TAG || card.tag == LensStatus.NAV_LIVE_TAG) {
             navAsk?.takeIf { it.kind.tag == card.tag }?.let { if (it.shownAt == 0L) it.shownAt = SystemClock.elapsedRealtime() }
             lensConfirmId = null

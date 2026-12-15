@@ -1,0 +1,485 @@
+package com.jarvis.voice.mobile.glasses.nav
+
+import com.jarvis.voice.glasses.GlassesInput
+import com.jarvis.voice.glasses.LensCard
+import com.jarvis.voice.shared.hub.HubClient
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * Navigazione avviata a voce lato app (DESIGN-nav-voce.md 3.4): ricerca, lista, risultato chiaro,
+ * scelta, avvio, scadenze, op senza scelta, `needs_phone`, nessuna coordinata. Tempo finto: le
+ * attese avanzano l'orologio.
+ */
+class NavVoiceTest {
+
+    /** Punto di partenza con cifre riconoscibili, per cercarle nei JSON e nei log. */
+    private val here = GeoPoint(45.123456, 9.654321)
+    private fun north(m: Int) = GeoPoint(here.lat + m / 111_195.0, here.lng)
+
+    private inner class Env : NavVoiceFlow.Env {
+        var t = 1_000_000L
+        var wall = 1_765_800_000_000L
+        val tasks = mutableListOf<Pair<Long, () -> Unit>>()
+        var enabled = true
+        var ready: String? = null
+        var fix: NavHere? = NavHere(here, 18f, 4)
+        var favorite: NavFavorite? = null
+        var result: NavSearchResult = NavSearchResult.Found(emptyList())
+        val searches = mutableListOf<String>()
+        var state: NavState = NavState.Idle
+        var id = 0L
+        /** Cosa fa il motore all'avvio: di default va subito in guida. */
+        var onStart: (NavDestination, NavTravelMode) -> Unit = { d, m -> id++; state = guiding(d.label, m) }
+        val starts = mutableListOf<Pair<NavDestination, NavTravelMode>>()
+        var stops = 0
+        var saved: NavTravelMode? = null
+        var card: LensCard? = null
+        var lens: (String) -> NavVoiceFlow.Lens = { NavVoiceFlow.Lens.SHOWN }
+        var worn: Boolean? = true
+        val notices = mutableListOf<String>()
+        val needs = mutableListOf<NavDestination>()
+        val events = mutableListOf<NavEvent>()
+        val logs = mutableListOf<String>()
+
+        override fun now() = t
+        override fun wallNow() = wall
+        override fun sleep(ms: Long) { t += ms }
+        override fun schedule(delayMs: Long, block: () -> Unit) { tasks += (t + delayMs) to block }
+        override fun enabled() = enabled
+        override fun readiness() = ready
+        override fun fix(waitMs: Long) = fix
+        override fun matchFavorite(query: String) = favorite?.takeIf { NavDestinations.matchFavorite(listOf(it), query) != null }
+        override fun search(query: String, near: GeoPoint, nearby: Boolean, openNow: Boolean, timeoutMs: Long): NavSearchResult {
+            searches += "$query|$nearby|$openNow|$timeoutMs"
+            return result
+        }
+        override fun engineState() = state
+        override fun navId() = id
+        override fun startEngine(destination: NavDestination, mode: NavTravelMode) {
+            starts += destination to mode
+            onStart(destination, mode)
+        }
+        override fun stopEngine() { stops++; state = NavState.Idle }
+        override fun saveMode(mode: NavTravelMode) { saved = mode }
+        override fun controls() = true
+        override fun showPick(card: LensCard?) { this.card = card }
+        override fun lensState(tag: String) = lens(tag)
+        override fun worn() = worn
+        override fun notice(title: String, ms: Long) { notices += title }
+        override fun needsPhone(destination: NavDestination, mode: NavTravelMode) { needs += destination }
+        override fun onEvent(event: NavEvent) { events += event }
+        override fun fgsLocation() = false
+        override fun foreground() = false
+        override fun log(line: String) { logs += line }
+
+        /** Esegue i lavori in coda già dovuti (anche quelli che ne mettono altri). */
+        fun runDue() {
+            while (true) {
+                val due = tasks.filter { it.first <= t }
+                if (due.isEmpty()) return
+                tasks.removeAll(due)
+                due.forEach { it.second() }
+            }
+        }
+
+        fun advance(ms: Long) {
+            val end = t + ms
+            while (t < end) {
+                t = minOf(end, t + 250)
+                runDue()
+            }
+        }
+    }
+
+    private fun guiding(label: String, mode: NavTravelMode) = NavState.Guiding(
+        destinationLabel = label, travelMode = mode, step = null, distanceToStepM = null, timeToStepS = null,
+        remainingDistanceM = 1_120, remainingTimeS = 840, etaEpochMs = null, startedAtMs = 0, updatedAtMs = 0,
+    )
+
+    private val env = Env()
+    private var ids = 0
+    private val nv = NavVoiceFlow(env) { "pick0${++ids}" }
+    private val live = NavVoiceFlow.Show(live = true, lensWaitMs = NavVoiceFlow.LENS_WAIT_MS)
+
+    private fun place(n: Int, name: String, m: Int?, address: String = "Via $n, Milano") =
+        NavPlace("ChIJ$n", name, m?.let(::north), address)
+
+    private val farmacie = listOf(
+        place(1, "Farmacia Centrale", 350, "Via Roma 3, Milano"),
+        place(2, "Farmacia Garibaldi", 820, "Corso Garibaldi 50, Milano"),
+        place(3, "Farmacia senza posizione", null),
+        place(4, "Farmacia Brera", 1_500),
+        place(5, "Farmacia Navigli", 2_600),
+    )
+
+    private fun search(q: String = "farmacia", args: String = """{"query":"$q","nearby":true,"open_now":true}""", show: NavVoiceFlow.Show = live) =
+        nv.runTool("nav_search", JSONObject(args), show)
+
+    private fun tool(name: String, args: String = "{}") = nv.runTool(name, JSONObject(args), live)
+
+    @Test fun listaConQuattroVoci() {
+        env.result = NavSearchResult.Found(farmacie)
+        val out = search()
+        assertTrue(out.ok)
+        assertEquals("lista sulla lente", out.output)
+        val r = out.result!!
+        assertEquals("list", r.getString("stage"))
+        assertEquals("shown", r.getString("lens"))
+        assertEquals("pick01", r.getString("pick"))
+        assertEquals("near", r.getString("mode_why"))
+        assertTrue(r.getBoolean("worn"))
+        val res = r.getJSONArray("results")
+        // cinque da Places, quella senza posizione scartata per prima
+        assertEquals(4, res.length())
+        assertEquals(listOf("Farmacia Centrale", "Farmacia Garibaldi", "Farmacia Brera", "Farmacia Navigli"),
+            (0 until 4).map { res.getJSONObject(it).getString("name") })
+        assertEquals(listOf(1, 2, 3, 4), (0 until 4).map { res.getJSONObject(it).getInt("n") })
+        val first = res.getJSONObject(0)
+        assertEquals(350.0, first.getInt("distance_m").toDouble(), 2.0)
+        assertEquals("walking", first.getString("mode"))
+        assertEquals(6, first.getInt("eta_min"))
+        assertEquals("ChIJ1", first.getString("place_id"))
+        assertEquals("Via Roma 3, Milano", first.getString("address"))
+        assertEquals("driving", res.getJSONObject(1).getString("mode"))
+        // opzioni fino a Places, con il tempo della voce
+        assertEquals("farmacia|true|true|5000", env.searches.single())
+        // card della lista sulla lente
+        val card = env.card!!
+        assertEquals("navpick:pick01", card.tag)
+        assertEquals(LensCard.Kind.LIST, card.kind)
+        assertTrue(card.selectable)
+        assertEquals(4, card.items.size)
+        assertEquals("1 Farmacia Centrale · 350 m", card.items[0])
+        assertTrue(env.logs.any { it.startsWith("ricerca: op=search risultati=4 fase=list lente=shown mezzo=walking(near)") })
+    }
+
+    @Test fun risultatoChiaro_unico_nomeUguale_preferito() {
+        // un solo risultato: subito la conferma
+        env.result = NavSearchResult.Found(listOf(place(1, "Duomo di Milano", 1_200)))
+        var r = search("Duomo", """{"query":"Duomo"}""").result!!
+        assertEquals("confirm", r.getString("stage"))
+        assertEquals(1, r.getInt("chosen"))
+        assertEquals("driving", r.getString("mode"))
+        assertEquals("far", r.getString("mode_why"))
+        assertEquals("navgo:pick01", env.card!!.tag)
+        assertEquals("Navigazione verso Duomo di Milano", env.card!!.title)
+
+        // nome uguale (normalizzato) al primo
+        env.result = NavSearchResult.Found(listOf(place(1, "Duomo", 300), place(2, "Duomo Café", 400)))
+        r = search("duomo", """{"query":"duomo"}""").result!!
+        assertEquals("confirm", r.getString("stage"))
+        assertEquals("walking", r.getString("mode"))
+
+        // "Duomo" con "Duomo di Milano" e "Duomo Café": niente somiglianze, la lista
+        env.result = NavSearchResult.Found(listOf(place(1, "Duomo di Milano", 300), place(2, "Duomo Café", 400)))
+        assertEquals("list", search("Duomo", """{"query":"Duomo"}""").result!!.getString("stage"))
+
+        // preferito: niente Places, niente place_id né coordinate
+        env.favorite = NavFavorite("Casa", north(450))
+        val before = env.searches.size
+        r = search("casa", """{"query":"casa"}""").result!!
+        assertEquals(before, env.searches.size)
+        assertEquals("confirm", r.getString("stage"))
+        val v = r.getJSONArray("results").getJSONObject(0)
+        assertEquals("Casa", v.getString("name"))
+        assertEquals("", v.getString("address"))
+        assertFalse(v.has("place_id"))
+        assertEquals("walking", v.getString("mode"))
+        // avvio verso le coordinate del preferito
+        assertTrue(tool("nav_start").ok)
+        assertTrue(env.starts.last().first is NavDestination.Coordinates)
+    }
+
+    @Test fun mezzoDettoVincePerTuttaLaScelta() {
+        env.result = NavSearchResult.Found(farmacie)
+        val r = search(args = """{"query":"farmacia","mode":"cycling"}""").result!!
+        assertEquals("spoken", r.getString("mode_why"))
+        val res = r.getJSONArray("results")
+        for (i in 0 until res.length()) assertEquals("cycling", res.getJSONObject(i).getString("mode"))
+    }
+
+    @Test fun choose_conNumero_eSoloMezzo() {
+        env.result = NavSearchResult.Found(farmacie)
+        search()
+        var out = tool("nav_choose", """{"n":2}""")
+        assertEquals("conferma sulla lente", out.output)
+        var r = out.result!!
+        assertEquals("confirm", r.getString("stage"))
+        assertEquals(2, r.getInt("chosen"))
+        assertEquals("driving", r.getString("mode"))
+        assertEquals(1, r.getJSONArray("results").length())
+        assertEquals("Farmacia Garibaldi", r.getJSONArray("results").getJSONObject(0).getString("name"))
+        assertEquals("navgo:pick01", env.card!!.tag)
+        assertTrue(env.card!!.body.startsWith("In auto · circa"))
+        // solo il mezzo: cambia la conferma aperta
+        out = tool("nav_choose", """{"mode":"cycling"}""")
+        r = out.result!!
+        assertEquals("cycling", r.getString("mode"))
+        assertEquals("changed", r.getString("mode_why"))
+        assertEquals("cycling", r.getJSONArray("results").getJSONObject(0).getString("mode"))
+        assertTrue(env.card!!.body.startsWith("In bici"))
+        // il mezzo cambiato a voce si salva all'avvio
+        assertTrue(tool("nav_start").ok)
+        assertEquals(NavTravelMode.CYCLING, env.saved)
+        assertEquals(NavTravelMode.CYCLING, env.starts.single().second)
+        assertEquals(NavDestination.Place("ChIJ2", "Farmacia Garibaldi"), env.starts.single().first)
+    }
+
+    @Test fun start_senzaNumero_eConNumero() {
+        env.result = NavSearchResult.Found(farmacie)
+        search()
+        // lista aperta, start senza n: non si sa quale
+        assertEquals("bad_index", tool("nav_start").error)
+        // con n: parte subito senza conferma, col mezzo della regola (niente salvataggio)
+        val out = tool("nav_start", """{"n":1}""")
+        assertTrue(out.ok)
+        assertEquals("navigazione avviata", out.output)
+        val r = out.result!!
+        assertEquals("started", r.getString("stage"))
+        assertEquals(1, r.getInt("chosen"))
+        assertEquals("walking", r.getString("mode"))
+        assertNull(env.saved)
+        assertNull(env.card)
+        assertEquals(listOf(NavVoiceFlow.NOTICE_STARTED), env.notices)
+        // la scelta è chiusa
+        assertEquals("no_pick", tool("nav_start").error)
+        assertTrue(env.logs.any { it.startsWith("avvio: n=1 mezzo=walking replacing=false via=voice fgs_location=false foreground=false") })
+    }
+
+    @Test fun start_routingAllaScadenza_poiEventoAllHub() {
+        env.result = NavSearchResult.Found(listOf(place(1, "Duomo di Milano", 1_200)))
+        search("Duomo", """{"query":"Duomo"}""")
+        env.onStart = { d, m -> env.id++; env.state = NavState.Routing(d.label, m) }
+        val r = tool("nav_start").result!!
+        assertEquals("routing", r.getString("stage"))
+        // poi la guida parte: nav_event started (la risposta era già partita)
+        env.state = guiding("Duomo di Milano", NavTravelMode.DRIVING)
+        env.advance(1_000)
+        assertEquals(HubClient.NAV_EVENT_STARTED, env.events.single().event)
+    }
+
+    @Test fun noPick_dopoLaScadenza_eBadIndex() {
+        env.result = NavSearchResult.Found(farmacie.take(2))
+        search()
+        assertEquals("bad_index", tool("nav_choose", """{"n":3}""").error)
+        assertEquals("bad_index", tool("nav_start", """{"n":3}""").error)
+        // scadenza della lista: card via, evento expired, poi no_pick
+        env.advance(NavVoiceFlow.PICK_LIST_TTL_MS + 500)
+        assertNull(env.card)
+        assertEquals(HubClient.NAV_EVENT_EXPIRED, env.events.last().event)
+        assertTrue(env.logs.contains("scaduta: fase=list"))
+        assertEquals("no_pick", tool("nav_choose", """{"n":1}""").error)
+        assertEquals("no_pick", tool("nav_start", """{"n":1}""").error)
+    }
+
+    @Test fun ttlRinnovatoDalloSwipe_eTrattenutoDietroLaManovra() {
+        env.result = NavSearchResult.Found(farmacie)
+        search()
+        env.advance(40_000)
+        assertTrue(nv.onFocus(GlassesInput.Direction.DOWN))
+        assertEquals(1, env.card!!.focus)
+        env.advance(40_000)
+        assertNotNull(env.card)
+        nv.holdTtl(10_000)
+        env.advance(10_000)
+        assertNotNull(env.card)
+        env.advance(6_000)
+        assertNull(env.card)
+    }
+
+    @Test fun pickVecchiaDopoUnaRicercaNuova() {
+        env.result = NavSearchResult.Found(farmacie)
+        search()
+        search()
+        assertEquals("no_pick", nv.run(NavRequest(NavOp.CHOOSE, n = 1, pick = "pick01"), 8_000, live).status)
+        assertEquals("ok", nv.run(NavRequest(NavOp.CHOOSE, n = 1, pick = "pick02"), 8_000, live).status)
+    }
+
+    @Test fun replace_conLaGuidaInCorso_eStopChiudeSoloLaDomanda() {
+        env.state = guiding("Duomo di Milano", NavTravelMode.WALKING)
+        env.id = 7
+        env.result = NavSearchResult.Found(listOf(place(1, "Stazione Centrale", 3_000)))
+        val r = search("Stazione Centrale", """{"query":"Stazione Centrale"}""").result!!
+        assertEquals("replace", r.getString("stage"))
+        assertEquals("cambio di destinazione sulla lente", search("Stazione Centrale", """{"query":"Stazione Centrale"}""").output)
+        val cur = nv.run(NavRequest(NavOp.SEARCH, "Stazione Centrale"), 8_000, live).toJson().getJSONObject("current")
+        assertEquals("Duomo di Milano", cur.getString("destination"))
+        assertEquals("walking", cur.getString("mode"))
+        assertEquals("Cambio destinazione?", env.card!!.title)
+        assertTrue(env.card!!.body.contains("Ora: verso Duomo di Milano"))
+        // "no" a voce: nav_stop chiude solo la domanda, la guida continua
+        val stop = tool("nav_stop")
+        assertTrue(stop.ok)
+        assertEquals("none", stop.result!!.getString("stage"))
+        assertEquals(0, env.stops)
+        assertNull(env.card)
+        assertTrue(env.state is NavState.Guiding)
+        // stop di nuovo, senza scelta: ferma la navigazione
+        val stop2 = tool("nav_stop").result!!
+        assertEquals("stopped", stop2.getString("stage"))
+        assertEquals(1, env.stops)
+    }
+
+    @Test fun stopEStatusSenzaScelta() {
+        assertEquals("not_navigating", tool("nav_stop").error)
+        var st = tool("nav_status")
+        assertTrue(st.ok)
+        assertEquals("stato della navigazione", st.output)
+        assertEquals("idle", st.result!!.getJSONObject("state").getString("state"))
+        env.state = guiding("Duomo di Milano", NavTravelMode.WALKING).copy(etaEpochMs = null)
+        st = tool("nav_status")
+        val s = st.result!!.getJSONObject("state")
+        assertEquals("guiding", s.getString("state"))
+        assertEquals(1_120, s.getInt("remaining_m"))
+        assertEquals(840, s.getInt("remaining_s"))
+        assertTrue(s.getString("eta").matches(Regex("\\d\\d:\\d\\d")))
+        assertFalse(st.result!!.has("pick"))
+        // una lista aperta senza guida: stop la chiude e basta
+        env.state = NavState.Idle
+        env.result = NavSearchResult.Found(farmacie)
+        search()
+        assertEquals("none", tool("nav_stop").result!!.getString("stage"))
+        assertNull(env.card)
+        assertEquals(0, env.stops)
+    }
+
+    @Test fun needsPhone_dopoErrorNoLocation() {
+        env.result = NavSearchResult.Found(listOf(place(1, "Duomo di Milano", 1_200)))
+        search("Duomo", """{"query":"Duomo"}""")
+        env.onStart = { _, _ -> env.id++; env.state = NavState.Error(NavError.NO_LOCATION, "Nessuna posizione") }
+        val out = tool("nav_start")
+        assertEquals("needs_phone", out.error)
+        assertEquals("needs_phone", out.result!!.getString("status"))
+        assertEquals(1, env.needs.size)
+        assertTrue(env.notices.contains(NavVoiceFlow.NOTICE_NEEDS_PHONE))
+        // nella risposta, non come evento
+        assertTrue(env.events.none { it.event == HubClient.NAV_EVENT_START_FAILED })
+    }
+
+    @Test fun needsPhone_dallaBand_arrivaComeEvento() {
+        env.result = NavSearchResult.Found(listOf(place(1, "Duomo di Milano", 1_200)))
+        search("Duomo", """{"query":"Duomo"}""")
+        env.onStart = { d, m -> env.id++; env.state = NavState.Routing(d.label, m) }
+        env.advance(1_000)
+        assertTrue(nv.onSelect(HubClient.VIA_NEURAL_BAND))
+        env.advance(2_000)
+        env.state = NavState.Error(NavError.LOCATION_PERMISSION, "Permesso")
+        env.advance(1_000)
+        val e = env.events.last()
+        assertEquals(HubClient.NAV_EVENT_START_FAILED, e.event)
+        assertEquals("needs_phone", e.status)
+        assertEquals(1, env.needs.size)
+        // dopo 8 s non controlla più
+        env.advance(10_000)
+        assertEquals(1, env.needs.size)
+    }
+
+    @Test fun gestiDallaLente_sceltaMezzoAvvioAnnulla() {
+        env.result = NavSearchResult.Found(farmacie)
+        search()
+        nv.onFocus(GlassesInput.Direction.DOWN)
+        assertTrue(nv.onSelect(HubClient.VIA_NEURAL_BAND))
+        assertEquals("navgo:pick01", env.card!!.tag)
+        var e = env.events.last()
+        assertEquals(HubClient.NAV_EVENT_CHOSEN, e.event)
+        assertEquals(2, e.n)
+        assertEquals("neural_band", e.via)
+        // swipe sulla conferma: auto -> piedi
+        assertTrue(nv.onFocus(GlassesInput.Direction.RIGHT))
+        e = env.events.last()
+        assertEquals(HubClient.NAV_EVENT_MODE, e.event)
+        assertEquals(NavTravelMode.WALKING, e.mode)
+        assertTrue(env.card!!.body.startsWith("A piedi"))
+        assertTrue(env.logs.contains("mezzo: driving -> walking (swipe)"))
+        // pinch: parte, evento started dal controllo
+        assertTrue(nv.onSelect(HubClient.VIA_NEURAL_BAND))
+        env.advance(600)
+        assertEquals(HubClient.NAV_EVENT_STARTED, env.events.last().event)
+        assertEquals(NavTravelMode.WALKING, env.starts.single().second)
+        assertEquals(NavTravelMode.WALKING, env.saved)
+
+        // arrivo: nav_event arrived per la navigazione partita dalla scelta della live
+        env.state = NavState.Arrived("Farmacia Garibaldi", env.t)
+        nv.onEngineState(env.state, env.id)
+        assertEquals(HubClient.NAV_EVENT_ARRIVED, env.events.last().event)
+        assertEquals(2, env.events.last().n)
+        nv.onEngineState(env.state, env.id)
+        assertEquals(1, env.events.count { it.event == HubClient.NAV_EVENT_ARRIVED })
+        env.state = guiding("Farmacia Garibaldi", NavTravelMode.WALKING)
+
+        // annulla col medio sulla lista
+        search()
+        assertTrue(nv.onCancel(HubClient.VIA_NEURAL_BAND, "medio"))
+        assertEquals(HubClient.NAV_EVENT_CANCELLED, env.events.last().event)
+        assertNull(env.card)
+        assertFalse(nv.onCancel(HubClient.VIA_NEURAL_BAND, "medio"))
+        assertTrue(env.logs.contains("annullata: fase=list via=medio"))
+    }
+
+    @Test fun senzaLente_laRicercaVaLoStesso_sceltaAVoce() {
+        env.result = NavSearchResult.Found(farmacie)
+        val show = live.copy(gate = { "not_worn" })
+        val r = search(show = show).result!!
+        assertEquals("none", r.getString("lens"))
+        assertEquals("list", r.getString("stage"))
+        assertEquals(4, r.getJSONArray("results").length())
+        assertNull(env.card)
+        assertFalse(nv.onSelect(HubClient.VIA_NEURAL_BAND))
+        assertTrue(tool("nav_start", """{"n":2}""").ok)
+    }
+
+    @Test fun lenteInArrivo_ePendingDopoLAttesa() {
+        env.result = NavSearchResult.Found(farmacie)
+        env.lens = { NavVoiceFlow.Lens.PENDING }
+        val t0 = env.t
+        val r = search().result!!
+        assertEquals("pending", r.getString("lens"))
+        assertTrue(env.t - t0 <= NavVoiceFlow.NAV_TOOL_BUDGET_MS)
+        assertNotNull(env.card)
+        env.lens = { NavVoiceFlow.Lens.DEFERRED }
+        assertEquals("pending", tool("nav_choose", """{"n":1}""").result!!.getString("lens"))
+    }
+
+    @Test fun erroriPrimaDellaRicerca() {
+        env.fix = null
+        assertEquals("no_location", search().error)
+        assertTrue(env.searches.isEmpty())
+        env.fix = NavHere(here, 10f, 1)
+        env.result = NavSearchResult.Failed("Quota della ricerca Google esaurita", 429)
+        val f = search()
+        assertEquals("search_failed", f.error)
+        assertEquals("Quota della ricerca Google esaurita", f.result!!.getString("message"))
+        env.result = NavSearchResult.Found(emptyList())
+        assertEquals("no_results", search().error)
+        env.ready = NavStatus.TERMS
+        assertEquals("terms", search().error)
+        env.enabled = false
+        assertEquals("disabled", search().error)
+        assertEquals("disabled", search().result!!.getString("status"))
+        env.enabled = true
+        env.ready = null
+        assertEquals("bad_args", tool("nav_choose", "{}").error)
+        assertEquals("bad_args", tool("nav_choose", "{}").result!!.getString("status"))
+    }
+
+    @Test fun nessunaCoordinataNeiJsonNeiToStringNeiLog() {
+        env.favorite = NavFavorite("Casa", north(450))
+        env.result = NavSearchResult.Found(farmacie)
+        val outs = listOf(
+            search(), tool("nav_choose", """{"n":2}"""), tool("nav_choose", """{"mode":"walking"}"""),
+            search("casa", """{"query":"casa"}"""), tool("nav_start"), tool("nav_status"), tool("nav_stop"),
+        )
+        val text = outs.joinToString("\n") { "${it.result} $it" } + env.logs.joinToString("\n") +
+            env.events.joinToString("\n") + env.starts.joinToString("\n")
+        for (digits in listOf("45.12", "9.65", "45,12", "9,65")) assertFalse("coordinate in: $text", text.contains(digits))
+        // nei log niente query, nomi, indirizzi, place id
+        val logs = env.logs.joinToString("\n")
+        for (s in listOf("farmacia", "Farmacia", "Via Roma", "ChIJ", "casa", "Casa")) assertFalse("$s nel log: $logs", logs.contains(s))
+    }
+}

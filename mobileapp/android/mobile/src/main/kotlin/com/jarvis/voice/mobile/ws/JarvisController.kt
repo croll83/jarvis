@@ -169,6 +169,14 @@ class JarvisController(
      * rispondere `disabled` a ogni chiamata.
      */
     @Volatile var livePeerToolsEnabled: () -> Boolean = { true }
+    /**
+     * Navigazione a voce (DESIGN-nav-voce.md 3.2.1): i cinque `nav_*` ([HubClient.NAV_PEER_TOOLS])
+     * e la capacità [HubClient.CAP_NAV] si dichiarano insieme, solo se [liveNavToolsEnabled] (lo
+     * decide `navVoiceAvailable()` degli occhiali: preferenza, chiave, termini, permesso di
+     * posizione). Vuoti = mai (telefono, watch).
+     */
+    @Volatile var liveNavTools: List<String> = emptyList()
+    @Volatile var liveNavToolsEnabled: () -> Boolean = { false }
     /** Strumento della lente chiamato dall'hub (thread suo, può bloccare); null = `disabled`. */
     @Volatile var toolHandler: ((reqId: String, name: String, args: JSONObject) -> HubClient.ToolOutcome)? = null
     /** Conferme a tocco dell'hub (thread di lettura dell'hub: solo cose brevi); null = ignorate. */
@@ -670,8 +678,8 @@ class JarvisController(
         var offerSpec = if (relayMode) spec.copy(vad = HubLiveStart.SPEAKER_NEAR_MIC_VAD) else spec
         liveVadOverride?.let { offerSpec = offerSpec.copy(vad = it) }
         if (liveDevice.isNotEmpty()) offerSpec = offerSpec.copy(device = liveDevice)
-        val peerTools = if (livePeerToolsEnabled()) livePeerTools else emptyList()
-        if (peerTools.isNotEmpty() || liveCaps.isNotEmpty()) offerSpec = offerSpec.copy(peerTools = peerTools, caps = liveCaps)
+        val (peerTools, caps) = liveOfferTools()
+        if (peerTools.isNotEmpty() || caps.isNotEmpty()) offerSpec = offerSpec.copy(peerTools = peerTools, caps = caps)
         // `video` deciso sul thread dell'hub subito prima dell'offer, non qui (thread di lettura
         // della WebSocket dell'orchestrator): [liveVideo] può bloccare per rileggere il permesso.
         val baseSpec = offerSpec
@@ -842,7 +850,7 @@ class JarvisController(
      * `guarda` in questa live, e il perché finisce nel log (hub vecchio o video spento sull'hub).
      */
     private fun logAcceptVideo(client: HubClient) {
-        if (livePeerTools.isNotEmpty() || liveCaps.isNotEmpty()) {
+        if (livePeerTools.isNotEmpty() || liveCaps.isNotEmpty() || liveNavTools.isNotEmpty()) {
             Log.i(tag, "accept hub ${client.callId}: video=${client.acceptVideo} peer_tools=${client.acceptPeerTools ?: "-"} " +
                 "caps=${client.acceptCaps ?: "-"}")
         }
@@ -950,7 +958,7 @@ class JarvisController(
             if (hub !== client) return HubClient.ToolOutcome.error(HubClient.ToolOutcome.NO_LENS)
             val h = toolHandler ?: return HubClient.ToolOutcome.error(HubClient.ToolOutcome.DISABLED)
             val out = h(reqId, name, args)
-            Log.i(tag, "strumento della lente $name ($reqId): $out")
+            Log.i(tag, "strumento ${if (name.startsWith("nav_")) "della navigazione" else "della lente"} $name ($reqId): $out")
             return out
         }
 
@@ -1178,6 +1186,28 @@ class JarvisController(
         val h = hub ?: return false
         return h.sendControl(LiveGeo.messageJson(h.callId, geo))
             .also { if (it) Log.i(tag, "geo all'hub (call ${h.callId}): ${geo.logFields()}") }
+    }
+
+    /**
+     * `peer_tools` e `caps` dell'offer: strumenti della lente con la loro preferenza, strumenti
+     * della navigazione con la capacità `nav` solo insieme (3.2.1).
+     */
+    internal fun liveOfferTools(): Pair<List<String>, List<String>> {
+        val lens = if (livePeerToolsEnabled()) livePeerTools else emptyList()
+        val nav = if (liveNavTools.isNotEmpty() && runCatching { liveNavToolsEnabled() }.getOrDefault(false)) liveNavTools else emptyList()
+        val caps = if (nav.isNotEmpty()) liveCaps + HubClient.CAP_NAV else liveCaps
+        return (lens + nav) to caps
+    }
+
+    /**
+     * Evento della scelta della navigazione a voce sulla lente (`nav_event`, DESIGN-nav-voce.md
+     * 3.2.4): solo con la capacità `nav` presa dall'hub. false = non mandato. Mai nomi.
+     */
+    fun sendNavEvent(event: String, pick: String, n: Int?, mode: String?, via: String?, status: String?): Boolean {
+        val h = hub ?: return false
+        if (!h.hasCap(HubClient.CAP_NAV)) return false
+        return h.sendControl(HubClient.navEventJson(h.callId, event, pick, n, mode, via, status))
+            .also { if (it) Log.i(tag, "nav_event $event pick $pick all'hub") }
     }
 
     /** Voce scelta sulla lente da una lista con `scegli` (C2). false = non mandata. */
