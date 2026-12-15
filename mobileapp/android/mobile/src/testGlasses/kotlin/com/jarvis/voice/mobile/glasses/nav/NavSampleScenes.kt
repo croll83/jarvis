@@ -123,15 +123,15 @@ object NavSampleScenes {
             Scene("22-lente3d-ora", guiding(548.0, turnRight, 12), fixAt(548.0, 5f), NavFrameMode.FULL_BUTTON, LENS_3D),
             Scene("23-lente2d-svolta-destra-poi-sinistra", guiding(320.0, turnRight, 150, thenLeft), fixAt(320.0, 8f), NavFrameMode.FULL_BUTTON),
             Scene("24-lente3d-arrivato", NavState.Arrived("Castello Sforzesco", NOW_MS), null, NavFrameMode.FULL_BUTTON, LENS_3D),
-            // Dal 15/12: mappa piccola dei tratti dritti (600x300), a coppie con la piena per i pesi
-            Scene("25-banda3d-tratto-dritto", guiding(250.0, farRight, 1_200), fixAt(250.0, 12f), NavFrameMode.BAND, LENS_3D),
+            // Dal 15/12: mappa piccola dei tratti dritti (nei primi 300 px della 600x520, nero sotto), a coppie con la piena per i pesi
+            Scene("25-banda3d-tratto-dritto", guiding(250.0, farRight, 1_200), fixAt(250.0, 12f), NavFrameMode.BAND_BUTTON, LENS_3D),
             Scene("26-lente3d-tratto-dritto", guiding(250.0, farRight, 1_200), fixAt(250.0, 12f), NavFrameMode.FULL_BUTTON, LENS_3D),
-            Scene("27-banda3d-svolta-destra-poi-sinistra", guiding(320.0, turnRight, 150, thenLeft), fixAt(320.0, 8f), NavFrameMode.BAND, LENS_3D),
-            Scene("28-banda3d-veloce-uscita-rampa", guiding(250.0, offRamp, 1_800, remainingM = 23_400, remainingS = 1_260), fixAt(250.0, 31f), NavFrameMode.BAND, LENS_3D),
-            Scene("29-banda3d-a-piedi", guiding(150.0, slightLeft, 400, mode = NavTravelMode.WALKING, remainingM = 900, remainingS = 720), fixAt(150.0, 1.3f), NavFrameMode.BAND, LENS_3D),
-            Scene("30-banda3d-rotonda-con-corsie", guiding(420.0, roundabout, 900), fixAt(420.0, 9f), NavFrameMode.BAND, LENS_3D),
-            Scene("31-banda3d-gps-debole", guiding(300.0, turnRight, 900), fixAt(300.0, 7f, ageMs = 9_000), NavFrameMode.BAND, LENS_3D),
-            Scene("32-banda2d-tratto-dritto", guiding(250.0, farRight, 1_200), fixAt(250.0, 12f), NavFrameMode.BAND),
+            Scene("27-banda3d-svolta-destra-poi-sinistra", guiding(320.0, turnRight, 150, thenLeft), fixAt(320.0, 8f), NavFrameMode.BAND_BUTTON, LENS_3D),
+            Scene("28-banda3d-veloce-uscita-rampa", guiding(250.0, offRamp, 1_800, remainingM = 23_400, remainingS = 1_260), fixAt(250.0, 31f), NavFrameMode.BAND_BUTTON, LENS_3D),
+            Scene("29-banda3d-a-piedi", guiding(150.0, slightLeft, 400, mode = NavTravelMode.WALKING, remainingM = 900, remainingS = 720), fixAt(150.0, 1.3f), NavFrameMode.BAND_BUTTON, LENS_3D),
+            Scene("30-banda3d-rotonda-con-corsie", guiding(420.0, roundabout, 900), fixAt(420.0, 9f), NavFrameMode.BAND_BUTTON, LENS_3D),
+            Scene("31-banda3d-gps-debole", guiding(300.0, turnRight, 900), fixAt(300.0, 7f, ageMs = 9_000), NavFrameMode.BAND_BUTTON, LENS_3D),
+            Scene("32-banda2d-tratto-dritto", guiding(250.0, farRight, 1_200), fixAt(250.0, 12f), NavFrameMode.BAND_BUTTON),
         )
     }
 }

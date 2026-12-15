@@ -258,14 +258,21 @@ class AwtNavPainter(private val image: BufferedImage) : NavPainter<BufferedImage
         return out
     }
 
-    /** Poligono locale tagliato a w >= EPS (Sutherland-Hodgman su un piano), proiettato in [out]. */
+    /**
+     * Poligono locale tagliato a w >= [NEAR_W] (Sutherland-Hodgman su un piano), proiettato in
+     * [out]. Non a w >= [EPS]: i vertici vicini alla camera finivano a milioni di pixel e l'Area di
+     * AWT sbagliava l'intersezione col ritaglio, lasciando un buco nero (riempito dai tile lontani)
+     * nei tile che attraversano il taglio dietro la posizione: la giuntura della 31 vista nella
+     * review di `e1b17576` (punto 8). Con w = 0,05 la riga è comunque 20 volte sotto la posizione,
+     * fuori dal fotogramma. Solo anteprime: sul telefono il poligono va a Skia già tagliato.
+     */
     private fun addClipped(out: Path2D.Double, poly: List<DoubleArray>) {
         val kept = ArrayList<DoubleArray>()
         for (i in poly.indices) {
             val a = poly[i]
             val b = poly[(i + 1) % poly.size]
-            val wa = w(a[0], a[1]) - EPS
-            val wb = w(b[0], b[1]) - EPS
+            val wa = w(a[0], a[1]) - NEAR_W
+            val wb = w(b[0], b[1]) - NEAR_W
             if (wa >= 0) kept += a
             if ((wa >= 0) != (wb >= 0)) {
                 val t = wa / (wa - wb)
@@ -370,6 +377,7 @@ class AwtNavPainter(private val image: BufferedImage) : NavPainter<BufferedImage
 
     private companion object {
         const val EPS = 1e-3
+        const val NEAR_W = 0.05
         const val FLATNESS = 0.2
     }
 }
