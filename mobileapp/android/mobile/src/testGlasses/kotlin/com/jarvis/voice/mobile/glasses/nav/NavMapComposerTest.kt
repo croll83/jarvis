@@ -268,11 +268,17 @@ class NavMapComposerTest {
         val marker = p.ops.filterIsInstance<RecordingNavPainter.Polygon>().last { it.xs.size == 4 && it.xs[0] == NavMapComposer.ANCHOR_X }
         val proj = GroundProjection.forMap(NavMapComposer.BAND_H, NavMapComposer.mapBottom(NavFrameMode.FULL_BUTTON), NavMapComposer.W.toFloat())
         assertEquals(proj.anchorY, marker.ys.maxOrNull()!! - 13f * NavMapComposer.FLAT_ARROW, 1f)
-        // Orizzonte nero sfumato verso il basso
-        val g = p.ops.filterIsInstance<RecordingNavPainter.Gradient>().single()
-        assertEquals(NavMapComposer.BLACK, g.topColor)
-        assertEquals(NavMapComposer.TRANSPARENT, g.bottomColor)
-        assertTrue(g.top < g.bottom)
+        // Orizzonte nero sfumato verso il basso (a tratti, opacità che scende) PRIMA del percorso,
+        // poi solo la punta del percorso sfumata sull'orizzonte
+        val fade = fadeGradients(p)
+        assertEquals(NavMapComposer.FADE_STEPS, fade.size)
+        assertEquals(NavMapComposer.BLACK, fade.first().topColor)
+        assertEquals(NavMapComposer.TRANSPARENT, fade.last().bottomColor)
+        for (i in fade.indices) {
+            assertTrue(fade[i].top < fade[i].bottom)
+            assertTrue(alpha(fade[i].topColor) >= alpha(fade[i].bottomColor))
+            if (i > 0) assertEquals(fade[i - 1].bottom, fade[i].top, 0.01f)
+        }
         assertTrue(c.textKey.contains("150 m"))
     }
 
@@ -352,6 +358,76 @@ class NavMapComposerTest {
         assertTrue(local >= 120f)
     }
 
+    /** Sfumatura nera sopra le strade: i gradienti disegnati prima del percorso. */
+    private fun fadeGradients(p: RecordingNavPainter): List<RecordingNavPainter.Gradient> {
+        val firstRoute = p.ops.indexOfFirst { it is RecordingNavPainter.Line }
+        return p.ops.take(if (firstRoute < 0) p.ops.size else firstRoute).filterIsInstance<RecordingNavPainter.Gradient>()
+    }
+
+    private fun alpha(color: Int): Int = (color ushr 24) and 0xff
+
+    // --- Vista 3D alleggerita (sezione 9.8) ---
+
+    @Test
+    fun vista3dLeggera_treLivelliPerDistanza_lontanoSfocatoEPiuScuro() {
+        val (p, c) = render(scene("26"))
+        val z = c.tileZ!!
+        // Tile interi e tagliati (quelli che attraversano il taglio dietro la camera): misura,
+        // risoluzione, guadagno
+        data class T(val size: Int, val detail: Int, val gain: Float)
+        val tiles = p.ops.filterIsInstance<RecordingNavPainter.Image>().map { T(Math.round(it.size), it.detail, it.gain) } +
+            p.ops.filterIsInstance<RecordingNavPainter.ClippedImage>().map { T(Math.round(it.size), it.detail, it.gain) }
+        // Livello della vista (512 px) a piena risoluzione e col guadagno delle strade
+        val near = tiles.filter { it.size in 512..520 }
+        assertTrue(near.isNotEmpty() && near.all { it.detail == 1 && it.gain == NavMapStyle.DEFAULT_GAIN })
+        // Uno e due livelli in meno (1024 e 2048 px), a metà risoluzione, più scuri via via
+        val mid = tiles.filter { it.size in 1024..1030 }
+        val far = tiles.filter { it.size >= 2048 }
+        assertTrue(mid.isNotEmpty() && mid.all { it.detail == NavMapComposer.MID_DETAIL && it.gain < NavMapStyle.DEFAULT_GAIN })
+        assertTrue(far.isNotEmpty() && far.all { it.detail == NavMapComposer.FAR_DETAIL && it.gain < mid.first().gain && it.gain >= NavMapComposer.MIN_FAR_GAIN })
+        assertTrue(z >= 2)
+        // Ogni fascia ritagliata sulle sue righe dello schermo, dal lontano al vicino, che si
+        // toccano (1 px di sovrapposizione: niente fessure)
+        val proj = GroundProjection.forMap(NavMapComposer.BAND_H, NavMapComposer.mapBottom(NavFrameMode.FULL_BUTTON), NavMapComposer.W.toFloat())
+        val rows = p.ops.filterIsInstance<RecordingNavPainter.ClipRect>().filter { !it.perspective && it.left == 0f }
+        val midY = proj.screenY(-GroundProjection.NEAR_D0 * proj.d0)
+        val farY = proj.screenY(-GroundProjection.FAR_D0 * proj.d0)
+        assertTrue(rows.any { Math.abs(it.bottom - farY) < 0.01f })
+        assertTrue(rows.any { Math.abs(it.top - (farY - 1f)) < 0.01f && Math.abs(it.bottom - midY) < 0.01f })
+        assertTrue(rows.any { Math.abs(it.top - (midY - 1f)) < 0.01f })
+        // Il vicino resta: la fascia piena arriva almeno a 0,2 d0 davanti alla posizione
+        assertTrue(GroundProjection.NEAR_D0 >= 0.2f)
+    }
+
+    @Test
+    fun vista3dLeggera_percorsoEFrecciaSopraLaSfumatura() {
+        // Percorso e freccia di manovra dopo la sfumatura delle strade: restano pieni
+        val (p, _) = render(scene("17"))
+        val firstLine = p.ops.indexOfFirst { it is RecordingNavPainter.Line }
+        val firstRoute = p.ops.indexOfFirst { it is RecordingNavPainter.Line && it.color == NavMapComposer.ROUTE }
+        val arrow = p.ops.indexOfFirst { it is RecordingNavPainter.Line && it.color == NavMapComposer.WHITE }
+        val lastFade = p.ops.subList(0, firstLine).indexOfLast { it is RecordingNavPainter.Gradient }
+        assertEquals(NavMapComposer.FADE_STEPS, fadeGradients(p).size)
+        assertTrue(lastFade in 0 until firstLine)
+        assertTrue(firstRoute > firstLine)
+        assertTrue(arrow > firstRoute)
+        // Dopo il percorso un'unica sfumatura corta sulla sua punta, all'orizzonte
+        val after = p.ops.drop(firstRoute).filterIsInstance<RecordingNavPainter.Gradient>()
+        assertEquals(1, after.size)
+        assertTrue(after.single().bottom - after.single().top <= NavMapComposer.ROUTE_HORIZON_FADE_PX + 1f)
+        // Nero pieno sopra la sfumatura, e i tile non vanno oltre (né si scaricano)
+        val fade = fadeGradients(p)
+        assertTrue(p.ops.filterIsInstance<RecordingNavPainter.Rect>().any { it.bottom == fade.first().top && it.color == NavMapComposer.BLACK })
+    }
+
+    @Test
+    fun vista2d_unaFasciaSola_senzaSfumatura() {
+        val (p, _) = render(scene("23"))
+        val images = p.ops.filterIsInstance<RecordingNavPainter.Image>()
+        assertTrue(images.isNotEmpty() && images.all { it.detail == 1 && Math.round(it.size) in 512..520 })
+        assertTrue(p.ops.none { it is RecordingNavPainter.Gradient })
+    }
+
     // --- Mappa piccola nei tratti dritti (15/12) ---
 
     @Test
@@ -372,10 +448,12 @@ class NavMapComposerTest {
         assertEquals(proj.anchorY, marker.ys.maxOrNull()!! - 13f * NavMapComposer.FLAT_ARROW, 1f)
         // Freccia della posizione tutta nella striscia, sopra la riga in basso
         assertTrue(marker.ys.all { it > NavMapComposer.BAND_H && it < bottom })
-        // Orizzonte sopra la striscia: il suolo arriva in cima (niente cielo nero), sfumatura corta
+        // Orizzonte sopra la striscia: il suolo arriva in cima (niente cielo nero), sfumatura dalla
+        // cima che lascia piena la parte intorno alla posizione
         assertTrue(proj.horizonY < NavMapComposer.BAND_H)
-        val g = p.ops.filterIsInstance<RecordingNavPainter.Gradient>().single()
-        assertTrue(g.bottom <= NavMapComposer.BAND_H + 0.3f * (bottom - NavMapComposer.BAND_H))
+        val fade = fadeGradients(p)
+        assertEquals(NavMapComposer.BAND_H, fade.first().top, 0.01f)
+        assertTrue(fade.last().bottom < proj.anchorY - 10f)
         // Testi: banda in alto, riga in basso con logo, attribuzione leggibile e arrivo
         val texts = p.texts()
         for (t in texts) assertTrue(t.text, t.y <= 300f)

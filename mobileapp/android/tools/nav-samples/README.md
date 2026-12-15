@@ -30,5 +30,9 @@ ridotto a 0,8 (modalità ridotta col collegamento lento). La vista 3D sul PC la 
 i poligoni si tagliano poco davanti alla camera, a w = 0,05: più vicino l'Area di AWT sbagliava e
 lasciava buchi nei tile che attraversano il taglio, la giuntura della scena 31 del 15/12).
 
+Con `--2d` tutte le scene si disegnano in 2D, per confrontare i pesi con la 3D sulla stessa
+scena (sezione 9.8 di DESIGN-navigazione.md: dalla vista 3D alleggerita la 3D pesa quanto la 2D o
+meno).
+
 Il percorso delle scene è approssimato a mano fra luoghi pubblici del centro di Milano
 (`NavSampleScenes.kt`, nei test del flavor); nessuna coordinata personale.

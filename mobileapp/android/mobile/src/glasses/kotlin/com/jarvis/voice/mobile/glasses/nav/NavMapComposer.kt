@@ -33,7 +33,10 @@ import kotlin.math.min
  * Vista 3D ([NavMapStyle.view3d], predefinita sulla lente dalla 0.7.1): la mappa inclinata come la
  * vista di guida di Google Maps ([GroundProjection]), posizione all'80% dell'area della mappa,
  * orizzonte nero sfumato in alto. Bande, posizione e testi restano dritti. Strade più bianche con
- * [NavMapStyle.roadGain] (P1 del 15/12: "strade più bianche per il contrasto").
+ * [NavMapStyle.roadGain] (P1 del 15/12: "strade più bianche per il contrasto"). Alleggerita dalla
+ * sezione 9.8 (pesa quanto la 2D): suolo in tre fasce di livello (vicino quello della vista, poi
+ * uno e due in meno, a metà risoluzione e più scuri), sfumatura nera forte sulle strade lontane
+ * ma SOTTO percorso e freccia di manovra, che restano pieni.
  */
 
 /**
@@ -173,6 +176,15 @@ class NavMapComposer<I>(
 
     private class MapResult(val view: NavMapView, val missing: Int, val z: Int, val bounds: GeoBounds)
 
+    /**
+     * Fascia di tile del livello [z] ritagliata sulle righe [top]..[bottom] dello schermo, col
+     * guadagno [gain]; [children] = un tile mancante si copre anche coi figli in cache.
+     */
+    private class TileBand(
+        val z: Int, val keys: List<TileKey>, val top: Float, val bottom: Float, val gain: Float,
+        val children: Boolean = false, val detail: Int = 1,
+    )
+
     private fun drawMap(
         p: NavPainter<I>, g: NavState.Guiding, fix: NavFix?, speed: Float?, weak: Boolean,
         nowMs: Long, top: Float, bottom: Float, style: NavMapStyle, small: Boolean = false,
@@ -209,42 +221,51 @@ class NavMapComposer<I>(
         val rot = -bearing
         val pxPerWorld = worldPx * level.scale
 
-        // Tile: il rettangolo dello schermo (2D) o il trapezio del suolo (3D: lontano un livello in meno)
-        val nearKeys: List<TileKey>
-        var farKeys: List<TileKey> = emptyList()
+        // 3D: righe della sfumatura nera sopra le strade (nero pieno fino a fadeStart)
+        val mapH = bottom - BAND_H
+        val fadeStart = maxOf(top, BAND_H + (if (small) GroundProjection.BAND_FADE_START else GroundProjection.FADE_START) * mapH)
+        val fadeEnd = BAND_H + (if (small) GroundProjection.BAND_FADE_END else GroundProjection.FADE_END) * mapH
+
+        // Tile: il rettangolo dello schermo (2D) o il trapezio del suolo (3D: tre fasce, ognuna col
+        // suo livello: vicino quello della vista, poi uno e due in meno)
+        val bands = ArrayList<TileBand>(3)
         val bounds: GeoBounds
-        // Suolo visibile: dalla riga in fondo (un po' dietro la posizione) fino a MAX_AHEAD_D0 * d0
+        // Suolo visibile: dalla riga in fondo (un po' dietro la posizione) fino al nero pieno della sfumatura
         var cutGy = Float.NaN
         var farGy = Float.NaN
         if (proj == null) {
-            nearKeys = TileMath.coveringTiles(
-                level.z, c, anchor, rot, pxPerWorld, 0.0, top.toDouble(), W.toDouble(), bottom.toDouble(),
+            bands += TileBand(
+                level.z,
+                TileMath.coveringTiles(level.z, c, anchor, rot, pxPerWorld, 0.0, top.toDouble(), W.toDouble(), bottom.toDouble()),
+                top, bottom, style.roadGain, children = true,
             )
             bounds = TileMath.screenBounds(c, anchor, rot, pxPerWorld, 0.0, top.toDouble(), W.toDouble(), bottom.toDouble())
         } else {
             val nearGy = proj.unproject(ANCHOR_X, bottom)?.y ?: 0.0
-            val splitGy = -(GroundProjection.NEAR_D0 * proj.d0).toDouble()
-            farGy = -(GroundProjection.MAX_AHEAD_D0 * proj.d0)
+            val midGy = -(GroundProjection.NEAR_D0 * proj.d0).toDouble()
+            val far2Gy = -(GroundProjection.FAR_D0 * proj.d0).toDouble()
+            // I tile finiscono dove comincia il nero pieno della sfumatura (oltre non si vedono)
+            val fadeGy = proj.unproject(ANCHOR_X, fadeStart + 1f)?.y ?: Double.NEGATIVE_INFINITY
+            farGy = maxOf(-(GroundProjection.MAX_AHEAD_D0 * proj.d0), fadeGy.toFloat())
             cutGy = (nearGy + CUT_MARGIN_PX).toFloat()
             fun toWorld(q: List<PxPoint>) = q.map { TileMath.screenToWorld(it.x + anchor.x, it.y + anchor.y, c, anchor, rot, pxPerWorld) }
-            val nearQ = toWorld(proj.groundBand(0f, W.toFloat(), nearGy, splitGy))
-            val farQ = toWorld(proj.groundBand(0f, W.toFloat(), splitGy, farGy.toDouble()))
-            nearKeys = TileMath.coveringTilesQuad(level.z, nearQ, c)
-            if (level.z > 0) farKeys = TileMath.coveringTilesQuad(level.z - 1, farQ, c)
+            val nearQ = toWorld(proj.groundBand(0f, W.toFloat(), nearGy, midGy))
+            val midQ = toWorld(proj.groundBand(0f, W.toFloat(), midGy, far2Gy))
+            val farQ = toWorld(proj.groundBand(0f, W.toFloat(), far2Gy, farGy.toDouble()))
+            // Righe dello schermo dei confini (il suolo a gy fissa è una riga): ogni fascia
+            // ritagliata sulle sue righe, 1 px sotto la fascia più lontana (niente fessure)
+            val midY = proj.screenY(midGy.toFloat())
+            val far2Y = proj.screenY(far2Gy.toFloat())
+            val farY = proj.screenY(farGy)
+            val zMid = maxOf(0, level.z - 1)
+            val zFar = maxOf(0, level.z - 2)
+            val gain = style.roadGain
+            bands += TileBand(zFar, TileMath.coveringTilesQuad(zFar, farQ, c), maxOf(top, farY - 1f), far2Y, gain * FAR_GAIN, detail = FAR_DETAIL)
+            bands += TileBand(zMid, TileMath.coveringTilesQuad(zMid, midQ, c), maxOf(top, far2Y - 1f), midY, gain * MID_GAIN, detail = MID_DETAIL)
+            bands += TileBand(level.z, TileMath.coveringTilesQuad(level.z, nearQ, c), maxOf(top, midY - 1f), bottom, gain, children = true)
             bounds = TileMath.boundsOf(listOf(nearQ[0], nearQ[1], farQ[2], farQ[3]))
         }
 
-        p.save()
-        p.clipRect(0f, top, W.toFloat(), bottom)
-        if (proj != null) {
-            p.concat(proj.matrix)
-            // Solo il suolo davanti alla camera (niente dietro il fondo dello schermo né oltre i tile)
-            p.clipRect(-CLIP_WIDE, farGy - CUT_MARGIN_PX, CLIP_WIDE, cutGy)
-        } else {
-            p.translate(ANCHOR_X, anchorY)
-        }
-        p.rotate(rot.toFloat())
-        p.scale(scale)
         val cx = c.x * worldPx
         val cy = c.y * worldPx
         // Mezzo pixel di sovrapposizione: niente fessure fra i tile scalati
@@ -252,13 +273,49 @@ class NavMapComposer<I>(
         // 3D: niente geometria dietro la camera (taglio sul suolo, in unità locali), né per il
         // percorso né per i tile
         val cut = if (proj != null) HalfPlane.groundCut(rot, scale, cutGy) else null
-        // Lontano più scuro: profondità, e meno dettaglio fine da comprimere (il JPEG pesa meno)
-        p.imageGain(maxOf(1f, style.roadGain * FAR_GAIN))
-        var missing = drawTiles(p, farKeys, level.z, worldPx, cx, cy, overlap, children = false, cut = cut)
-        p.imageGain(style.roadGain)
-        missing += drawTiles(p, nearKeys, level.z, worldPx, cx, cy, overlap, children = true, cut = cut)
+
+        /** Ritaglio sulle righe [clipTop]..[clipBottom], poi la trasformazione della mappa. */
+        fun begin(clipTop: Float, clipBottom: Float) {
+            p.save()
+            p.clipRect(0f, clipTop, W.toFloat(), clipBottom)
+            if (proj != null) {
+                p.concat(proj.matrix)
+                // Solo il suolo davanti alla camera (niente dietro il fondo dello schermo né oltre i tile)
+                p.clipRect(-CLIP_WIDE, farGy - CUT_MARGIN_PX, CLIP_WIDE, cutGy)
+            } else {
+                p.translate(ANCHOR_X, anchorY)
+            }
+            p.rotate(rot.toFloat())
+            p.scale(scale)
+        }
+
+        // Dal lontano al vicino: più lontano meno dettaglio (un livello in meno = tile ingranditi,
+        // cioè la mappa già rimpicciolita prima della prospettiva) e più scuro. Il JPEG paga il
+        // dettaglio fine e il contrasto, che lontano non si leggono comunque.
+        var missing = 0
+        for (b in bands) {
+            if (b.keys.isEmpty() || b.bottom <= b.top) continue
+            begin(b.top, b.bottom)
+            p.imageGain(if (proj == null) b.gain else maxOf(MIN_FAR_GAIN, b.gain))
+            p.imageDetail(b.detail)
+            missing += drawTiles(p, b.keys, level.z, worldPx, cx, cy, overlap, children = b.children, cut = cut)
+            p.restore()
+        }
         p.imageGain(1f)
+        p.imageDetail(1)
+
+        if (proj != null) {
+            // Strade lontane sfumate nel nero SOTTO il percorso: nero pieno fino a FADE_START (i
+            // tile finiscono lì), poi la luminosità risale come t^FADE_POWER fino a FADE_END
+            // (lontano quasi spento, vicino quasi pieno). Il lontano rumoroso sparisce, il bordo
+            // dei tile non si vede e il JPEG pesa meno; percorso e freccia di manovra, disegnati
+            // dopo, restano pieni
+            if (fadeStart > top) p.rect(0f, top, W.toFloat(), fadeStart, BLACK)
+            fadeToBlack(p, fadeStart, fadeEnd, GroundProjection.FADE_POWER)
+        }
+
         if (route != null) {
+            begin(top, bottom)
             projectRoute(route)
             // Raggio utile in unità locali: dall'ancora all'angolo più lontano della mappa (3D: fin dove arrivano i tile)
             val reach = if (proj != null) GroundProjection.MAX_AHEAD_D0 * proj.d0 * 1.1 else hypot(ANCHOR_X.toDouble(), (ANCHOR_Y - top).toDouble()) * 1.3
@@ -273,19 +330,35 @@ class NavMapComposer<I>(
             drawLine(p, remX, remY, c, worldPx, radius, 1.5f / scale, ROUTE_EDGE_W / scale, BLACK, start, hx, hy, cut)
             drawLine(p, remX, remY, c, worldPx, radius, 1.5f / scale, ROUTE_W / scale, ROUTE, start, hx, hy, cut)
             if (located != null) drawManeuverOnRoute(p, g, remaining, located, c, worldPx, scale, speed, big = proj != null)
-        }
-        p.restore()
-
-        if (proj != null) {
-            // Cielo nero fino ai tile più lontani, poi sfumato: il lontano rumoroso sparisce, il bordo
-            // dei tile non si vede e il JPEG pesa meno
-            val farY = proj.screenY(farGy)
-            val fadeEnd = BAND_H + (if (small) GroundProjection.BAND_FADE_END else GroundProjection.FADE_END) * (bottom - BAND_H)
-            if (farY > top) p.rect(0f, top, W.toFloat(), farY, BLACK)
-            if (fadeEnd > maxOf(top, farY)) p.verticalGradient(0f, maxOf(top, farY), W.toFloat(), fadeEnd, BLACK, TRANSPARENT)
+            p.restore()
+            if (proj != null) {
+                // Solo la punta del percorso sfuma all'orizzonte (niente taglio netto sul cielo né
+                // pezzi oltre i tile, sul nero)
+                val farY = maxOf(top, proj.screenY(farGy))
+                if (farY > top) p.rect(0f, top, W.toFloat(), farY, BLACK)
+                p.verticalGradient(0f, farY, W.toFloat(), farY + ROUTE_HORIZON_FADE_PX, BLACK, TRANSPARENT)
+            }
         }
         drawPosition(p, fix != null && !weak, anchorY, flat = proj != null)
         return MapResult(NavMapView(c, rot, viewZoom), missing, level.z, bounds)
+    }
+
+    /**
+     * Nero sopra le righe [top]..[bottom] con opacità 1 - t^[power] (t da 0 a 1 scendendo), in
+     * [FADE_STEPS] tratti lineari: il NavPainter ha solo sfumature a due colori.
+     */
+    private fun fadeToBlack(p: NavPainter<I>, top: Float, bottom: Float, power: Float) {
+        if (bottom <= top) return
+        var y0 = top
+        var a0 = 1f
+        for (i in 1..FADE_STEPS) {
+            val t = i.toFloat() / FADE_STEPS
+            val y1 = top + (bottom - top) * t
+            val a1 = 1f - Math.pow(t.toDouble(), power.toDouble()).toFloat()
+            p.verticalGradient(0f, y0, W.toFloat(), y1, blackAlpha(a0), blackAlpha(a1))
+            y0 = y1
+            a0 = a1
+        }
     }
 
     /**
@@ -763,8 +836,24 @@ class NavMapComposer<I>(
         /** Distanza sotto la quale la banda scrive "Ora". */
         const val NOW_M = 20
         const val NOW_TEXT = "Ora"
-        /** Vista 3D: guadagno dei tile lontani rispetto a quelli vicini. */
-        const val FAR_GAIN = 0.6f
+        /**
+         * Vista 3D: guadagno dei tile della fascia di mezzo (un livello in meno) e di quella
+         * lontana (due in meno) rispetto ai vicini; mai sotto [MIN_FAR_GAIN] (strade lontane un po'
+         * più scure, mai spente: la sfumatura fa il resto).
+         */
+        const val MID_GAIN = 0.65f
+        const val FAR_GAIN = 0.55f
+        const val MIN_FAR_GAIN = 0.8f
+        /** Vista 3D: risoluzione dei tile della fascia di mezzo e di quella lontana ([NavPainter.imageDetail]). */
+        const val MID_DETAIL = 2
+        const val FAR_DETAIL = 2
+        /** Tratti lineari della sfumatura nera della vista 3D. */
+        const val FADE_STEPS = 4
+
+        /** Nero con opacità [a] (0-1). */
+        fun blackAlpha(a: Float): Int = (Math.round(a.coerceIn(0f, 1f) * 255f) shl 24)
+        /** Sfumatura della punta del percorso sull'orizzonte, in pixel. */
+        const val ROUTE_HORIZON_FADE_PX = 14f
         /** Freccia di manovra sul percorso nella vista 3D: più grande (la prospettiva la rimpicciolisce). */
         const val ARROW_3D = 1.6f
         /** Freccia della posizione schiacciata nella vista 3D. */

@@ -19,9 +19,11 @@ package com.jarvis.voice.mobile.glasses.nav
  * `android.graphics.Matrix.setValues`: `[1, -cx/d0, cx, 0, -hy/d0, anchorY, 0, -1/d0, 1]`.
  *
  * Parametri di partenza [NON VERIFICATO], da tarare in P2: orizzonte al 3% dell'area della mappa,
- * posizione all'80%, compressione 0,55; tile fino a [MAX_AHEAD_D0] volte d0 avanti, quelli oltre
- * [NEAR_D0] volte d0 a un livello in meno; nero pieno fino alla riga dei tile più lontani, poi
- * sfumatura fino al [FADE_END] dell'area (il bordo dei tile non si vede).
+ * posizione all'80%, compressione 0,55. Vista alleggerita (sezione 9.8): tile del livello della
+ * vista fino a [NEAR_D0] volte d0 avanti, poi uno in meno fino a [FAR_D0] e due in meno oltre,
+ * a metà risoluzione e più scuri; nero pieno fino a [FADE_START] dell'area, poi sfumatura forte
+ * fino a [FADE_END] (il bordo dei tile non si vede e il lontano non pesa nel JPEG); i tile si
+ * fermano dove comincia il nero pieno (al più [MAX_AHEAD_D0] volte d0).
  */
 class GroundProjection(
     val cx: Float,
@@ -86,23 +88,37 @@ class GroundProjection(
         const val HORIZON = 0.03f
         const val ANCHOR = 0.80f
         const val COMPRESSION = 0.55f
-        /** Tile fino a tante volte d0 in avanti; oltre, la sfumatura copre comunque. */
+        /** Tile al più fino a tante volte d0 in avanti (di solito finiscono prima, a [FADE_START]). */
         const val MAX_AHEAD_D0 = 3f
-        /** Oltre tante volte d0 i tile sono di un livello in meno (un quarto dei tile). */
-        const val NEAR_D0 = 1.5f
-        /** Fine della sfumatura nera dall'orizzonte, in frazione dell'area della mappa. */
-        const val FADE_END = 0.45f
+        /**
+         * Oltre tante volte d0 i tile sono di un livello in meno (un quarto dei tile), oltre
+         * [FAR_D0] di due: lontano la prospettiva rimpicciolisce la mappa e il dettaglio fine
+         * diventa rumore che il JPEG paga caro (sezione 9.8).
+         */
+        const val NEAR_D0 = 0.2f
+        const val FAR_D0 = 1.0f
+        /**
+         * Sfumatura nera sopra le strade (non sopra percorso e freccia), in frazione dell'area
+         * della mappa dall'alto: nero pieno fino a [FADE_START], poi luminosità t^[FADE_POWER]
+         * fino a [FADE_END]. Più forte e più vicina che nella prima 0.7.1 (fine al 45%,
+         * lineare): il JPEG pesa quasi tutto nel suolo compresso fra 0,3 e 1,5 d0 (sezione 9.8).
+         */
+        const val FADE_START = 0.32f
+        const val FADE_END = 0.72f
+        const val FADE_POWER = 1.5f
         private const val EPS = 1e-6
 
         /**
          * Mappa piccola dei tratti dritti (NavFrameMode.BAND, striscia di circa 114 px): stessa
          * compressione, posizione un po' più in alto (la freccia resta tutta sopra la riga in
          * basso), orizzonte sopra la striscia (nascosto dalla banda in alto: niente cielo nero
-         * sprecato, il suolo arriva fino in cima, circa 2,5 d0 avanti) e sfumatura più corta.
+         * sprecato, il suolo arriva fino in cima, circa 2,5 d0 avanti) e sfumatura dalla cima della
+         * striscia fino a [BAND_FADE_END].
          */
         const val BAND_HORIZON = -0.30f
         const val BAND_ANCHOR = 0.76f
-        const val BAND_FADE_END = 0.24f
+        const val BAND_FADE_START = 0f
+        const val BAND_FADE_END = 0.62f
 
         /** Proiezione per l'area della mappa [top]..[bottom], larga [width]. */
         fun forMap(top: Float, bottom: Float, width: Float): GroundProjection = forArea(top, bottom, width, HORIZON, ANCHOR)

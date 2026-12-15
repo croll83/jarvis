@@ -12,6 +12,7 @@ import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
+import java.util.WeakHashMap
 
 /** [NavPainter] su un Canvas Android. Oggetti Paint e Path riusati: niente allocazioni per fotogramma. */
 class AndroidNavPainter : NavPainter<Bitmap> {
@@ -40,6 +41,12 @@ class AndroidNavPainter : NavPainter<Bitmap> {
     private val shaderPaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val gradientPaint = Paint().apply { style = Paint.Style.FILL }
     private var gain = 1f
+    private var detail = 1
+    /**
+     * Copie ridotte dei tile per [imageDetail], legate alla bitmap del tile (via col tile, che
+     * nessuno ricicla: la cache dei tile la lascia al GC).
+     */
+    private val reduced = WeakHashMap<Bitmap, Bitmap>()
 
     /**
      * Disegna su [target] da qui in avanti, in coordinate logiche [w] x [h]: con [scale] sotto 1 la
@@ -53,6 +60,7 @@ class AndroidNavPainter : NavPainter<Bitmap> {
         target.setMatrix(null)
         if (scale != 1f) target.scale(scale, scale)
         imageGain(1f)
+        imageDetail(1)
     }
 
     private val c: Canvas get() = checkNotNull(canvas) { "AndroidNavPainter senza Canvas" }
@@ -69,14 +77,15 @@ class AndroidNavPainter : NavPainter<Bitmap> {
 
     override fun image(image: Bitmap, left: Float, top: Float, size: Float) {
         dst.set(left, top, left + size, top + size)
-        c.drawBitmap(image, null, dst, bitmapPaint)
+        c.drawBitmap(detailed(image), null, dst, bitmapPaint)
     }
 
     override fun imageClipped(image: Bitmap, left: Float, top: Float, size: Float, xs: FloatArray, ys: FloatArray, count: Int) {
         if (count < 3) return
+        val src = detailed(image)
         // La bitmap come shader sul poligono: la geometria che arriva a Skia è solo il poligono
-        val shader = BitmapShader(image, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
-        shaderMatrix.setScale(size / image.width, size / image.height)
+        val shader = BitmapShader(src, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+        shaderMatrix.setScale(size / src.width, size / src.height)
         shaderMatrix.postTranslate(left, top)
         shader.setLocalMatrix(shaderMatrix)
         shaderPaint.shader = shader
@@ -155,6 +164,20 @@ class AndroidNavPainter : NavPainter<Bitmap> {
         if (gain == this.gain) return
         this.gain = gain
         bitmapPaint.colorFilter = if (gain == 1f) null else ColorMatrixColorFilter(ColorMatrix().apply { setScale(gain, gain, gain, 1f) })
+    }
+
+    override fun imageDetail(divisor: Int) {
+        detail = divisor.coerceAtLeast(1)
+    }
+
+    /** [image] alla risoluzione di [detail]: copia ridotta col filtro, una per tile. */
+    private fun detailed(image: Bitmap): Bitmap {
+        if (detail == 1) return image
+        val w = (image.width / detail).coerceAtLeast(1)
+        val h = (image.height / detail).coerceAtLeast(1)
+        val r = reduced[image]
+        if (r != null && r.width == w && r.height == h) return r
+        return Bitmap.createScaledBitmap(image, w, h, true).also { reduced[image] = it }
     }
 
     private fun setupText(size: Float, isBold: Boolean) {

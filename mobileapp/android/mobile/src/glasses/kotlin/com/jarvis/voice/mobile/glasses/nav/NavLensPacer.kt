@@ -20,16 +20,19 @@ package com.jarvis.voice.mobile.glasses.nav
  *    [Config.reducedExitP50Ms] senza timeout;
  *  - ritardo stimato [latencyMs] (mediana degli invii riusciti, al più [Config.leadMaxMs]) per
  *    disegnare la posizione dove sarà quando il fotogramma arriva ([leadMs]);
- *  - fotogrammi leggeri ([light]: vista 2D invece della 3D, che pesa il 20-50% in più) col
- *    collegamento lento o con la mediana sopra [Config.lightEnterP50Ms]; si torna alla 3D sotto
- *    [Config.lightExitP50Ms], misurata (review della 0.7.1: la 3D da 42-67 KiB sul collegamento di
- *    P1 starebbe oltre i 5 s del timeout del DAT);
+ *  - fotogrammi leggeri ([light]: vista 2D invece della 3D) solo come ultima risorsa, con la
+ *    mediana arrivata a [Config.lightEnterP50Ms] (il timeout: invii che falliscono comunque) o con
+ *    [Config.reducedTimeouts] timeout di fila; si torna alla 3D sotto [Config.lightExitP50Ms].
+ *    Dalla 3D alleggerita (sezione 9.8) la 3D pesa quanto la 2D o meno (piena 29-41 KiB contro
+ *    36-63 della stessa scena in 2D, piccola 27-31 contro 26-36): né il collegamento lento né la
+ *    modalità ridotta passano più alla 2D, che non farebbe arrivare prima il fotogramma
+ *    (prima della 9.8 la 3D da 42-67 KiB pesava il 20-50% in più e la 2D partiva da 1,2 s);
  *  - sessione da ricreare ([shouldRecreate]) se la mediana resta sopra [Config.recreateP50Ms] per
  *    [Config.recreateAfterMs], al più [Config.recreateMax] volte e non più spesso di
  *    [Config.recreateCooldownMs].
  *
  * Mappa piccola e piena (decisione del 15/12, [NavBandPolicy]): misure separate per le due misure
- * del fotogramma ([compact], 36-43 KiB contro 47-67 della piena in 3D coi tile veri), così la
+ * del fotogramma ([compact], 27-31 KiB contro 29-41 della piena in 3D coi tile veri), così la
  * mappa piccola dei tratti dritti può andare più spesso senza che la piena, vicino alla manovra,
  * parta col ritmo sbagliato. Per ogni misura: mediana, ritardo, modalità ridotta e fotogrammi
  * leggeri. Ogni misura porta il suo istante: valgono solo quelle "fresche", cioè più recenti
@@ -73,18 +76,22 @@ class NavLensPacer(private val config: Config = Config()) {
         val recreateAfterMs: Long = 20_000,
         val recreateCooldownMs: Long = 120_000,
         val recreateMax: Int = 3,
-        /** Fotogrammi leggeri sopra questa mediana, di nuovo pieni sotto [lightExitP50Ms]. */
-        val lightEnterP50Ms: Long = 1_200,
-        val lightExitP50Ms: Long = 800,
+        /**
+         * Fotogrammi leggeri (2D) da questa mediana, di nuovo 3D sotto [lightExitP50Ms]. Al
+         * timeout: la 3D alleggerita non pesa più della 2D (sezione 9.8), quindi la 2D serve solo
+         * quando gli invii falliscono comunque.
+         */
+        val lightEnterP50Ms: Long = 4_500,
+        val lightExitP50Ms: Long = 3_000,
         /** Misure minime per decidere ridotta o ricreazione. */
         val minSamples: Int = 3,
         /**
-         * Senza misure della piena: quelle della piccola per tanto (stima dalle anteprime, 42-44
-         * contro 28-30 KiB in 3D; sul collegamento lento conta anche la parte fissa, quindi è una
-         * stima prudente per la piena). Al contrario la piccola usa quelle della piena così come
-         * sono (prudente anche lì).
+         * Senza misure della piena: quelle della piccola per tanto (stima dalle anteprime coi tile
+         * veri, piena 3D 1,21-1,34 volte la piccola dopo la sezione 9.8; sul collegamento lento
+         * conta anche la parte fissa, quindi è una stima prudente per la piena). Al contrario la
+         * piccola usa quelle della piena così come sono (prudente anche lì).
          */
-        val fullOverSmall: Double = 1.5,
+        val fullOverSmall: Double = 1.3,
     )
 
     /** Un invio: inizio e durata. */
@@ -156,10 +163,10 @@ class NavLensPacer(private val config: Config = Config()) {
     val reduced: Boolean get() = reducedOf(compact)
 
     /**
-     * Fotogrammi leggeri (vista 2D anche con la 3D scelta) per la misura [compact]: collegamento
-     * lento, modalità ridotta o invii sopra [Config.lightEnterP50Ms]; via sotto
-     * [Config.lightExitP50Ms] senza ridotta. Con la stima ([estimated]) decide la stima di [p50]
-     * (la piena dopo un rettilineo misurato solo con la piccola).
+     * Fotogrammi leggeri (vista 2D anche con la 3D scelta) per la misura [compact]: invii dalla
+     * mediana [Config.lightEnterP50Ms] o [Config.reducedTimeouts] timeout di fila; via sotto
+     * [Config.lightExitP50Ms]. Con la stima ([estimated]) decide la stima di [p50] (la piena dopo
+     * un rettilineo misurato solo con la piccola).
      */
     val light: Boolean get() = lightOf(compact)
 
@@ -176,9 +183,10 @@ class NavLensPacer(private val config: Config = Config()) {
     /** Fotogrammi leggeri della misura [small] (vedi [light]). */
     fun lightOf(small: Boolean): Boolean {
         val s = samples(small)
-        if (!estimated(small)) return if (s.recent.isNotEmpty()) s.light else s.light || reducedOf(small)
-        val e = p50(small) ?: return s.light
-        return reducedOf(small) || e > config.lightEnterP50Ms || (s.light && e >= config.lightExitP50Ms)
+        val failing = timeoutsInRow >= config.reducedTimeouts
+        if (!estimated(small)) return if (s.recent.isNotEmpty()) s.light else s.light || failing
+        val e = p50(small) ?: return s.light || failing
+        return failing || e >= config.lightEnterP50Ms || (s.light && e >= config.lightExitP50Ms)
     }
 
     /**
@@ -229,11 +237,11 @@ class NavLensPacer(private val config: Config = Config()) {
             s.reduced && (p >= config.reducedExitP50Ms || timeoutsInRow > 0) -> true
             else -> false
         }
-        if (enough) {
-            if (s.reduced || p!! > config.lightEnterP50Ms) s.light = true
-            else if (p < config.lightExitP50Ms) s.light = false
-        } else if (s.reduced) {
+        if (timeoutsInRow >= config.reducedTimeouts) {
             s.light = true
+        } else if (enough) {
+            if (p!! >= config.lightEnterP50Ms) s.light = true
+            else if (p < config.lightExitP50Ms) s.light = false
         }
         return reducedOf(small) != wasReduced
     }
@@ -328,18 +336,14 @@ class NavLensPacer(private val config: Config = Config()) {
     /**
      * Il collegamento è cambiato (veloce = MEDIUM o HIGH, lento = LOW, null = non si sa): le misure
      * di prima non valgono più, il ritardo riparte da un valore per quel collegamento. Pausa,
-     * ultimo invio e modalità ridotta restano (escono con le misure nuove); col collegamento lento
-     * fotogrammi leggeri finché le misure non dicono che si può.
+     * ultimo invio, modalità ridotta e fotogrammi leggeri restano (escono con le misure nuove).
+     * Il collegamento lento da solo non porta più alla 2D (sezione 9.8: la 3D non pesa di più).
      */
     fun onLinkChanged(fast: Boolean?) {
         defaultLatencyMs = when (fast) {
             true -> config.fastLinkLatencyMs
             false -> config.slowLinkLatencyMs
             null -> config.unknownLatencyMs
-        }
-        if (fast == false) {
-            fullSamples.light = true
-            smallSamples.light = true
         }
         clearSamples()
     }
