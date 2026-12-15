@@ -57,4 +57,12 @@ interface NavPainter<I> {
      * bianche senza una sessione Map Tiles nuova. Il nero resta nero.
      */
     fun imageGain(gain: Float)
+
+    /**
+     * Risoluzione delle immagini disegnate da qui in avanti: 1 = piena, 2 = metà (l'immagine
+     * rimpicciolita e disegnata della stessa misura, cioè senza il dettaglio più fine). Vista 3D:
+     * il suolo lontano si sfoca PRIMA della prospettiva, che altrimenti lo campiona a puntini
+     * (strade sottili spezzate, rumore che il JPEG paga caro; sezione 9.8).
+     */
+    fun imageDetail(divisor: Int)
 }

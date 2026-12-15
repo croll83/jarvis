@@ -31,12 +31,15 @@ fun main(args: Array<String>) {
     var out = File("build/nav-samples")
     var real = false
     var cert = ""
+    var flat = false
     var i = 0
     while (i < args.size) {
         when (args[i]) {
             "--out" -> out = File(args[++i])
             "--real-tiles" -> real = true
             "--cert" -> cert = args[++i].replace(":", "").uppercase()
+            // Tutte le scene in 2D: confronto dei pesi con la 3D (sezione 9.8)
+            "--2d" -> flat = true
             else -> {
                 System.err.println("argomento sconosciuto: ${args[i]}")
                 exitProcess(2)
@@ -52,7 +55,8 @@ fun main(args: Array<String>) {
     val tiles: (TileKey) -> BufferedImage? = realSource ?: FakeTiles()
 
     val weights = StringBuilder("fotogramma\tJPEG85 KiB\tBase64 KiB\tJPEG85 x0,8 KiB\ttile mancanti\tdisegno ms\n")
-    for (scene in NavSampleScenes.all()) {
+    for (s in NavSampleScenes.all()) {
+        val scene = if (flat) s.copy(style = s.style.copy(view3d = false)) else s
         val composer = NavMapComposer(512, tiles, ROME)
         // Due passate: la prima scarica i tile (come il primo fotogramma sul telefono), la seconda si misura
         render(composer, scene)

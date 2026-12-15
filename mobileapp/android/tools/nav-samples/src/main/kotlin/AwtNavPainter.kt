@@ -47,7 +47,8 @@ class AwtNavPainter(private val image: BufferedImage) : NavPainter<BufferedImage
     private var clip: Shape? = null
     private val stack = ArrayDeque<Pair<DoubleArray, Shape?>>()
     private var gain = 1f
-    private val gained = HashMap<Pair<BufferedImage, Float>, BufferedImage>()
+    private var detail = 1
+    private val gained = HashMap<Triple<BufferedImage, Float, Int>, BufferedImage>()
 
     override val width: Int get() = image.width
     override val height: Int get() = image.height
@@ -99,6 +100,10 @@ class AwtNavPainter(private val image: BufferedImage) : NavPainter<BufferedImage
         this.gain = gain
     }
 
+    override fun imageDetail(divisor: Int) {
+        detail = divisor.coerceAtLeast(1)
+    }
+
     override fun imageClipped(image: BufferedImage, left: Float, top: Float, size: Float, xs: FloatArray, ys: FloatArray, count: Int) {
         if (count < 3) return
         save()
@@ -113,7 +118,7 @@ class AwtNavPainter(private val image: BufferedImage) : NavPainter<BufferedImage
     }
 
     override fun image(image: BufferedImage, left: Float, top: Float, size: Float) {
-        val src = if (gain == 1f) image else gained.getOrPut(image to gain) { applyGain(image, gain) }
+        val src = if (gain == 1f && detail == 1) image else gained.getOrPut(Triple(image, gain, detail)) { applyGain(downsample(image, detail), gain) }
         if (affine) {
             user()
             val t = AffineTransform()
@@ -352,7 +357,30 @@ class AwtNavPainter(private val image: BufferedImage) : NavPainter<BufferedImage
         return out
     }
 
+    /** Media su blocchi [d] x [d] (come la bitmap ridotta del telefono); 1 = com'è. */
+    private fun downsample(src: BufferedImage, d: Int): BufferedImage {
+        if (d <= 1) return src
+        val w = src.width / d
+        val h = src.height / d
+        val out = BufferedImage(w, h, BufferedImage.TYPE_INT_RGB)
+        for (y in 0 until h) for (x in 0 until w) {
+            var r = 0
+            var gg = 0
+            var b = 0
+            for (j in 0 until d) for (i in 0 until d) {
+                val c = src.getRGB(x * d + i, y * d + j)
+                r += (c shr 16) and 0xff
+                gg += (c shr 8) and 0xff
+                b += c and 0xff
+            }
+            val n = d * d
+            out.setRGB(x, y, ((r / n) shl 16) or ((gg / n) shl 8) or (b / n))
+        }
+        return out
+    }
+
     private fun applyGain(src: BufferedImage, gain: Float): BufferedImage {
+        if (gain == 1f) return src
         val out = BufferedImage(src.width, src.height, BufferedImage.TYPE_INT_RGB)
         for (y in 0 until src.height) for (x in 0 until src.width) {
             val c = src.getRGB(x, y)

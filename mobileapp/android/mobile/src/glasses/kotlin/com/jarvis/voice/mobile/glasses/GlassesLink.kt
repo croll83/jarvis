@@ -2372,9 +2372,9 @@ object GlassesLink {
             return
         }
         // Anticipo: ritardo stimato dell'invio più metà del periodo (sezione 9), vicino alla manovra
-        // solo il ritardo; strade dalle preferenze; vista 3D se scelta e se gli invii la reggono
-        // (col collegamento lento la 3D da 42-67 KiB supererebbe i 5 s del DAT: 2D finché le misure
-        // non dicono che si può); fotogramma ridotto solo in modalità ridotta
+        // solo il ritardo; strade dalle preferenze; vista 3D se scelta, 2D solo come ultima risorsa
+        // con gli invii al timeout (dalla sezione 9.8 la 3D non pesa più della 2D); fotogramma
+        // ridotto solo in modalità ridotta
         val near = (st as? NavState.Guiding)?.distanceToStepM?.let { it <= NAV_LEAD_NEAR_M } == true
         // Una sola scelta della vista per piccola e piena (review di `e1b17576`, punto 4): leggera se
         // lo è una delle due, così all'apertura della finestra non cambiano insieme misura e vista,
@@ -2382,7 +2382,7 @@ object GlassesLink {
         val view3d = navPrefs.view3d && !(navPacer.lightOf(false) || (navPrefs.smallBand && navPacer.lightOf(true)))
         if (navPrefs.view3d && navView3dShown != view3d) {
             NavLog.i(NAV_TAG, if (view3d) "vista 3D (invii p50 ${navPacer.p50() ?: "-"} ms, collegamento ${navLink ?: "?"})"
-            else "vista 2D al posto della 3D: invii lenti o collegamento lento (p50 ${navPacer.p50() ?: "-"} ms, collegamento ${navLink ?: "?"})")
+            else "vista 2D al posto della 3D: invii al limite del timeout (p50 ${navPacer.p50() ?: "-"} ms, collegamento ${navLink ?: "?"})")
         }
         navView3dShown = view3d
         val options = NavRenderOptions(

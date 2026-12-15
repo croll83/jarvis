@@ -122,7 +122,7 @@ class NavLensPacerTest {
 
     @Test fun linkChange_resetsSamplesOnly() {
         val p = NavLensPacer()
-        p.sends(4_000, 4_000, 4_000)
+        p.sends(4_600, 4_600, 4_600)
         assertTrue(p.reduced)
         assertTrue(p.light)
         p.onLinkChanged(true)
@@ -171,21 +171,32 @@ class NavLensPacerTest {
         assertEquals(500L, p.intervalMs())
     }
 
-    @Test fun light_onSlowLink_untilMeasuredFast() {
+    @Test fun light_notOnSlowLinkAlone_onlyAtTheTimeout() {
+        // Sezione 9.8: la 3D alleggerita pesa quanto la 2D o meno, il collegamento lento da solo
+        // non porta più alla 2D
         val p = NavLensPacer()
-        assertFalse(p.light)
         p.onLinkChanged(false)
-        assertTrue(p.light)
-        // P1 seconda sessione (0,5-0,6 s) anche se il collegamento si chiama LOW: si torna alla 3D
-        p.sends(510, 587, 567)
         assertFalse(p.light)
-        // 3D che rallenta oltre 1,2 s: di nuovo leggeri (isteresi fra 0,8 e 1,2 s)
-        p.sends(1_300, 1_300, 1_300, start = p.nextSendAt())
-        assertTrue(p.light)
-        p.sends(1_000, 1_000, 1_000, 1_000, 1_000, start = p.nextSendAt())
-        assertTrue(p.light)
-        p.sends(700, 700, 700, 700, 700, start = p.nextSendAt())
+        // P1 prima sessione (4,0-4,9 s): ridotta, ma sempre 3D
+        p.sends(4_059, 4_311, 4_709)
+        assertTrue(p.reduced)
         assertFalse(p.light)
+        // Invii al timeout: 2D come ultima risorsa
+        p.sends(4_600, 4_800, 4_700, start = p.nextSendAt())
+        assertTrue(p.light)
+        // Isteresi fra 3 e 4,5 s; sotto 3 s di nuovo 3D
+        p.sends(3_500, 3_500, 3_500, 3_500, 3_500, start = p.nextSendAt())
+        assertTrue(p.light)
+        p.sends(2_000, 2_000, 2_000, 2_000, 2_000, start = p.nextSendAt())
+        assertFalse(p.light)
+    }
+
+    @Test fun light_twoTimeoutsInRow_evenWithoutMedian() {
+        val p = NavLensPacer()
+        p.onSend(t0, 5_000, ok = false)
+        assertFalse(p.light)
+        p.onSend(t0 + 10_000, 5_000, ok = false)
+        assertTrue(p.light)
     }
 
     @Test fun stripText_usesItsOwnInterval() {
@@ -217,8 +228,8 @@ class NavLensPacerTest {
         p.compact = false
         val full = p.intervalMs()
         assertEquals((2_450 * 1.25).toLong(), small)
-        // Le misure della piena sono più vecchie di quelle della piccola: vale la stima (2,45 s per 1,5)
-        assertEquals((3_675 * 1.25).toLong(), full)
+        // Le misure della piena sono più vecchie di quelle della piccola: vale la stima (2,45 s per 1,3)
+        assertEquals((3_185 * 1.25).toLong(), full)
         assertTrue(small < full)
         assertTrue(end > t0)
     }
@@ -233,37 +244,37 @@ class NavLensPacerTest {
     }
 
     @Test fun full_withoutSamples_usesSmallMedianScaled() {
-        // Dopo un lungo rettilineo misurato solo con la piccola: la piena stimata 1,5 volte più lenta
+        // Dopo un lungo rettilineo misurato solo con la piccola: la piena stimata 1,3 volte più lenta
         val p = NavLensPacer()
         p.compact = true
-        p.sends(600, 600, 600)
+        p.sends(700, 700, 700)
         p.compact = false
-        assertEquals(900L, p.p50())
-        assertEquals(900L, p.latencyMs())
-        assertEquals(1_125L, p.intervalMs())
+        assertEquals(910L, p.p50())
+        assertEquals(910L, p.latencyMs())
+        assertEquals(1_137L, p.intervalMs())
     }
 
-    @Test fun light_perSize_smallStays3dWhileFullIs2d() {
-        // Mediana della piena oltre 1,2 s: piena in 2D; la piccola sotto 0,8 s resta in 3D
+    @Test fun light_perSize_followsTheFreshestMeasure() {
+        // Piena al timeout: 2D; la piccola senza misure sue segue la stima della piena (prudente)
         val p = NavLensPacer()
         p.compact = false
-        var end = p.sends(1_400, 1_400, 1_400)
+        var end = p.sends(4_600, 4_600, 4_600)
         assertTrue(p.light)
         p.compact = true
-        // Prima di misurarla vale la stima della piena: prudente, leggera
         assertTrue(p.light)
+        // Piccola misurata a 0,7 s: 3D; la piena, con misure più vecchie, segue la stima (0,91 s)
         end = p.sends(700, 700, 700, start = end)
         assertFalse(p.light)
         p.compact = false
-        assertTrue(p.light)
+        assertFalse(p.light)
         assertTrue(end > t0)
     }
 
     @Test fun full_withoutSamples_lightFromSmallEstimate() {
-        // Piccola a 0,9 s: la piena stimata 1,35 s, sopra 1,2 s, quindi leggera finché non si misura
+        // Piccola a 3,6 s: la piena stimata 4,68 s, al timeout, quindi leggera finché non si misura
         val p = NavLensPacer()
         p.compact = true
-        p.sends(900, 900, 900)
+        p.sends(3_600, 3_600, 3_600)
         assertFalse(p.light)
         p.compact = false
         assertTrue(p.light)
@@ -277,11 +288,11 @@ class NavLensPacerTest {
         // La piccola senza misure sue: stima dalla piena così com'è (prudente), ridotta anche lei
         p.compact = true
         assertTrue(p.reduced)
-        // Misurata veloce: piccola non ridotta; la piena, con misure più vecchie, segue la stima (0,6 s per 1,5)
+        // Misurata veloce: piccola non ridotta; la piena, con misure più vecchie, segue la stima (0,6 s per 1,3)
         end = p.sends(600, 600, 600, start = end)
         assertFalse(p.reduced)
         assertFalse(p.reducedOf(false))
-        assertEquals(900L, p.p50(false))
+        assertEquals(780L, p.p50(false))
         // Due timeout di fila: il collegamento è in crisi, ridotte tutte e due
         p.onSend(end + 20_000, 5_000, ok = false, small = true)
         p.onSend(end + 28_000, 5_000, ok = false, small = true)
@@ -302,18 +313,19 @@ class NavLensPacerTest {
         assertFalse(p.light)
         assertFalse(p.reduced)
         p.compact = true
-        end = p.sends(2_400, 2_500, 2_600, 2_500, 2_500, start = end)
+        end = p.sends(3_500, 3_600, 3_700, 3_600, 3_600, start = end)
         p.compact = false
-        assertEquals(3_750L, p.p50())
+        assertEquals(4_680L, p.p50())
         assertTrue(p.light)
         assertTrue(p.reduced)
         assertEquals(3_000L, p.latencyMs())
-        assertEquals((3_750 * 1.25).toLong(), p.intervalMs())
+        assertEquals((4_680 * 1.25).toLong(), p.intervalMs())
         // Primo invio pieno veloce: una misura sola non basta, resta la stima
         p.onSend(end + 10_000, 700, ok = true, small = false)
         assertTrue(p.light)
-        assertEquals(3_750L, p.p50())
-        // Tre misure fresche: decide la piena (le vecchie da 0,6 s non contano più)
+        assertEquals(4_680L, p.p50())
+        // Tre misure fresche: decide la piena (le vecchie da 0,6 s non contano più); 3 s è dentro
+        // l'isteresi, resta 2D
         p.onSend(end + 12_000, 3_000, ok = true, small = false)
         p.onSend(end + 16_000, 3_000, ok = true, small = false)
         assertEquals(3_000L, p.p50())
@@ -321,31 +333,31 @@ class NavLensPacerTest {
     }
 
     @Test fun full_secondFrame_staysLightWhileEstimated() {
-        // Piccola a 0,9-1,1 s: piena stimata 1,35-1,65 s, quindi 2D; il secondo fotogramma pieno non torna 3D
+        // Piccola a 3,5-3,7 s: piena stimata 4,68 s, quindi 2D; il secondo fotogramma pieno non torna 3D
         val p = NavLensPacer()
         p.compact = true
-        val end = p.sends(900, 1_000, 1_100)
+        val end = p.sends(3_500, 3_600, 3_700)
         p.compact = false
         assertTrue(p.light)
-        p.onSend(end + 2_000, 1_000, ok = true, small = false)
+        p.onSend(end + 2_000, 3_500, ok = true, small = false)
         assertTrue(p.light)
-        p.onSend(end + 4_000, 1_000, ok = true, small = false)
+        p.onSend(end + 6_000, 3_500, ok = true, small = false)
         assertTrue(p.light)
-        // Terza misura sua: 1,0 s, fra le due soglie, resta leggera (isteresi dalla stima)
-        p.onSend(end + 6_000, 1_000, ok = true, small = false)
+        // Terza misura sua: 3,5 s, fra le due soglie, resta leggera (isteresi dalla stima)
+        p.onSend(end + 10_000, 3_500, ok = true, small = false)
         assertTrue(p.light)
-        assertFalse(p.reduced)
+        assertTrue(p.reduced)
     }
 
     @Test fun full_reducedFromEstimate_beforeOwnSamples() {
-        // Piccola a 1,2 s: piena stimata 1,8 s, sopra 1,5 s: ridotta subito, non dopo tre invii suoi
+        // Piccola a 1,4 s: piena stimata 1,82 s, sopra 1,5 s: ridotta subito, non dopo tre invii suoi
         val p = NavLensPacer()
         p.compact = true
-        p.sends(1_200, 1_200, 1_200)
+        p.sends(1_400, 1_400, 1_400)
         assertFalse(p.reduced)
         p.compact = false
         assertTrue(p.reduced)
-        assertEquals(2_250L, p.intervalMs())
+        assertEquals(2_275L, p.intervalMs())
     }
 
     @Test fun onSend_countsForTheSizeSent_notTheCurrentOne() {
@@ -371,11 +383,17 @@ class NavLensPacerTest {
         assertFalse(p.reducedOf(false))
     }
 
-    @Test fun linkSlow_bothSizesLight() {
+    @Test fun linkSlow_bothSizesStay3d_untilTimeouts() {
         val p = NavLensPacer()
         p.onLinkChanged(false)
-        assertTrue(p.light)
+        assertFalse(p.light)
         p.compact = true
+        assertFalse(p.light)
+        // Due timeout di fila: il collegamento è in crisi, leggere tutte e due
+        p.onSend(t0, 5_000, ok = false)
+        p.onSend(t0 + 10_000, 5_000, ok = false)
+        assertTrue(p.light)
+        p.compact = false
         assertTrue(p.light)
     }
 }
