@@ -9,7 +9,8 @@ import com.jarvis.voice.glasses.LensNavMode
  * `glasses_data_extraction_rules.xml`. Mai nel repo, mai nei log.
  *
  * FISSATE: [lensMode] (la legge la lente) e [bluetoothAudio] (la legge il motore). Dalla 0.7.1 anche
- * vista 3D, guadagno delle strade, collegamento veloce e fotogramma ridotto (sezione 9). Il resto
+ * vista 3D, guadagno delle strade, collegamento veloce e fotogramma ridotto (sezione 9), dal 15/12
+ * la mappa piccola nei tratti dritti. Il resto
  * (preferiti, voce durante le chiamate, ...) lo aggiunge il proprietario di questo file.
  */
 class NavPrefs(context: Context) {
@@ -89,6 +90,15 @@ class NavPrefs(context: Context) {
         get() = prefs.getBoolean(KEY_REDUCED_FRAME, true)
         set(v) = prefs.edit().putBoolean(KEY_REDUCED_FRAME, v).apply()
 
+    /**
+     * "Mappa piccola nei tratti dritti" (decisione di Marco del 15/12, come la mappa nativa di
+     * Meta): 600x300 lontano dalle manovre, piena vicino alla svolta ([NavBandPolicy]). Accesa di
+     * default; spenta = sempre la mappa piena.
+     */
+    var smallBand: Boolean
+        get() = prefs.getBoolean(KEY_SMALL_BAND, true)
+        set(v) = prefs.edit().putBoolean(KEY_SMALL_BAND, v).apply()
+
     /** Ultimo modo scelto nella schermata Navigazione. */
     var travelMode: NavTravelMode
         get() = prefs.getString(KEY_TRAVEL_MODE, null)
@@ -133,5 +143,6 @@ class NavPrefs(context: Context) {
         private const val KEY_ROAD_GAIN = "road_gain"
         private const val KEY_LINK_BOOST = "link_boost"
         private const val KEY_REDUCED_FRAME = "reduced_frame"
+        private const val KEY_SMALL_BAND = "small_band"
     }
 }

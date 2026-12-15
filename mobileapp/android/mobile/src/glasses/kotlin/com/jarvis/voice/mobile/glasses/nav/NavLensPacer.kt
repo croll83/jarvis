@@ -28,6 +28,15 @@ package com.jarvis.voice.mobile.glasses.nav
  *    [Config.recreateAfterMs], al più [Config.recreateMax] volte e non più spesso di
  *    [Config.recreateCooldownMs].
  *
+ * Mappa piccola e piena (decisione del 15/12, [NavBandPolicy]): misure separate per le due misure
+ * del fotogramma ([compact], 28-30 KiB contro 42-67 della piena in 3D), così col collegamento
+ * lento la mappa piccola dei tratti dritti può andare più spesso (e restare in 3D) senza che la
+ * piena, vicino alla manovra, parta col ritmo sbagliato. Per ogni misura: mediana, ritardo,
+ * modalità ridotta e fotogrammi leggeri; senza invii di quella misura si usano quelli dell'altra
+ * (la piena più lenta della piccola di [Config.fullOverSmall]). In comune: ultimo invio, pausa
+ * dopo un timeout, timeout di fila (sono del collegamento e della coda del DAT, non del
+ * fotogramma) e la ricreazione della sessione.
+ *
  * Un cambio di collegamento azzera solo le misure: pausa dopo un timeout, ultimo invio, modalità
  * ridotta e fotogrammi leggeri restano finché le misure nuove non dicono altro (un collegamento che
  * salta avanti e indietro non fa partire un fotogramma dietro un timeout né cambia ogni volta la
@@ -65,12 +74,32 @@ class NavLensPacer(private val config: Config = Config()) {
         val lightExitP50Ms: Long = 800,
         /** Misure minime per decidere ridotta o ricreazione. */
         val minSamples: Int = 3,
+        /**
+         * Senza misure della piena: quelle della piccola per tanto (stima dalle anteprime, 42-44
+         * contro 28-30 KiB in 3D; sul collegamento lento conta anche la parte fissa, quindi è una
+         * stima prudente per la piena). Al contrario la piccola usa quelle della piena così come
+         * sono (prudente anche lì).
+         */
+        val fullOverSmall: Double = 1.5,
     )
 
-    /** Ultimi invii (riusciti e timeout, con la loro durata) per la cadenza. */
-    private val recent = ArrayDeque<Long>()
-    /** Ultimi invii riusciti, per il ritardo. */
-    private val recentOk = ArrayDeque<Long>()
+    /** Misure di una delle due misure del fotogramma. */
+    private class Samples {
+        /** Ultimi invii (riusciti e timeout, con la loro durata) per la cadenza. */
+        val recent = ArrayDeque<Long>()
+        /** Ultimi invii riusciti, per il ritardo. */
+        val recentOk = ArrayDeque<Long>()
+        var reduced = false
+        var light = false
+
+        fun clear() {
+            recent.clear()
+            recentOk.clear()
+        }
+    }
+
+    private val fullSamples = Samples()
+    private val smallSamples = Samples()
     private var lastStartMs: Long? = null
     private var lastEndMs = 0L
     private var lastDurationMs = 0L
@@ -84,16 +113,35 @@ class NavLensPacer(private val config: Config = Config()) {
     var recreations = 0
         private set
 
-    /** Modalità ridotta in corso. */
-    var reduced = false
-        private set
+    /**
+     * Misura dei prossimi fotogrammi: true = mappa piccola ([NavFrameMode.BAND]). La aggiorna il
+     * pilota a ogni giro; cadenza, ritardo, ridotta e fotogrammi leggeri rispondono per questa.
+     */
+    var compact = false
+
+    private fun samples(small: Boolean) = if (small) smallSamples else fullSamples
 
     /**
-     * Fotogrammi leggeri (vista 2D anche con la 3D scelta): collegamento lento, modalità ridotta o
-     * invii sopra [Config.lightEnterP50Ms]; via sotto [Config.lightExitP50Ms] senza ridotta.
+     * Modalità ridotta in corso per la misura [compact]. Con poche misure sue valgono anche i
+     * timeout di fila (sono del collegamento, non del fotogramma).
      */
-    var light = false
-        private set
+    val reduced: Boolean get() {
+        val s = samples(compact)
+        return s.reduced || (s.recent.size < config.minSamples && timeoutsInRow >= config.reducedTimeouts)
+    }
+
+    /**
+     * Fotogrammi leggeri (vista 2D anche con la 3D scelta) per la misura [compact]: collegamento
+     * lento, modalità ridotta o invii sopra [Config.lightEnterP50Ms]; via sotto
+     * [Config.lightExitP50Ms] senza ridotta. Senza misure sue decide anche la stima di [p50] (la
+     * piena dopo un rettilineo misurato solo con la piccola).
+     */
+    val light: Boolean get() {
+        val s = samples(compact)
+        if (s.recent.isNotEmpty()) return s.light
+        val estimate = p50(compact)
+        return s.light || reduced || (estimate != null && estimate > config.lightEnterP50Ms)
+    }
 
     /**
      * Due fotogrammi al secondo permessi (finestra di manovra, arrivo, calcolo): fuori resta uno al
@@ -106,47 +154,68 @@ class NavLensPacer(private val config: Config = Config()) {
     val timeouts: Int get() = timeoutsInRow
 
     /**
-     * Fine di un invio di un fotogramma di navigazione partito a [startMs], durato [durationMs].
-     * true = la modalità ridotta è cambiata (per il log).
+     * Fine di un invio di un fotogramma di navigazione partito a [startMs], durato [durationMs];
+     * [small] = era la mappa piccola (predefinito: la misura [compact] di adesso). true = la
+     * modalità ridotta di quella misura è cambiata (per il log).
      */
-    fun onSend(startMs: Long, durationMs: Long, ok: Boolean): Boolean {
+    fun onSend(startMs: Long, durationMs: Long, ok: Boolean, small: Boolean = compact): Boolean {
         val d = durationMs.coerceAtLeast(0)
+        val s = samples(small)
         lastStartMs = startMs
         lastEndMs = startMs + d
         lastDurationMs = d
         val timeout = !ok && d >= config.timeoutMs
-        if (ok || timeout) push(recent, d)
+        if (ok || timeout) push(s.recent, d)
         if (ok) {
-            push(recentOk, d)
+            push(s.recentOk, d)
             timeoutsInRow = 0
         } else if (timeout) {
             timeoutsInRow++
             pauseUntil = lastEndMs + config.pauseAfterTimeoutMs
         }
-        val p = p50()
-        slowSince = if (p != null && recent.size >= config.minSamples && p >= config.recreateP50Ms) slowSince ?: startMs else null
-        val wasReduced = reduced
-        reduced = when {
+        val p = median(s.recent)
+        val enough = p != null && s.recent.size >= config.minSamples
+        slowSince = if (enough && p!! >= config.recreateP50Ms) slowSince ?: startMs else null
+        val wasReduced = s.reduced
+        s.reduced = when {
             timeoutsInRow >= config.reducedTimeouts -> true
-            p == null || recent.size < config.minSamples -> reduced
-            p > config.reducedP50Ms -> true
-            reduced && (p >= config.reducedExitP50Ms || timeoutsInRow > 0) -> true
+            !enough -> s.reduced
+            p!! > config.reducedP50Ms -> true
+            s.reduced && (p >= config.reducedExitP50Ms || timeoutsInRow > 0) -> true
             else -> false
         }
-        if (p != null && recent.size >= config.minSamples) {
-            if (reduced || p > config.lightEnterP50Ms) light = true
-            else if (p < config.lightExitP50Ms) light = false
-        } else if (reduced) {
-            light = true
+        if (enough) {
+            if (s.reduced || p!! > config.lightEnterP50Ms) s.light = true
+            else if (p < config.lightExitP50Ms) s.light = false
+        } else if (s.reduced) {
+            s.light = true
         }
-        return reduced != wasReduced
+        return s.reduced != wasReduced
     }
 
-    /** Mediana degli ultimi invii (timeout compresi), null senza misure. */
-    fun p50(): Long? = median(recent)
+    /**
+     * Mediana degli ultimi invii (timeout compresi) della misura [compact]; senza, quella
+     * dell'altra misura (la piccola per la piena moltiplicata per [Config.fullOverSmall]); null
+     * senza nessuna misura.
+     */
+    fun p50(): Long? = p50(compact)
+
+    /** Come [p50] per la misura [small]. */
+    fun p50(small: Boolean): Long? {
+        median(samples(small).recent)?.let { return it }
+        val other = median(samples(!small).recent) ?: return null
+        return if (small) other else (other * config.fullOverSmall).toLong()
+    }
+
+    /** Modalità ridotta della misura [small] (per il log del cambio). */
+    fun reducedOf(small: Boolean): Boolean = samples(small).reduced
+
+    /** Invii misurati della misura [small] (senza quelli dell'altra). */
+    fun samplesOf(small: Boolean): Int = samples(small).recent.size
 
     /** Periodo fra due fotogrammi, contato dall'inizio dell'invio. */
     fun intervalMs(): Long {
+        val reduced = this.reduced
         val p = p50() ?: return if (reduced) config.slowIntervalMs else config.okIntervalMs
         val target = when {
             reduced -> config.slowIntervalMs
@@ -173,8 +242,15 @@ class NavLensPacer(private val config: Config = Config()) {
         return maxOf(start + intervalMs, lastEndMs + minGapMs(), pauseUntil)
     }
 
-    /** Ritardo stimato fra l'inizio dell'invio e il fotogramma sulla lente. */
-    fun latencyMs(): Long = (median(recentOk) ?: defaultLatencyMs).coerceIn(0, config.leadMaxMs)
+    /**
+     * Ritardo stimato fra l'inizio dell'invio e il fotogramma sulla lente, per la misura
+     * [compact] (senza misure sue, quelle dell'altra come in [p50]).
+     */
+    fun latencyMs(): Long {
+        val own = median(samples(compact).recentOk)
+        val other = median(samples(!compact).recentOk)?.let { if (compact) it else (it * config.fullOverSmall).toLong() }
+        return (own ?: other ?: defaultLatencyMs).coerceIn(0, config.leadMaxMs)
+    }
 
     /**
      * Quanto avanti disegnare: ritardo più metà del periodo, così il fotogramma è giusto a metà del
@@ -203,7 +279,8 @@ class NavLensPacer(private val config: Config = Config()) {
         recreations++
         clearSamples()
         clearTiming()
-        reduced = false
+        fullSamples.reduced = false
+        smallSamples.reduced = false
     }
 
     /**
@@ -218,7 +295,10 @@ class NavLensPacer(private val config: Config = Config()) {
             false -> config.slowLinkLatencyMs
             null -> config.unknownLatencyMs
         }
-        if (fast == false) light = true
+        if (fast == false) {
+            fullSamples.light = true
+            smallSamples.light = true
+        }
         clearSamples()
     }
 
@@ -226,9 +306,12 @@ class NavLensPacer(private val config: Config = Config()) {
     fun reset() {
         clearSamples()
         clearTiming()
-        reduced = false
-        light = false
+        for (s in listOf(fullSamples, smallSamples)) {
+            s.reduced = false
+            s.light = false
+        }
         fastAllowed = true
+        compact = false
         lastRecreateAt = null
         recreations = 0
         defaultLatencyMs = config.unknownLatencyMs
@@ -236,8 +319,8 @@ class NavLensPacer(private val config: Config = Config()) {
 
     /** Solo le misure (cadenza, ritardo, timeout di fila, lentezza). */
     private fun clearSamples() {
-        recent.clear()
-        recentOk.clear()
+        fullSamples.clear()
+        smallSamples.clear()
         timeoutsInRow = 0
         slowSince = null
     }

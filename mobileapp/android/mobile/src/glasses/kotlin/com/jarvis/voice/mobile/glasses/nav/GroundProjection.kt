@@ -94,11 +94,27 @@ class GroundProjection(
         const val FADE_END = 0.45f
         private const val EPS = 1e-6
 
+        /**
+         * Mappa piccola dei tratti dritti (NavFrameMode.BAND, striscia di circa 114 px): stessa
+         * compressione, posizione un po' più in alto (la freccia resta tutta sopra la riga in
+         * basso), orizzonte sopra la striscia (nascosto dalla banda in alto: niente cielo nero
+         * sprecato, il suolo arriva fino in cima, circa 2,5 d0 avanti) e sfumatura più corta.
+         */
+        const val BAND_HORIZON = -0.30f
+        const val BAND_ANCHOR = 0.76f
+        const val BAND_FADE_END = 0.24f
+
         /** Proiezione per l'area della mappa [top]..[bottom], larga [width]. */
-        fun forMap(top: Float, bottom: Float, width: Float): GroundProjection {
+        fun forMap(top: Float, bottom: Float, width: Float): GroundProjection = forArea(top, bottom, width, HORIZON, ANCHOR)
+
+        /** Proiezione per la striscia della mappa piccola [top]..[bottom] ([BAND_HORIZON], [BAND_ANCHOR]). */
+        fun forBand(top: Float, bottom: Float, width: Float): GroundProjection =
+            forArea(top, bottom, width, BAND_HORIZON, BAND_ANCHOR)
+
+        private fun forArea(top: Float, bottom: Float, width: Float, horizon: Float, anchor: Float): GroundProjection {
             val h = bottom - top
-            val hy = top + HORIZON * h
-            val ay = top + ANCHOR * h
+            val hy = top + horizon * h
+            val ay = top + anchor * h
             return GroundProjection(width / 2f, ay, hy, (ay - hy) / COMPRESSION)
         }
     }

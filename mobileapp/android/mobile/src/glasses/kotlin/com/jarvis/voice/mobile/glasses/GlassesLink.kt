@@ -43,6 +43,7 @@ import com.jarvis.voice.glasses.Registration
 import com.jarvis.voice.glasses.SelectClassifier
 import com.jarvis.voice.mobile.core.JarvisRuntime
 import com.jarvis.voice.mobile.glasses.nav.Nav
+import com.jarvis.voice.mobile.glasses.nav.NavBandPolicy
 import com.jarvis.voice.mobile.glasses.nav.NavEngine
 import com.jarvis.voice.mobile.glasses.nav.NavFix
 import com.jarvis.voice.mobile.glasses.nav.NavFrame
@@ -402,7 +403,7 @@ object GlassesLink {
     private const val NAV_LINK_WAIT_MS = 3_000L
     /** Il fotogramma si disegna poco prima che possa partire (anticipo coerente con l'invio). */
     private const val NAV_RENDER_AHEAD_MS = 150L
-    /** Fotogramma ridotto in modalità ridotta: 0,8 = 480x416 per la mappa col tasto. */
+    /** Fotogramma ridotto in modalità ridotta: 0,8 = 480x416 per la mappa col tasto, 480x240 per la piccola. */
     private const val NAV_REDUCED_SCALE = 0.8f
 
     private val arbiter = LayeredLensArbiter()
@@ -417,6 +418,10 @@ object GlassesLink {
      * della 0.7.1, punto 5).
      */
     private val navStripPacer = NavLensPacer()
+    /** Mappa piccola nei tratti dritti, piena vicino alla manovra (decisione di Marco del 15/12). */
+    private val navBand = NavBandPolicy()
+    /** Misura della mappa dell'ultimo giro: true = piccola ([NavFrameMode.BAND]). */
+    @Volatile private var navCompact = false
     /** Nuova richiesta del collegamento veloce non prima di qui (revocato o non disponibile). */
     private var navLinkRetryAt = 0L
     /** Vista effettiva dell'ultimo disegno (3D scelta ma leggera = 2D), per il log dei cambi. */
@@ -2157,6 +2162,7 @@ object GlassesLink {
         // Due fotogrammi al secondo solo dove servono (finestra di manovra, peek, arrivo, calcolo):
         // fuori uno al secondo anche col collegamento veloce, per la batteria degli occhiali
         navPacer.fastAllowed = navState !is NavState.Guiding || lastDecision?.maneuverWindow == true || now < navPeekUntil
+        navSizeTick(now)
         navArrivalTick(now, wanted)
         if (wanted) {
             renderNavFrames(now, s)
@@ -2240,6 +2246,22 @@ object GlassesLink {
     }
 
     /**
+     * Misura della mappa piena (decisione di Marco del 15/12, [NavBandPolicy]): piccola nei tratti
+     * dritti, piena appena si apre la finestra di manovra (ultima decisione dell'arbitro), di nuovo
+     * piccola qualche secondo dopo la manovra. Calcolo, errore e arrivo sempre pieni. Il ritmo
+     * risponde per la misura scelta (misure separate in [NavLensPacer]).
+     */
+    private fun navSizeTick(now: Long) {
+        val compact = navBand.update(now, navPrefs.smallBand, navState is NavState.Guiding, lastDecision?.maneuverWindow == true)
+        if (compact != navCompact) {
+            navCompact = compact
+            NavLog.i(NAV_TAG, if (compact) "mappa piccola (tratto dritto, p50 ${navPacer.p50(true) ?: "-"} ms)"
+            else "mappa piena (${if (navState is NavState.Guiding) "manovra vicina" else "fuori dalla guida"}, p50 ${navPacer.p50(false) ?: "-"} ms)")
+        }
+        navPacer.compact = compact
+    }
+
+    /**
      * Arrivo (punto 8 della review della 0.7.1): con la lente da riaprire il motore tiene "Sei
      * arrivato" un po' più a lungo a ogni giro, e dalla prima comparsa sulla lente ancora
      * [NavGuidance.ARRIVED_HOLD_MS] (al più [NavGuidance.ARRIVED_MAX_HOLD_MS] dall'arrivo). Senza
@@ -2276,6 +2298,8 @@ object GlassesLink {
         navSendStats.reset()
         navPacer.reset()
         navStripPacer.reset()
+        navBand.reset()
+        navCompact = false
         navLinkRetryAt = 0L
         navView3dShown = null
         navArrivalShown = false
@@ -2350,8 +2374,13 @@ object GlassesLink {
             style = NavMapStyle(view3d = view3d, roadGain = navPrefs.roadGain),
             scale = if (navPacer.reduced && navPrefs.reducedFrame) NAV_REDUCED_SCALE else 1f,
         )
-        // Con il tasto "Nascondi" sotto la mappa il fotogramma è alto 520: immagine più tasto nei 600 px
-        val full = if (navLensButton) NavFrameMode.FULL_BUTTON else NavFrameMode.FULL
+        // Mappa piccola nei tratti dritti (600x300, col tasto sotto se c'è); con il tasto "Nascondi"
+        // sotto la mappa piena il fotogramma è alto 520: immagine più tasto nei 600 px
+        val full = when {
+            navCompact -> NavFrameMode.BAND
+            navLensButton -> NavFrameMode.FULL_BUTTON
+            else -> NavFrameMode.FULL
+        }
         renderMode(r, st, fix, full, now, options)?.let { (card, info) -> navFull = card; navFullInfo = info }
         if (stripOn) {
             renderMode(r, st, fix, NavFrameMode.STRIP, now, options.copy(scale = 1f, leadMs = navStripPacer.leadMs(near)))?.let { (card, info) -> navStrip = card; navStripInfo = info }
@@ -2377,7 +2406,7 @@ object GlassesLink {
         } ?: return null
         val isFull = mode != NavFrameMode.STRIP
         val current = if (isFull) navFull else navStrip
-        // Cambio fra FULL e FULL_BUTTON (tasto acceso o spento) o di scala: il fotogramma nuovo va adottato
+        // Cambio fra FULL, FULL_BUTTON e BAND (tasto, mappa piccola) o di scala: il fotogramma nuovo va adottato
         val prev = if (isFull) navFullInfo else navStripInfo
         val sameMode = prev?.mode == mode && prev.scale == frame.info.scale
         if (current != null && sameMode && !navFrames.shouldAdopt(frame.info, now)) return null
@@ -2534,7 +2563,7 @@ object GlassesLink {
             null
         } ?: return
         val info = if (card.kind == LensCard.Kind.NAV) navFullInfo else navStripInfo
-        val detail = "${if (card.kind == LensCard.Kind.NAV) "mappa piena" else "banda della live"}, " +
+        val detail = "${if (card.kind != LensCard.Kind.NAV) "banda della live" else if (navSmallCard(card)) "mappa piccola" else "mappa piena"}, " +
             "fotogramma ${card.navSeq}" + (info?.takeIf { it.seq == card.navSeq }?.let {
                 ", disegno ${it.drawMs} ms, tile mancanti ${it.tilesMissing}"
             } ?: "") + ", livello ${lastDecision?.layer ?: "?"}"
@@ -2543,6 +2572,13 @@ object GlassesLink {
 
     private fun pacerFor(card: LensCard): NavLensPacer =
         if (card.kind == LensCard.Kind.NAV_STRIP) navStripPacer else navPacer
+
+    /**
+     * La card è la mappa piccola? Dalla misura della bitmap (la card non porta il modo): per le
+     * misure del ritmo, che sono separate fra piccola e piena.
+     */
+    private fun navSmallCard(card: LensCard): Boolean =
+        card.kind == LensCard.Kind.NAV && card.navFrame?.let { NavFrameMode.isBandSize(it.width, it.height) } == true
 
     /**
      * Primo istante per mandare [card] dopo [shown]: la mappa al ritmo misurato, la banda della
@@ -2609,21 +2645,23 @@ object GlassesLink {
     private fun onNavSendFailed(card: LensCard, sendAt: Long, ms: Long, error: String?) {
         NavMetrics.recordLensSend(ms, false)
         val pacer = pacerFor(card)
-        val changed = pacer.onSend(sendAt, ms, ok = false)
-        NavLog.i(NAV_TAG, "invio fallito (${if (card.kind == LensCard.Kind.NAV) "mappa" else "banda"}): ${error ?: "?"}, $ms ms, " +
+        val small = navSmallCard(card)
+        val changed = pacer.onSend(sendAt, ms, ok = false, small = small)
+        NavLog.i(NAV_TAG, "invio fallito (${if (card.kind != LensCard.Kind.NAV) "banda" else if (small) "mappa piccola" else "mappa"}): ${error ?: "?"}, $ms ms, " +
             "fotogramma ${card.navSeq}, ultimo jpeg85 ${navLastJpegKiB?.let { "$it KiB" } ?: "-"}, collegamento ${navLink ?: "?"}, " +
             "timeout di fila ${pacer.timeouts}")
-        if (changed && pacer === navPacer) logReduced()
+        if (changed && pacer === navPacer) logReduced(small)
     }
 
-    private fun logReduced() {
-        NavLog.i(NAV_TAG, if (navPacer.reduced) "modalità ridotta: invii lenti (p50 ${navPacer.p50()} ms), fotogramma ridotto e cadenza lenta"
-        else "modalità ridotta finita (p50 ${navPacer.p50()} ms)")
+    private fun logReduced(small: Boolean) {
+        val what = if (small) "mappa piccola" else "mappa piena"
+        NavLog.i(NAV_TAG, if (navPacer.reducedOf(small)) "modalità ridotta ($what): invii lenti (p50 ${navPacer.p50(small)} ms), fotogramma ridotto e cadenza lenta"
+        else "modalità ridotta finita ($what, p50 ${navPacer.p50(small)} ms)")
     }
 
     /** Pezzo della riga `stato` sulla lente: collegamento, cadenza, ritardo stimato, ridotta. */
     private fun navLensStatus(): String =
-        "link=${navLink ?: "-"}${if (GlassesLinkBoost.active) "+" else ""} cad=${navPacer.intervalMs()}ms " +
+        "link=${navLink ?: "-"}${if (GlassesLinkBoost.active) "+" else ""} mappa=${if (navCompact) "piccola" else "piena"} cad=${navPacer.intervalMs()}ms " +
             "rit=${navPacer.latencyMs()}ms rid=${if (navPacer.reduced) 1 else 0}" +
             (if (navPacer.recreations > 0) " ricreata=${navPacer.recreations}" else "")
 
@@ -2635,7 +2673,8 @@ object GlassesLink {
      */
     private fun onNavSent(card: LensCard, sendAt: Long, sendMs: Long, now: Long) {
         val pacer = pacerFor(card)
-        if (pacer.onSend(sendAt, sendMs, ok = true) && pacer === navPacer) logReduced()
+        val small = navSmallCard(card)
+        if (pacer.onSend(sendAt, sendMs, ok = true, small = small) && pacer === navPacer) logReduced(small)
         // "Sei arrivato" sulla lente: 8 s da adesso (punto 8)
         if (navState is NavState.Arrived && !navArrivalShown) {
             navArrivalShown = true
