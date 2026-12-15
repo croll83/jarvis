@@ -61,6 +61,9 @@ class NavVoiceTest {
         }
         override fun engineState() = state
         override fun navId() = id
+        /** Lettura insieme di stato e numero (null = quella di default). */
+        var snapshot: (() -> Pair<NavState, Long>)? = null
+        override fun engineSnapshot() = snapshot?.invoke() ?: (state to id)
         override fun startEngine(destination: NavDestination, mode: NavTravelMode) {
             starts += destination to mode
             onStart(destination, mode)
@@ -320,10 +323,75 @@ class NavVoiceTest {
         assertEquals(0, env.stops)
         assertNull(env.card)
         assertTrue(env.state is NavState.Guiding)
+        // la guida continua: lo stop lo dice con `current`
+        assertEquals("Duomo di Milano", stop.result!!.getJSONObject("current").getString("destination"))
         // stop di nuovo, senza scelta: ferma la navigazione
         val stop2 = tool("nav_stop").result!!
         assertEquals("stopped", stop2.getString("stage"))
         assertEquals(1, env.stops)
+    }
+
+    @Test fun listaDuranteLaGuida_stopChiudeSoloLaLista() {
+        // review del 15/12, punto 1: "no, lascia stare" su una lista aperta durante la guida
+        env.state = guiding("Duomo di Milano", NavTravelMode.WALKING)
+        env.id = 3
+        env.result = NavSearchResult.Found(farmacie)
+        val r = search().result!!
+        assertEquals("list", r.getString("stage"))
+        assertEquals("Duomo di Milano", r.getJSONObject("current").getString("destination"))
+        val stop = tool("nav_stop").result!!
+        assertEquals("none", stop.getString("stage"))
+        assertEquals("Duomo di Milano", stop.getJSONObject("current").getString("destination"))
+        assertEquals(0, env.stops)
+        assertNull(env.card)
+        assertTrue(env.state is NavState.Guiding)
+        // anche la conferma scelta con la band durante la guida: chiude solo la scelta
+        search()
+        assertTrue(nv.onSelect(HubClient.VIA_NEURAL_BAND))
+        assertEquals("Cambio destinazione?", env.card!!.title)
+        assertEquals("none", tool("nav_stop").result!!.getString("stage"))
+        assertEquals(0, env.stops)
+        // poi "ferma la navigazione": senza scelta aperta ferma il motore
+        assertEquals("stopped", tool("nav_stop").result!!.getString("stage"))
+        assertEquals(1, env.stops)
+    }
+
+    @Test fun permessoMancante_eStartFailed_nonNeedsPhone() {
+        // review del 15/12, punto 3: il permesso non si risolve sbloccando il telefono
+        env.result = NavSearchResult.Found(listOf(place(1, "Duomo di Milano", 1_200)))
+        search("Duomo", """{"query":"Duomo"}""")
+        env.onStart = { _, _ -> env.id++; env.state = NavState.Error(NavError.LOCATION_PERMISSION, "Permesso di posizione precisa mancante") }
+        val out = tool("nav_start")
+        assertEquals("start_failed", out.error)
+        assertEquals("Permesso di posizione precisa mancante", out.result!!.getString("message"))
+        assertTrue(env.needs.isEmpty())
+        assertTrue(env.notices.contains(NavVoiceFlow.NOTICE_FAILED))
+    }
+
+    @Test fun avvio_decideSulloSnapshotDiStatoENumero() {
+        // review del 15/12, punto 5: numero nuovo con lo stato vecchio (guida di prima) non è "partita"
+        env.state = guiding("Duomo di Milano", NavTravelMode.WALKING)
+        env.id = 5
+        env.result = NavSearchResult.Found(listOf(place(1, "Stazione Centrale", 3_000)))
+        search("Stazione Centrale", """{"query":"Stazione Centrale"}""")
+        // il motore ha cambiato numero ma lo stato letto insieme è ancora quello di prima, poi fallisce
+        env.onStart = { _, _ -> env.id++ }
+        var reads = 0
+        env.snapshot = { if (++reads < 5) (env.state to 5L) else (NavState.Error(NavError.SDK, "Errore del navigatore (9)") to env.id) }
+        val out = tool("nav_start")
+        assertEquals("start_failed", out.error)
+    }
+
+    @Test fun sceltaSuListaNascosta_poiOcchialiIndossati_motivoLensFailed() {
+        // review del 15/12, punto 4: catena "mostra sugli occhiali", lista senza lente e poi scegli 2
+        env.result = NavSearchResult.Found(farmacie)
+        var gate: String? = "not_worn"
+        val chain = NavVoiceFlow.Show(live = false, lensWaitMs = 2_000, gate = { gate }, closeIfLate = true)
+        val r = nv.run(NavRequest(NavOp.SEARCH, "farmacia"), 8_000, chain)
+        assertEquals("not_worn", r.lensReason)
+        gate = null
+        val c = nv.run(NavRequest(NavOp.CHOOSE, n = 2), 8_000, chain)
+        assertEquals(NavVoiceFlow.REASON_LENS_FAILED, c.lensReason)
     }
 
     @Test fun stopEStatusSenzaScelta() {
@@ -369,7 +437,7 @@ class NavVoiceTest {
         env.advance(1_000)
         assertTrue(nv.onSelect(HubClient.VIA_NEURAL_BAND))
         env.advance(2_000)
-        env.state = NavState.Error(NavError.LOCATION_PERMISSION, "Permesso")
+        env.state = NavState.Error(NavError.NO_LOCATION, "Nessuna posizione")
         env.advance(1_000)
         val e = env.events.last()
         assertEquals(HubClient.NAV_EVENT_START_FAILED, e.event)

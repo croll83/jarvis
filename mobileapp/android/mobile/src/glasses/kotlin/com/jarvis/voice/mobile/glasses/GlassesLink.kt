@@ -2040,12 +2040,14 @@ object GlassesLink {
 
     /**
      * Strumenti `nav_*` dichiarabili nell'offer (3.2.1): preferenza "Navigazione a voce", chiave
-     * Maps nella build, termini Google accettati, permesso di posizione. Sul thread dell'offer.
+     * Maps nella build, termini Google accettati, permesso di posizione **precisa**: il motore la
+     * vuole (`GoogleNavEngine.hasLocationPermission`), con la sola approssimativa la ricerca andrebbe
+     * ma ogni avvio fallirebbe (review del 15/12, punto 3). Sul thread dell'offer.
      */
     fun navVoiceAvailable(): Boolean {
         if (!::appCtx.isInitialized || !prefs.navVoice) return false
         if (!NavKeys.hasMapsApiKey(appCtx)) return false
-        if (PhoneGeo.permission(appCtx) == PhoneGeo.Permission.NONE) return false
+        if (PhoneGeo.permission(appCtx) != PhoneGeo.Permission.PRECISE) return false
         return runCatching { navEngine?.termsAccepted() == true }.getOrDefault(false)
     }
 

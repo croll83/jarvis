@@ -55,6 +55,13 @@ class NavVoiceFlow(
         fun search(query: String, near: GeoPoint, nearby: Boolean, openNow: Boolean, timeoutMs: Long): NavSearchResult
         fun engineState(): NavState
         fun navId(): Long
+        /**
+         * Stato e numero della navigazione letti insieme. Il motore cambia il numero prima dello
+         * stato (`NavEngineCore.begin`): da un altro thread si può leggere il numero nuovo con lo
+         * stato vecchio. L'ambiente Android li legge sul thread principale, dove `begin` gira tutto
+         * di fila (review del 15/12, punto 5).
+         */
+        fun engineSnapshot(): Pair<NavState, Long> = engineState() to navId()
         /** [NavEngine.start] sul thread principale. */
         fun startEngine(destination: NavDestination, mode: NavTravelMode)
         fun stopEngine()
@@ -272,7 +279,7 @@ class NavVoiceFlow(
         }
         scheduleExpiry(p)
         val lens = awaitLens(p, show, deadline)
-        return outcome(NavOp.CHOOSE, p, lens, if (p.headless) show.gate() ?: "no_lens" else null, show, all = p.stage == Stage.LIST)
+        return outcome(NavOp.CHOOSE, p, lens, if (p.headless) show.gate() ?: REASON_LENS_FAILED else null, show, all = p.stage == Stage.LIST)
     }
 
     private fun start(req: NavRequest, deadline: Long): NavOutcome {
@@ -317,16 +324,22 @@ class NavVoiceFlow(
         }
     }
 
-    /** 3.4.7: con "Cambio destinazione?" chiude solo la domanda; con una scelta senza guida la chiude; sennò ferma. */
+    /**
+     * 3.4.7: una scelta aperta (lista, conferma o "Cambio destinazione?") si chiude e basta, anche con
+     * la guida in corso: la guida continua e, se Marco voleva fermarla, Gemini richiama `nav_stop`
+     * (review del 15/12, punto 1: "no, lascia stare" su una lista aperta durante la guida non deve
+     * fermare la navigazione). Senza scelta ferma il motore.
+     */
     private fun stop(): NavOutcome {
         val st = env.engineState()
         synchronized(lock) {
             val p = openLocked(null)
-            if (p != null && (p.replacing && p.stage == Stage.CONFIRM || !navigating(st))) {
+            if (p != null) {
                 closeLocked(p, "fase=${phase(p)} via=voce", null, sendEvent = false)
-                return NavOutcome(NavOp.STOP, NavStatus.OK, NavStage.NONE, NavLensField.NONE)
+                val going = navigating(st)
+                return NavOutcome(NavOp.STOP, NavStatus.OK, NavStage.NONE, NavLensField.NONE,
+                    currentDestination = if (going) labelOf(st) else null, currentMode = if (going) modeOf(st) else null)
             }
-            p?.let { closeLocked(it, "fase=${phase(it)} via=voce (navigazione fermata)", null, sendEvent = false) }
         }
         if (st is NavState.Idle) return NavOutcome.fail(NavOp.STOP, NavStatus.NOT_NAVIGATING)
         env.stopEngine()
@@ -454,10 +467,14 @@ class NavVoiceFlow(
      */
     private fun evaluate(w: StartWatch, reportToHub: Boolean): String? {
         if (w.done) return null
-        if (env.navId() <= w.beforeId) return null
-        val result = when (val st = env.engineState()) {
+        val (st, id) = env.engineSnapshot()
+        if (id <= w.beforeId) return null
+        val result = when (st) {
             is NavState.Guiding, is NavState.Arrived -> NavStatus.OK
-            is NavState.Error -> if (st.error == NavError.NO_LOCATION || st.error == NavError.LOCATION_PERMISSION) NavStatus.NEEDS_PHONE else NavStatus.START_FAILED
+            // Solo la posizione assente è il caso M8 (telefono bloccato). Il permesso mancante non si
+            // risolve sbloccando il telefono: errore del navigatore con il suo messaggio (review del
+            // 15/12, punto 3)
+            is NavState.Error -> if (st.error == NavError.NO_LOCATION) NavStatus.NEEDS_PHONE else NavStatus.START_FAILED
             else -> return null
         }
         synchronized(w) {
@@ -692,8 +709,8 @@ class NavVoiceFlow(
             results = if (all && !confirm) p.cands.map { it.item } else if (all) p.cands.map { if (it === p.cands[p.chosen]) chosenItem else it.item } else listOf(chosenItem),
             chosen = if (confirm) chosenItem.n else null,
             mode = if (confirm) p.mode else null,
-            currentDestination = if (confirm && p.replacing) p.currentLabel else null,
-            currentMode = if (confirm && p.replacing) p.currentMode else null,
+            currentDestination = if (p.replacing && stage != NavStage.NONE) p.currentLabel else null,
+            currentMode = if (p.replacing && stage != NavStage.NONE) p.currentMode else null,
             lensReason = lensReason,
             deferred = lens == Lens.DEFERRED && !hidden,
         )
@@ -813,6 +830,17 @@ internal class NavVoiceAndroidEnv(private val app: android.content.Context) : Na
 
     override fun engineState(): NavState = engine()?.state?.value ?: NavState.Idle
     override fun navId(): Long = engine()?.navId?.value ?: 0L
+
+    override fun engineSnapshot(): Pair<NavState, Long> {
+        val read = { engineState() to navId() }
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) return read()
+        val latch = java.util.concurrent.CountDownLatch(1)
+        var snap: Pair<NavState, Long>? = null
+        main.post { snap = runCatching(read).getOrNull(); latch.countDown() }
+        latch.await(1, java.util.concurrent.TimeUnit.SECONDS)
+        // Thread principale occupato: nessuna decisione in questo giro (navId 0), si riprova al prossimo
+        return snap ?: (NavState.Idle to 0L)
+    }
 
     override fun startEngine(destination: NavDestination, mode: NavTravelMode) {
         main.post {

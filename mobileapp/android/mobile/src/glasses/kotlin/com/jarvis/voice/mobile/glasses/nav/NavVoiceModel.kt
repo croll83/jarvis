@@ -229,7 +229,9 @@ data class NavOutcome(
         }
         chosen?.let { put("chosen", it) }
         mode?.let { put("mode", NavModeRule.wire(it)) }
-        if (stage == NavStage.REPLACE && currentDestination != null) {
+        // La navigazione in corso: con "Cambio destinazione?", con la lista aperta durante la guida e
+        // con lo stop che chiude solo la scelta (la guida continua)
+        if (currentDestination != null) {
             put("current", JSONObject().put("destination", NavResultItem.clean(currentDestination, NavResultItem.MAX_NAME)).apply {
                 currentMode?.let { put("mode", NavModeRule.wire(it)) }
             })

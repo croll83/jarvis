@@ -9,7 +9,7 @@ import android.os.SystemClock
 /**
  * Avvio della navigazione dal primo piano (DESIGN-nav-voce.md 3.4.8, rischio M8): l'avvio dagli
  * occhiali o da Hermes avviene con l'app in background e, a telefono bloccato, il motore può
- * fermarsi in `Error(NO_LOCATION)` o `Error(LOCATION_PERMISSION)`. Allora [NavVoiceFlow] ricorda la
+ * fermarsi in `Error(NO_LOCATION)` (il permesso mancante è un errore del navigatore, non M8). Allora [NavVoiceFlow] ricorda la
  * destinazione ([remember], solo in memoria, 5 minuti) e la notifica "tocca per partire" apre
  * questa Activity trasparente, che avvia la stessa destinazione dal primo piano e si chiude.
  */
