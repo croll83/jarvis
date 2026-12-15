@@ -104,4 +104,18 @@ class NavMetricsTest {
         assertEquals("", NavMetrics.progressFields(null, g(null, null), 10_000))
         assertEquals("", NavMetrics.progressFields(null, NavState.Idle, 10_000))
     }
+
+    @Test
+    fun posizioniECpuDellaFinestra() {
+        // Review della 0.7.4, punto 3: posizioni dell'SDK e CPU del processo per distinguere un
+        // simulatore rallentato da un telefono sotto carico
+        val w = NavMetrics.Window()
+        repeat(10) { w.fixes++ }
+        assertTrue(NavMetrics.windowFields(w).contains("fix_n=10"))
+        w.roll()
+        assertTrue(NavMetrics.windowFields(w).contains("fix_n=0"))
+        assertEquals(" cpu=-", NavMetrics.cpuField(-1, 5_000))
+        assertEquals(" cpu=-", NavMetrics.cpuField(6_000, 5_000))
+        assertEquals(" cpu=420ms", NavMetrics.cpuField(5_000, 5_420))
+    }
 }

@@ -142,7 +142,11 @@ class GoogleNavEngine(private val app: Application) : NavEngine {
             if (roadSnapped != null) return true
             val p = NavigationApi.getRoadSnappedLocationProvider(app) ?: return false
             val l = object : RoadSnappedLocationProvider.LocationListener {
-                override fun onLocationChanged(loc: Location) = listener(toFix(loc))
+                override fun onLocationChanged(loc: Location) {
+                    // Quante posizioni arrivano (riga `stato`, simulazione lenta del P2, review punto 3)
+                    NavMetrics.onFix()
+                    listener(toFix(loc))
+                }
             }
             p.addLocationListener(l)
             roadSnapped = p
