@@ -12,6 +12,7 @@ import com.meta.wearable.dat.core.voiceinvocations.types.SessionState
 import com.meta.wearable.dat.core.voiceinvocations.types.actions.LaunchApp
 import com.meta.wearable.dat.core.voiceinvocations.types.actions.ResponseHandle
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -22,10 +23,12 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -119,6 +122,10 @@ class VoiceLaunch internal constructor(
  * stesso paio di occhiali. L'attesa della riapertura la tagliano anche gli occhiali che si
  * ricollegano e l'app che torna in primo piano ([kick], 0.6.7).
  *
+ * Dalla 0.7.3 un canale fermo senza errori (STOPPED, o appeso in apertura) con gli occhiali
+ * collegati si ricrea subito e poi a distanze crescenti fino a 30 s ([VoiceRevive]); l'intent di
+ * Meta AI col canale fermo lo ricrea al momento, così il LaunchApp in sospeso trova un canale.
+ *
  * [diary] riceve stati, errori, riaperture e risposte per il diario remoto dell'app: solo nomi,
  * numeri e le nostre frasi fisse per Meta AI.
  */
@@ -133,6 +140,18 @@ object GlassesVoice {
     private val started = AtomicBoolean(false)
     private val seq = AtomicInteger(0)
     private val reopen = VoiceReopen()
+    private val revive = VoiceRevive()
+    /**
+     * Ultima richiesta di ricreare il canale (elapsedRealtime): vale per il flusso aperto prima di
+     * quell'istante, uno aperto dopo è già nuovo.
+     */
+    private val recreateAt = MutableStateFlow(0L)
+    /** Da quando il canale è nello stato attuale (elapsedRealtime; STARTING: dall'apertura del flusso). */
+    @Volatile private var stateSince = SystemClock.elapsedRealtime()
+    /** Occhiali appena ricollegati e canale non ancora ricreato: motivo per il diario. */
+    @Volatile private var linkUpPending = false
+    /** Ultimo cambio del collegamento degli occhiali (elapsedRealtime), per l'attesa di [VoiceRevive]. */
+    @Volatile private var linkChangedAt = 0L
     private val kicks = Channel<Unit>(Channel.CONFLATED)
     /** Cadute ripetute del canale: nel diario un riepilogo, non ogni giro. */
     private val digest = DropDigest()
@@ -169,6 +188,7 @@ object GlassesVoice {
 
     private fun setState(s: VoiceChannelState) {
         if (_state.value == s) return
+        stateSince = SystemClock.elapsedRealtime()
         _state.value = s
         // Cadute ripetute con lo stesso errore: gli stati del giro li riassume [digest]
         if (digest.quiet && s != VoiceChannelState.LISTENING) return
@@ -178,8 +198,11 @@ object GlassesVoice {
     private fun noteDigest(r: DropDigest.Report) =
         note("voice_retry", "name" to r.name, "muted" to r.muted, "total" to r.total)
 
-    /** Segnale dell'errore che chiude il canale corrente e fa riaprire il ciclo. */
-    private class Dropped(val initError: Boolean) : CancellationException("canale Hey Meta caduto")
+    /**
+     * Segnale dell'errore che chiude il canale corrente e fa riaprire il ciclo; [forced] = canale
+     * fermo ricreato ([VoiceRevive]), che riapre senza attesa.
+     */
+    private class Dropped(val initError: Boolean, val forced: Boolean = false) : CancellationException("canale Hey Meta caduto")
 
     /**
      * true = intent con il marcatore di Meta AI per un avvio a voce. Solo l'extra `source`, che
@@ -194,16 +217,34 @@ object GlassesVoice {
      */
     fun start(onLaunch: (VoiceLaunch) -> Unit) {
         if (!started.compareAndSet(false, true)) return
-        // Occhiali ricollegati: il canale caduto intanto non aspetta il resto dell'attesa
+        // Occhiali ricollegati: il canale caduto intanto non aspetta il resto dell'attesa, e uno
+        // fermo (STOPPED o appeso in apertura) si ricrea subito e poi a distanze crescenti (0.7.3)
         scope.launch {
             var was: Boolean? = null
-            GlassesSdk.devices
-                .map { d -> d.values.any { it.connected } }
-                .distinctUntilChanged()
-                .collect { now ->
-                    if (VoiceReopen.kickOnLink(was, now)) kick(KICK_GLASSES)
-                    was = now
+            val link = GlassesSdk.devices.map { d -> d.values.any { it.connected } }.distinctUntilChanged()
+            combine(link, _state) { connected, _ -> connected }.collectLatest { connected ->
+                if (connected != was) {
+                    if (VoiceReopen.kickOnLink(was, connected)) {
+                        linkUpPending = true
+                        kick(KICK_GLASSES)
+                    }
+                    if (was != null) revive.reset()
+                    if (!connected) linkUpPending = false
+                    linkChangedAt = SystemClock.elapsedRealtime()
+                    was = connected
                 }
+                // Ricalcolo a ogni passo: lo stato si rilegge, un cambio di stato riparte da qui
+                while (true) {
+                    val now = SystemClock.elapsedRealtime()
+                    val since = now - maxOf(stateSince, linkChangedAt)
+                    val due = revive.dueIn(connected, _state.value, since, now) ?: break
+                    if (due > 0) {
+                        delay(due)
+                        continue
+                    }
+                    requestRecreate(if (linkUpPending) KICK_GLASSES else "stuck")
+                }
+            }
         }
         scope.launch {
             GlassesSdk.initialized.first { it }
@@ -248,6 +289,26 @@ object GlassesVoice {
             Log.i(TAG, "canale Hey Meta: riapro subito ($reason)")
             note("voice_kick", "reason" to reason, "state" to st)
         }
+        // Canale fermo all'arrivo di un "Hey Meta": si ricrea adesso, il LaunchApp aspetta lì
+        if (intent && VoiceRevive.recreatesOnIntent(st, now - stateSince)) requestRecreate(KICK_INTENT)
+    }
+
+    /**
+     * Chiude il canale fermo e ne apre uno nuovo subito ([VoiceRevive]), dopo le risposte ancora
+     * in sospeso. Vale per il flusso aperto adesso: uno aperto dopo è già nuovo.
+     */
+    private fun requestRecreate(reason: String) {
+        val now = SystemClock.elapsedRealtime()
+        val st = _state.value
+        val inState = now - stateSince
+        revive.onRecreate(now)
+        linkUpPending = false
+        recreateAt.update { maxOf(it + 1, now) }
+        Log.i(TAG, "canale Hey Meta: lo ricreo subito ($reason, $st da $inState ms, ricreazione ${revive.recreations})")
+        // Un canale che resta fermo si ricrea ogni 30 s: nel diario per intero solo i primi giri
+        val v = digest.onDrop("recreate_$st")
+        v.report?.let(::noteDigest)
+        if (v.loud) note("voice_recreate", "reason" to reason, "state" to st, "in_state_ms" to inState, "n" to revive.recreations)
     }
 
     const val KICK_INTENT = "intent"
@@ -261,16 +322,21 @@ object GlassesVoice {
 
     private suspend fun runChannel(onLaunch: (VoiceLaunch) -> Unit) = coroutineScope {
         while (isActive) {
+            val openedAt = SystemClock.elapsedRealtime()
             setState(VoiceChannelState.STARTING)
+            // Anche da STARTING a STARTING (canale ricreato mentre era appeso): l'età è del flusso nuovo
+            stateSince = openedAt
             var initError = false
+            var forced = false
             var stream: VoiceInvocationsStream? = null
             try {
                 val s = Wearables.startVoiceInvocationsStream(AutoDeviceSelector())
                 stream = s
                 Log.i(TAG, "canale Hey Meta aperto, in attesa di Meta AI")
-                listen(s, onLaunch)
+                listen(s, onLaunch, openedAt)
             } catch (dropped: Dropped) {
                 initError = dropped.initError
+                forced = dropped.forced
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -284,6 +350,8 @@ object GlassesVoice {
                 // Un intent arrivato col canale sano non deve tagliare l'attesa della prossima caduta
                 while (kicks.tryReceive().isSuccess) Unit
             }
+            // Canale fermo ricreato: si riapre adesso, senza toccare l'attesa delle cadute
+            if (forced) continue
             setState(VoiceChannelState.REOPENING)
             val wait = reopen.next(initError)
             Log.i(TAG, "canale Hey Meta: riapro tra $wait ms")
@@ -293,8 +361,12 @@ object GlassesVoice {
         }
     }
 
-    /** Ascolta un canale finché un errore di canale non lo chiude ([Dropped]). */
-    private suspend fun listen(stream: VoiceInvocationsStream, onLaunch: (VoiceLaunch) -> Unit): Unit = coroutineScope {
+    /**
+     * Ascolta un canale finché un errore di canale o una richiesta di ricrearlo arrivata dopo la
+     * sua apertura ([openedAt]) non lo chiude ([Dropped]).
+     */
+    private suspend fun listen(stream: VoiceInvocationsStream, onLaunch: (VoiceLaunch) -> Unit, openedAt: Long): Unit = coroutineScope {
+        val drop = CompletableDeferred<Dropped>()
         launch {
             stream.state.collect { s ->
                 Log.i(TAG, "canale Hey Meta: $s")
@@ -306,6 +378,7 @@ object GlassesVoice {
                 })
                 if (s == SessionState.STARTED) {
                     reopen.onListening()
+                    revive.reset()
                     _lastError.value = null
                 }
             }
@@ -329,8 +402,14 @@ object GlassesVoice {
                 }
             }
         }
-        // Un canale sano resta qui per tutta la sua vita: il primo errore di canale lo chiude
-        stream.errors.collect { e ->
+        // Canale fermo da ricreare ([VoiceRevive]): prima le risposte in sospeso
+        launch {
+            recreateAt.first { it > openedAt }
+            drainPending()
+            drop.complete(Dropped(initError = false, forced = true))
+        }
+        // Un canale sano resta aperto per tutta la sua vita: il primo errore di canale lo chiude
+        launch { stream.errors.collect { e ->
             Log.w(TAG, "canale Hey Meta: errore ${e.name}: ${e.description}")
             _lastError.value = GlassesErrors.voice(e.name)
             val reopens = VoiceErrorPolicy.reopens(e.name)
@@ -352,11 +431,17 @@ object GlassesVoice {
                 Log.i(TAG, "canale Hey Meta: ${e.name} riguarda un solo messaggio, il canale resta aperto")
                 return@collect
             }
-            if (pending.value > 0) {
-                Log.i(TAG, "canale Hey Meta: ${pending.value} risposte in sospeso, chiudo dopo (al più ${VoiceErrorPolicy.PENDING_DRAIN_MS} ms)")
-                withTimeoutOrNull(VoiceErrorPolicy.PENDING_DRAIN_MS) { pending.first { it == 0 } }
-            }
-            throw Dropped(VoiceErrorPolicy.isInitError(e.name))
-        }
+            if (drop.isCompleted) return@collect
+            drainPending()
+            drop.complete(Dropped(VoiceErrorPolicy.isInitError(e.name)))
+        } }
+        throw drop.await()
+    }
+
+    /** Prima di chiudere il canale, le risposte ancora da mandare (al più [VoiceErrorPolicy.PENDING_DRAIN_MS]). */
+    private suspend fun drainPending() {
+        if (pending.value == 0) return
+        Log.i(TAG, "canale Hey Meta: ${pending.value} risposte in sospeso, chiudo dopo (al più ${VoiceErrorPolicy.PENDING_DRAIN_MS} ms)")
+        withTimeoutOrNull(VoiceErrorPolicy.PENDING_DRAIN_MS) { pending.first { it == 0 } }
     }
 }

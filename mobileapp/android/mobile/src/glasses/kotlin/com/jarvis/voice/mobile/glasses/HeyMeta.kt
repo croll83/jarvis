@@ -50,11 +50,15 @@ import java.lang.ref.WeakReference
  *    soltanto: con il telefono bloccato o lo schermo spento l'activity si mostra sopra la
  *    schermata di blocco (coperta di nero se il telefono è bloccato: niente storico visibile)
  *    finché il tentativo non ha un esito, e il suo onResume avvia o riarma il service col
- *    microfono. L'intent si può falsificare, quindi da solo avvia solo a telefono sbloccato e col
- *    canale non in ascolto ([VoiceStartPolicy.intentAloneMayStart]); uno riaperto dai recenti
- *    (FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) si ignora;
+ *    microfono. Se il LaunchApp non arriva entro [VoiceStartPolicy.INTENT_ONLY_WAIT_MS] l'intent da
+ *    solo fa l'azione (0.7.3, [VoiceStartPolicy.intentAloneMayStart]; nel diario `path:
+ *    intent_only`). Un intent ripetuto entro [VoiceStartPolicy.INTENT_DEDUP_MS] è lo stesso "Hey
+ *    Meta" e si ignora; uno riaperto dai recenti (FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) anche. Col
+ *    canale fermo l'intent lo fa ricreare subito ([GlassesVoice.kick]);
  *  - [onInvocation], dal canale di [GlassesVoice]: autorizza l'avvio e risponde a Meta AI appena
- *    la decisione è presa, al più [VoiceStartPolicy.ANSWER_DEADLINE_MS] dopo il suo arrivo.
+ *    la decisione è presa, al più [VoiceStartPolicy.ANSWER_DEADLINE_MS] dopo il suo arrivo. Un
+ *    LaunchApp arrivato dopo un avvio col solo intent risponde con quell'esito, una volta sola e
+ *    senza un secondo avvio.
  *
  * Con un turno o una live già in corso un "Hey Meta" non li tocca: risponde "già attivo". Lo
  * stesso "Hey Meta" può far chiudere la sessione DAT agli occhiali (Meta AI prende la lente): per
@@ -133,11 +137,22 @@ object HeyMeta {
             RemoteDiary.log("meta_intent", "activity" to activity.javaClass.simpleName, "history" to true)
             return true
         }
-        // Il canale potrebbe essere in attesa di riapertura: Meta AI aspetta la risposta lì
+        // Il canale potrebbe essere in attesa di riapertura o fermo: Meta AI aspetta la risposta lì
+        val channel = GlassesVoice.state.value
         GlassesVoice.kick()
         extendGrace(VoiceStartPolicy.VOICE_GRACE_MS)
         val locked = activity.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == true
         val j = attempts.onIntent(unlocked = !locked)
+        if (j.duplicate) {
+            // Stesso "Hey Meta" (Meta AI manda a volte l'intent due volte): il tentativo è già avviato
+            Log.i(TAG, "avvio a voce: intent ripetuto su ${activity.javaClass.simpleName}, stesso tentativo ${j.attempt.id}")
+            RemoteDiary.log(
+                "meta_intent",
+                "activity" to activity.javaClass.simpleName, "history" to false, "attempt" to j.attempt.id,
+                "duplicate" to true, "channel" to channel,
+            )
+            return true
+        }
         Log.i(
             TAG,
             "avvio a voce: intent di Meta AI su ${activity.javaClass.simpleName} " +
@@ -149,7 +164,7 @@ object HeyMeta {
         RemoteDiary.log(
             "meta_intent",
             "activity" to activity.javaClass.simpleName, "history" to false, "attempt" to j.attempt.id,
-            "joined" to !j.isNew, "locked" to locked, "channel" to GlassesVoice.state.value,
+            "joined" to !j.isNew, "locked" to locked, "channel" to channel,
             "registration" to GlassesSdk.registration.value, "glasses" to (GlassesSdk.firstGlasses()?.link ?: "none"),
         )
         holdOverKeyguard(activity, locked)
@@ -184,12 +199,15 @@ object HeyMeta {
         extendGrace(VoiceStartPolicy.VOICE_GRACE_MS)
         main.launch {
             val j = attempts.onInvocation()
+            // Arrivato dopo che il solo intent ha già deciso (avviato, mappa): risponde con quell'esito
+            val late = !j.isNew && j.attempt.result.isCompleted
             Log.i(
                 TAG,
                 "avvio a voce: LaunchApp #${v.seq} (tentativo ${j.attempt.id}, " +
-                    if (j.isNew) "nuovo, nessun intent ancora)" else "agganciato all'intent)",
+                    (if (j.isNew) "nuovo, nessun intent ancora)" else "agganciato all'intent)") +
+                    (if (late) ", in ritardo: esito già deciso" else ""),
             )
-            RemoteDiary.log("launch_app", "inv" to v.seq, "attempt" to j.attempt.id, "joined" to !j.isNew)
+            RemoteDiary.log("launch_app", "inv" to v.seq, "attempt" to j.attempt.id, "joined" to !j.isNew, "late" to late)
             try {
                 if (j.isNew) run(j.attempt)
                 // Risposta appena c'è la decisione, al più ANSWER_DEADLINE_MS dopo l'arrivo
@@ -234,8 +252,11 @@ object HeyMeta {
             }
             attempts.finish(a, outcome)
             val ms = SystemClock.elapsedRealtime() - a.startedAt
-            Log.i(TAG, "avvio a voce, tentativo ${a.id}: $outcome dopo $ms ms")
-            RemoteDiary.log("voice_outcome", "attempt" to a.id, "outcome" to outcome.toString(), "mode" to mode, "ms" to ms)
+            Log.i(TAG, "avvio a voce, tentativo ${a.id}: $outcome dopo $ms ms (${a.path ?: "nessuna azione"})")
+            RemoteDiary.log(
+                "voice_outcome",
+                "attempt" to a.id, "outcome" to outcome.toString(), "mode" to mode, "ms" to ms, "path" to a.path,
+            )
             _last.value = Last(System.currentTimeMillis(), VoiceStartPolicy.reply(outcome).text)
             releaseKeyguard()
         }
@@ -275,9 +296,9 @@ object HeyMeta {
                 Step.StartNow -> {
                     // Prima la risposta a Meta AI, poi la sessione DAT (Meta AI tiene gli occhiali
                     // finché non risponde)
+                    notePath(a, "start", f)
                     attempts.finish(a, VoiceOutcome.Started(mode))
                     if (a.invocationSeen) withTimeoutOrNull(VoiceStartPolicy.ANSWER_FIRST_MS) { a.answered.await() }
-                    else Log.i(TAG, "tentativo ${a.id}: avvio col solo intent (telefono sbloccato, canale non in ascolto)")
                     return if (GlassesLink.start(mode, askTapIfNoMic = true, via = LiveWake.VIA_HEY_META)) {
                         VoiceOutcome.Started(mode)
                     } else {
@@ -288,6 +309,7 @@ object HeyMeta {
                 Step.ShowMap -> {
                     // Prima la risposta a Meta AI ("Mappa sulla lente"), poi la mappa: Meta AI tiene
                     // gli occhiali finché non risponde
+                    notePath(a, "map", f)
                     attempts.finish(a, VoiceOutcome.NavMapShown)
                     if (a.invocationSeen) withTimeoutOrNull(VoiceStartPolicy.ANSWER_FIRST_MS) { a.answered.await() }
                     GlassesLink.showNavMap("hey_meta")
@@ -310,6 +332,27 @@ object HeyMeta {
                 }
             }
         }
+    }
+
+    /**
+     * Chi ha autorizzato l'azione ([VoiceAttempts.pathOf]), sul tentativo per `voice_outcome`; col
+     * solo intent anche una riga e un evento `voice_intent_only` (nessun LaunchApp entro
+     * [VoiceStartPolicy.INTENT_ONLY_WAIT_MS]).
+     */
+    private fun notePath(a: VoiceAttempts.Attempt, action: String, f: VoiceStartPolicy.Facts) {
+        val path = VoiceAttempts.pathOf(a)
+        a.path = path
+        if (path != VoiceAttempts.PATH_INTENT_ONLY) return
+        Log.i(
+            TAG,
+            "tentativo ${a.id}: nessun LaunchApp dopo ${f.elapsedMs} ms, $action col solo intent " +
+                "(telefono ${if (a.intentUnlocked) "sbloccato" else "bloccato"}, canale ${GlassesVoice.state.value})",
+        )
+        RemoteDiary.log(
+            "voice_intent_only",
+            "attempt" to a.id, "action" to action, "ms" to f.elapsedMs, "locked" to !a.intentUnlocked,
+            "channel" to GlassesVoice.state.value,
+        )
     }
 
     /**
