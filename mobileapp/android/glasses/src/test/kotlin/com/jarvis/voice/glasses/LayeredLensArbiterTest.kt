@@ -323,6 +323,32 @@ class LayeredLensArbiterTest {
         assertEquals(LensLayer.NAV, early.layer)
     }
 
+    @Test fun maneuversOnly_shortGapShowsTheDarkCard_mapOnlyFromTheReopenLead() {
+        val a = LayeredLensArbiter()
+        val dark = LensCard("", kind = LensCard.Kind.NAV, navSeq = -1, tag = "nav:nera")
+        val base = far(LensNavMode.MANEUVERS_ONLY).copy(dark = dark)
+        assertEquals(LensLayer.MANEUVER, a.decide(input(nav = base.copy(distanceToStepM = 150, timeToStepS = 18, maneuverKey = "passo:3"))).layer)
+        // Passata la 3, la 4 a 39 s: intervallo corto, sessione tenuta con la card nera (non la mappa)
+        a.decide(input(now = t0 + 1_000, nav = base.copy(distanceToStepM = 340, timeToStepS = 41, maneuverKey = "passo:4")))
+        val gap = a.decide(input(now = t0 + 4_000, nav = base.copy(distanceToStepM = 320, timeToStepS = 39, maneuverKey = "passo:4")))
+        assertFalse(gap.maneuverWindow)
+        assertEquals(LensLayer.NAV, gap.layer)
+        assertEquals(dark, gap.card)
+        // Ancora nera a 26 s, mappa a 25 s (riapertura in anticipo: la finestra si apre a 20 s)
+        assertEquals(dark, a.decide(input(now = t0 + 17_000, nav = base.copy(distanceToStepM = 217, timeToStepS = 26, maneuverKey = "passo:4"))).card)
+        val lead = a.decide(input(now = t0 + 18_000, nav = base.copy(distanceToStepM = 208, timeToStepS = 25, maneuverKey = "passo:4")))
+        assertFalse(lead.maneuverWindow)
+        assertEquals(full, lead.card)
+        // "Mappa sempre" nello stesso punto: la mappa, mai la card nera
+        val b = LayeredLensArbiter()
+        val always = base.copy(mode = LensNavMode.ALWAYS)
+        b.decide(input(nav = always.copy(distanceToStepM = 150, timeToStepS = 18, maneuverKey = "passo:3")))
+        b.decide(input(now = t0 + 1_000, nav = always.copy(distanceToStepM = 340, timeToStepS = 41, maneuverKey = "passo:4")))
+        assertEquals(full, b.decide(input(now = t0 + 4_000, nav = always.copy(distanceToStepM = 320, timeToStepS = 39, maneuverKey = "passo:4"))).card)
+        // Peek ("Hey Meta"): la mappa anche fra le manovre
+        assertEquals(full, a.decide(input(now = t0 + 19_000, nav = base.copy(distanceToStepM = 320, timeToStepS = 39, maneuverKey = "passo:4", peek = true))).card)
+    }
+
     @Test fun windowStaysOpenForTheSameManeuver() {
         val a = LayeredLensArbiter()
         val nav = near().copy(maneuverKey = "passo:2")

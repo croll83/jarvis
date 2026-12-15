@@ -226,23 +226,38 @@ class GlassesSession(private val scope: CoroutineScope) {
 
     /**
      * Apre (o riprende) sessione e lente. true = pronta per [show]. Un'apertura cancellata a metà
-     * (servizio fermato, scadenza del chiamante) smonta quello che ha aperto e lascia FAILED: prima
-     * lo stato restava OPENING e nessuno riapriva più la lente (0.7.3).
+     * (servizio fermato, scadenza del chiamante) o finita con un'eccezione del DAT smonta quello che
+     * ha aperto e lascia FAILED: prima lo stato restava OPENING e nessuno riapriva più la lente (0.7.3).
      */
     suspend fun open(): Boolean = mutex.withLock {
         displayWanted = true
         opens++
-        try {
-            openLocked()
-        } catch (e: CancellationException) {
-            Log.w(tag, "apertura interrotta: sessione smontata")
-            teardown()
-            if (_status.value == Status.OPENING || _status.value == Status.WAITING_DEVICE) {
-                _error.value = "Apertura della lente interrotta: riprovo."
-                _status.value = Status.FAILED
-            }
-            throw e
+        guardedOpen { openLocked() }
+    }
+
+    /**
+     * [block] (sotto il mutex) con la pulizia degli esiti a metà: cancellato (servizio fermato,
+     * scadenza del chiamante) o finito con un'eccezione del DAT (resume, start, addDisplay) smonta
+     * quello che ha aperto e lascia FAILED. Prima l'eccezione usciva lasciando OPENING o
+     * WAITING_DEVICE con la sessione a metà, e nessuno riapriva più la lente fino al riavvio
+     * (review della 0.7.3, punto 3). Anche per [recreate].
+     */
+    private suspend fun guardedOpen(block: suspend () -> Boolean): Boolean = try {
+        block()
+    } catch (e: CancellationException) {
+        Log.w(tag, "apertura interrotta: sessione smontata")
+        teardown()
+        if (_status.value == Status.OPENING || _status.value == Status.WAITING_DEVICE) {
+            _error.value = "Apertura della lente interrotta: riprovo."
+            _status.value = Status.FAILED
         }
+        throw e
+    } catch (e: Exception) {
+        Log.w(tag, "apertura fallita: ${e.javaClass.simpleName}, sessione smontata")
+        runCatching { teardown() }
+        _error.value = "Apertura della lente non riuscita (${e.javaClass.simpleName}): riprovo."
+        _status.value = Status.FAILED
+        false
     }
 
     /** Aperture chieste da quando esiste la sessione (per il log dei contatori della navigazione). */
@@ -730,7 +745,7 @@ class GlassesSession(private val scope: CoroutineScope) {
         reconnectJob?.cancel()
         reconnectJob = null
         teardown()
-        openLocked()
+        guardedOpen { openLocked() }
     }
 
     /**

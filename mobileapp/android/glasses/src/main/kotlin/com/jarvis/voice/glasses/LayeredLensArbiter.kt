@@ -14,7 +14,7 @@ package com.jarvis.voice.glasses
  * | 3 manovra | - | `NAV` pieno |
  * | 4 contenuto | il contenuto per al più [CONTENT_MAX_MS] (liste con scelta: finché si sceglie) | in coda |
  * | 5 live o turno | `NAV_STRIP` con il testo della live | `NAV` pieno |
- * | 6 navigazione | `NAV` pieno con "mappa sempre" o [NavLensInput.peek], niente con "solo manovre" (salvo [ManeuverWindow.State.keepLens]) | `NAV` pieno |
+ * | 6 navigazione | `NAV` pieno con "mappa sempre" o [NavLensInput.peek], niente con "solo manovre" ([NavLensInput.dark] fra manovre vicine, [ManeuverWindow.State.keepLens]; mappa con [ManeuverWindow.State.reopening]) | `NAV` pieno |
  *
  * Sopra tutti, livello 0: [LensArbiterInput.urgent] (domanda locale di chi indossa, "Fermo la
  * navigazione?"), anche dentro la FM.
@@ -43,6 +43,9 @@ class LayeredLensArbiter(private val window: ManeuverWindow = ManeuverWindow()) 
     /** Ultimo stato della finestra di manovra, per i log. */
     var lastWindow: ManeuverWindow.State = ManeuverWindow.State(false, ManeuverWindow.Reason.NONE)
         private set
+
+    /** Anticipo della riapertura della lente prima della FM ([ManeuverWindow.reopenLeadS]). */
+    val reopenLeadS: Int get() = window.reopenLeadS
 
     override fun decide(input: LensArbiterInput): LensArbiterDecision {
         val nav = input.nav
@@ -133,10 +136,15 @@ class LayeredLensArbiter(private val window: ManeuverWindow = ManeuverWindow()) 
             return if (strip != null) decision(LensStatus.navStrip(strip, live), LensLayer.LIVE)
             else decision(live, LensLayer.LIVE)
         }
-        // 6. navigazione. "Solo vicino alle manovre" fuori dalla FM: lente spenta, tranne fra due
-        // manovre troppo vicine per chiudere la sessione e poco prima della FM (riapertura in
-        // anticipo), vedi ManeuverWindow.State.keepLens
-        if (full != null && (nav.mode == LensNavMode.ALWAYS || nav.peek || w.keepLens)) return decision(full, LensLayer.NAV)
+        // 6. navigazione. "Solo vicino alle manovre" fuori dalla FM: lente spenta; fra due manovre
+        // troppo vicine per chiudere la sessione la card nera (sessione aperta, sulla lente non si
+        // vede niente), la mappa solo poco prima della FM (riapertura in anticipo), vedi
+        // ManeuverWindow.State.keepLens e reopening. Prima la mappa restava anche fra le manovre:
+        // in città "solo vicino alle manovre" era identico a "mappa sempre" (review della 0.7.3)
+        if (full != null) {
+            if (nav.mode == LensNavMode.ALWAYS || nav.peek || w.reopening) return decision(full, LensLayer.NAV)
+            if (w.keepLens) return decision(nav.dark ?: full, LensLayer.NAV)
+        }
         return decision(null, LensLayer.NONE)
     }
 

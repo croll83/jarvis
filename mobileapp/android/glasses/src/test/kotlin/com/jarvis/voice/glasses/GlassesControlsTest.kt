@@ -180,6 +180,15 @@ class GlassesControlsTest {
         assertEquals(Action.DISMISS, GlassesControls.decideNavTap(Tap.SINGLE, null, busy = false, ready = true, live = false, state = HeadState.IDLE))
     }
 
+    @Test fun navBack_onMapHides_otherwiseAsWithoutNav() {
+        assertEquals(Action.HIDE_NAV, GlassesControls.decideNavBack(LensLayer.NAV, busy = false, live = false))
+        assertEquals(Action.HIDE_NAV, GlassesControls.decideNavBack(LensLayer.MANEUVER, busy = false, live = false))
+        assertEquals(null, GlassesControls.decideNavBack(LensLayer.NAV, busy = true, live = false))
+        assertEquals(null, GlassesControls.decideNavBack(LensLayer.LIVE, busy = false, live = true))
+        assertEquals(null, GlassesControls.decideNavBack(LensLayer.CONFIRM, busy = false, live = false))
+        assertEquals(null, GlassesControls.decideNavBack(LensLayer.CONTENT, busy = false, live = false))
+    }
+
     @Test fun navSwipe_downAsksToStop_othersNothing_onlyOnMap() {
         assertEquals(Action.ASK_STOP_NAV, GlassesControls.decideNavSwipe(Direction.DOWN, LensLayer.NAV, busy = false, ready = true))
         assertEquals(Action.ASK_STOP_NAV, GlassesControls.decideNavSwipe(Direction.DOWN, LensLayer.MANEUVER, busy = false, ready = true))

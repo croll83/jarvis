@@ -4,6 +4,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import kotlinx.coroutines.flow.first
 import org.junit.Test
 
 /**
@@ -282,6 +283,47 @@ class NavEngineCoreTest {
         r.poster.advance(NavGuidance.ROUTING_TIMEOUT_MS + 1)
         assertTrue(r.core.state.value is NavState.Error)
         assertClean(r, "timeout")
+    }
+
+    @Test fun routeAfterTimeout_isIgnored() {
+        val r = Rig()
+        r.core.startSimulated(NavSimulation(dest, NavTravelMode.DRIVING, origin, 1f))
+        r.poster.drain()
+        val cb = r.sdk.routeCallbacks.last()
+        r.poster.advance(NavGuidance.ROUTING_TIMEOUT_MS + 1)
+        assertTrue(r.core.state.value is NavState.Error)
+        // Il percorso arriva dopo il timeout: niente guida, voce, simulatore né posizione con l'errore
+        cb("OK")
+        r.poster.drain()
+        assertTrue(r.core.state.value is NavState.Error)
+        assertClean(r, "percorso dopo il timeout")
+        assertEquals(0, r.platform.voicesStarted)
+    }
+
+    @Test fun sameStateTwice_newNavIdIsSeen() {
+        val r = Rig()
+        // Stessa destinazione riavviata durante il calcolo: lo stato è uguale (data class), il numero no
+        r.core.startSimulated(NavSimulation(dest, NavTravelMode.DRIVING, origin, 1f))
+        r.poster.drain()
+        val first = r.core.state.value to r.core.navId.value
+        r.core.startSimulated(NavSimulation(dest, NavTravelMode.DRIVING, origin, 1f))
+        r.poster.drain()
+        assertEquals(first.first, r.core.state.value)
+        assertEquals(first.second + 1, r.core.navId.value)
+        // Il flusso che legge GlassesLink lo vede comunque
+        val seen = kotlinx.coroutines.runBlocking {
+            kotlinx.coroutines.withTimeout(2_000) { navStatesWithId(r.core.state, r.core.navId).first { it.second == first.second + 1 } }
+        }
+        assertEquals(first.first, seen.first)
+        // Due errori uguali di fila: numero nuovo anche lì
+        r.platform.terms = false
+        r.core.startSimulated(NavSimulation(dest, NavTravelMode.DRIVING, origin, 1f))
+        r.poster.drain()
+        val err = r.core.state.value to r.core.navId.value
+        r.core.startSimulated(NavSimulation(dest, NavTravelMode.DRIVING, origin, 1f))
+        r.poster.drain()
+        assertEquals(err.first, r.core.state.value)
+        assertEquals(err.second + 1, r.core.navId.value)
     }
 
     @Test fun guidanceLostBySdk_endsInError_andCleansUp() {

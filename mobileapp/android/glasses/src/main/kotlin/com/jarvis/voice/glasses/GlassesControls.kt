@@ -178,6 +178,18 @@ object GlassesControls {
     }
 
     /**
+     * Back con la navigazione attiva. Dalla 0.7.3 il medio è l'unico modo di chiudere la mappa: di
+     * solito chiude la sessione (Back di sistema, la ripresa lo vede come chiusura di chi indossa),
+     * ma se il DAT lo consegnasse all'app come Back (consumeBack) la mappa deve chiudersi lo
+     * stesso, non solo "DISMISS" (review della 0.7.3, punto 8). Con la mappa sulla lente ([layer]
+     * NAV o MANEUVER), senza turno né live: [Action.HIDE_NAV]. null = non è la mappa: decide [decide].
+     */
+    fun decideNavBack(layer: LensLayer?, busy: Boolean, live: Boolean): Action? {
+        val onMap = layer == LensLayer.NAV || layer == LensLayer.MANEUVER
+        return if (onMap && !busy && !live) Action.HIDE_NAV else null
+    }
+
+    /**
      * La sessione si è fermata da sola mentre serviva: è stato chi indossa gli occhiali e non una
      * caduta? Fase 0 (T8): la piega dà sempre SESSION_ENDED_BY_DEVICE con il link CONNECTED, e
      * CLOSED e DOFFED arrivano da 118 ms prima a 928 ms dopo l'errore, quindi a
