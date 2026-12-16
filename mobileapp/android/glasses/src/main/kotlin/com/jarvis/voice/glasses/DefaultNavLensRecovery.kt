@@ -27,6 +27,9 @@ package com.jarvis.voice.glasses
  * 6. Arrivo: via nascosta e contesa, riapertura senza attesa ("Sei arrivato" dura 8 s), una volta
  *    sola: una chiusura di chi indossa dopo la comparsa (medio, "Chiudi") vale fino alla fine.
  *
+ * 7. Sessione finita con la lente nera fra due manovre ([onDarkLost]): la lente era già spenta, quindi
+ *    niente nascosta, contesa né attesa, chiunque l'abbia chiusa.
+ *
  * "Riprendi lente" ([onResumeRequested]) toglie contesa e nascosta e riapre appena non c'è un blocco
  * (con `force` anche durante il blocco "Hey Meta", per [FORCE_MS]: una caduta dentro quel tempo,
  * cioè Meta AI che chiude la lente appena riaperta dopo "Hey Meta, avvia Jarvis", non annulla la
@@ -105,6 +108,20 @@ class DefaultNavLensRecovery : NavLensRecovery {
         shownAt = null
         shownAfterLoss = false
         resumeNow = forced && cause != LensLossCause.WEARER
+    }
+
+    /**
+     * Sessione finita mentre sulla lente c'era solo il nero (medio, Meta AI, un'altra app, sessione
+     * inattiva chiusa dagli occhiali): per la navigazione non è cambiato niente. Non nasconde la
+     * mappa e non conta per la contesa: torna alla prossima manovra con il solito anticipo, senza
+     * l'attesa dopo una caduta. Con la riapertura forzata ("Hey Meta") ancora valida si riapre subito.
+     */
+    @Synchronized
+    fun onDarkLost(nowMs: Long) {
+        lostAt = null
+        shownAt = null
+        shownAfterLoss = false
+        resumeNow = nowMs < forceUntil
     }
 
     @Synchronized

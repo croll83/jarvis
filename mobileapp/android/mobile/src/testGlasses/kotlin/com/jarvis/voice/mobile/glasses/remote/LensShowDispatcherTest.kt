@@ -128,6 +128,8 @@ class LensShowDispatcherTest {
     private var lensState = NavVoiceFlow.Lens.SHOWN
     private var engine: NavState = NavState.Idle
     private var engineId = 0L
+    /** Stato del motore dopo un avvio (null = subito in guida). */
+    private var engineStays: ((String, NavTravelMode) -> NavState)? = null
     private var pickCard: LensCard? = null
 
     /** NavVoiceFlow vero con un ambiente finto: l'orologio è quello del dispatcher. */
@@ -148,6 +150,7 @@ class LensShowDispatcherTest {
         override fun navId() = engineId
         override fun startEngine(destination: NavDestination, mode: NavTravelMode) {
             engineId++
+            engineStays?.let { engine = it(destination.label, mode); return }
             engine = NavState.Guiding(destination.label, mode, step = null, distanceToStepM = null, timeToStepS = null,
                 remainingDistanceM = 900, remainingTimeS = 600, etaEpochMs = null, startedAtMs = 0, updatedAtMs = 0)
         }
@@ -259,6 +262,23 @@ class LensShowDispatcherTest {
         assertEquals("stopped", run().toJson().getJSONObject("nav").getString("stage"))
         navContent("""{"op":"stop"}""")
         assertEquals(ShowAck.NAV_FAILED, run().reason)
+    }
+
+    @Test fun nav_giaInCalcolo_doneConFaseRouting() {
+        // Il motore resta in calcolo: "avvia" di nuovo non è un errore né un secondo avvio. Per i server
+        // (che scartano uno status sconosciuto) il blocco è `ok` con fase `routing`
+        engineStays = { label, mode -> NavState.Routing(label, mode) }
+        navContent("""{"op":"search","query":"farmacia"}""")
+        run()
+        navContent("""{"op":"start","n":1}""")
+        assertEquals("routing", run().toJson().getJSONObject("nav").getString("stage"))
+        navContent("""{"op":"start"}""")
+        val a = run()
+        assertTrue(a.ok)
+        assertEquals("done", a.toJson().getString("result"))
+        assertEquals("ok", a.toJson().getJSONObject("nav").getString("status"))
+        assertEquals("routing", a.toJson().getJSONObject("nav").getString("stage"))
+        assertEquals(1L, engineId)
     }
 
     @Test fun nav_deferredDietroLaManovra() {

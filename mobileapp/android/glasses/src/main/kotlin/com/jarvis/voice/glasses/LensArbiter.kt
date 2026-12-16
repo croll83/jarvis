@@ -66,6 +66,13 @@ data class NavLensInput(
      * la mappa come prima della correzione.
      */
     val dark: LensCard? = null,
+    /**
+     * "Solo vicino alle manovre" senza tornare alla home di Meta (prova su strada del 16/12): fra due
+     * manovre a qualunque distanza resta [dark] (sessione aperta, niente sulla lente), anche senza
+     * un fotogramma della mappa. false = come prima: card nera solo fra manovre vicine, altrimenti
+     * niente (la sessione si chiude).
+     */
+    val keepDark: Boolean = false,
 )
 
 /** Ingressi dell'arbitro a un istante. Le card sono quelle che GlassesLink costruisce già oggi. */

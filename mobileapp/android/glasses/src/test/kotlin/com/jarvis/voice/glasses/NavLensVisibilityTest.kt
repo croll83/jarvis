@@ -98,4 +98,23 @@ class NavLensVisibilityTest {
         v.onLensDown(2_000, mapStillWanted = true)
         assertFalse(v.otherNow())
     }
+
+    @Test fun lostWhileDark_rememberedUntilSomethingNew() {
+        val v = NavLensVisibility()
+        assertFalse(v.darkNowOrLost())
+        v.onShown(1_000, Shown.DARK)
+        assertTrue(v.darkNowOrLost())
+        // La caduta si verifica 1,5 s dopo, e il pilota intanto gira ancora
+        v.onLensDown(2_000, mapStillWanted = false)
+        v.onLensDown(3_000, mapStillWanted = false)
+        assertFalse(v.darkNow())
+        assertTrue(v.darkNowOrLost())
+        // Sessione nuova: una caduta prima del primo invio non è più quella del nero
+        v.onOpened()
+        assertFalse(v.darkNowOrLost())
+        // Caduta con la mappa: no
+        v.onShown(4_000, Shown.MAP)
+        v.onLensDown(5_000, mapStillWanted = true)
+        assertFalse(v.darkNowOrLost())
+    }
 }

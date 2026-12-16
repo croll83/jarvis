@@ -25,6 +25,17 @@ class NavPrefs(context: Context) {
         set(v) = prefs.edit().putString(KEY_LENS_MODE, v.name).apply()
 
     /**
+     * "Lente nera fra le manovre" (prova su strada del 16/12): con "solo vicino alle manovre" la
+     * sessione resta aperta con una card nera a qualunque distanza, e dopo "Sei arrivato" ancora per
+     * [NavDarkPolicy.Config.tailMs], così gli occhiali non tornano alla home di Meta con le notifiche.
+     * Accesa di default. Spenta = come fino alla 0.8.0: nei tratti lunghi e alla fine la sessione si
+     * chiude (tasto foto di Meta e notifiche disponibili fra le manovre).
+     */
+    var darkBetweenManeuvers: Boolean
+        get() = prefs.getBoolean(KEY_DARK_BETWEEN, true)
+        set(v) = prefs.edit().putBoolean(KEY_DARK_BETWEEN, v).apply()
+
+    /**
      * `AudioGuidance.BLUETOOTH_AUDIO` del Navigation SDK: acceso di default (DESIGN 1.6, verifica
      * del 14/12: l'SDK non apre l'HFP); M7 confronta acceso e spento.
      */
@@ -131,6 +142,7 @@ class NavPrefs(context: Context) {
         /** Nome del file delle preferenze, escluso dal backup. */
         const val FILE = "jarvis_nav"
         private const val KEY_LENS_MODE = "lens_mode"
+        private const val KEY_DARK_BETWEEN = "dark_between_maneuvers"
         private const val KEY_BT_AUDIO = "bluetooth_audio"
         private const val KEY_MUTE_MIC = "mute_mic_during_guidance"
         private const val KEY_VOICE_CALLS = "voice_during_calls"

@@ -373,4 +373,47 @@ class LayeredLensArbiterTest {
         // Fermi in coda: il tempo stimato cresce, la finestra resta per la stessa manovra
         for (i in 1..30) assertTrue(a.decide(input(now = t0 + i * 1_000L, nav = nav.copy(timeToStepS = 60))).maneuverWindow)
     }
+
+    // ── lente nera a qualunque distanza (prova su strada del 16/12) ──
+
+    private val darkCard = LensCard("", kind = LensCard.Kind.NAV, navSeq = -1, tag = "nav:nera")
+    private fun kept(hidden: Boolean = false) = far(LensNavMode.MANEUVERS_ONLY, hidden).copy(dark = darkCard, keepDark = true)
+
+    @Test fun keepDark_longStretch_darkInsteadOfClosing_mapBackAtTheLead() {
+        val a = LayeredLensArbiter()
+        // 3 minuti dalla svolta, anche senza un fotogramma (nel nero la mappa non si disegna)
+        assertEquals(darkCard, a.decide(input(nav = kept())).card)
+        val noFrame = a.decide(input(now = t0 + 1_000, nav = kept().copy(full = null, strip = null)))
+        assertEquals(darkCard, noFrame.card)
+        assertEquals(LensLayer.NAV, noFrame.layer)
+        // Mappa a 25 s (5 s prima della finestra), finestra a 20 s
+        assertEquals(darkCard, a.decide(input(now = t0 + 2_000, nav = kept().copy(distanceToStepM = 217, timeToStepS = 26))).card)
+        assertEquals(full, a.decide(input(now = t0 + 3_000, nav = kept().copy(distanceToStepM = 208, timeToStepS = 25))).card)
+        assertEquals(LensLayer.MANEUVER, a.decide(input(now = t0 + 8_000, nav = kept().copy(distanceToStepM = 150, timeToStepS = 18))).layer)
+        // Finestra aperta ma fotogramma non ancora pronto: nera, mai sessione chiusa
+        assertEquals(darkCard, a.decide(input(now = t0 + 9_000, nav = kept().copy(distanceToStepM = 150, timeToStepS = 18, full = null, strip = null))).card)
+    }
+
+    @Test fun keepDark_otherLayersStillWin_andDarkComesBack() {
+        val a = LayeredLensArbiter()
+        val bare = kept().copy(full = null, strip = null)
+        assertEquals(content, a.decide(input(nav = bare, content = content)).card)
+        assertEquals(live, a.decide(input(now = t0 + 1_000, nav = bare, live = live)).card)
+        assertEquals(LensCard.Kind.NAV_STRIP, a.decide(input(now = t0 + 2_000, nav = kept(), live = live)).card!!.kind)
+        assertEquals(alert, a.decide(input(now = t0 + 3_000, nav = bare, alert = alert)).card)
+        assertEquals(LensLayer.CONFIRM, a.decide(input(now = t0 + 4_000, nav = bare, confirm = confirm)).layer)
+        // Live in silenzio, contenuto finito: di nuovo nera
+        assertEquals(darkCard, a.decide(input(now = t0 + 5_000, nav = bare, liveActive = true)).card)
+        // "Hey Meta": la mappa
+        assertEquals(full, a.decide(input(now = t0 + 6_000, nav = kept().copy(peek = true))).card)
+    }
+
+    @Test fun keepDark_hiddenOrAlwaysOrPrefOff_asBefore() {
+        // Nascosta (Chiudi, "Solo voce"): la sessione si chiude davvero
+        assertNull(LayeredLensArbiter().decide(input(nav = kept(hidden = true))).card)
+        // "Mappa sempre": la mappa, mai il nero
+        assertEquals(full, LayeredLensArbiter().decide(input(nav = kept().copy(mode = LensNavMode.ALWAYS))).card)
+        // Preferenza spenta: tratto lungo = niente sulla lente
+        assertNull(LayeredLensArbiter().decide(input(nav = kept().copy(keepDark = false))).card)
+    }
 }

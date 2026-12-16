@@ -87,4 +87,21 @@ class LensPolicyTest {
         assertEquals(OffAction.NONE, LensPolicy.whenOff(Status.CLOSED, busy = true, keepSession = true, navActive = true))
         assertEquals(OffAction.NONE, LensPolicy.whenOff(Status.OPENING, busy = true, keepSession = true, navActive = true))
     }
+
+    // ── lente nera della navigazione ──
+
+    @Test fun dark_neverOpensASession() {
+        for (st in listOf(Status.CLOSED, Status.LENS_OFF, Status.FAILED)) {
+            assertEquals(st.name, LensPolicy.DarkAction.OFF, LensPolicy.whenDark(st))
+        }
+        for (st in listOf(Status.READY, Status.OPENING, Status.WAITING_DEVICE, Status.RECONNECTING)) {
+            assertEquals(st.name, LensPolicy.DarkAction.KEEP, LensPolicy.whenDark(st))
+        }
+    }
+
+    @Test fun dark_pausedSessionIsLeftAfterAWhile() {
+        assertEquals(LensPolicy.DarkAction.KEEP, LensPolicy.whenDark(Status.PAUSED, 0))
+        assertEquals(LensPolicy.DarkAction.KEEP, LensPolicy.whenDark(Status.PAUSED, LensPolicy.DARK_PAUSED_MAX_MS - 1))
+        assertEquals(LensPolicy.DarkAction.OFF, LensPolicy.whenDark(Status.PAUSED, LensPolicy.DARK_PAUSED_MAX_MS))
+    }
 }
