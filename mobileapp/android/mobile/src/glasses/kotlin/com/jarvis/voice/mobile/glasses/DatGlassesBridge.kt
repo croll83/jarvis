@@ -5,28 +5,37 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.util.Log
 import androidx.activity.ComponentActivity
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -38,13 +47,17 @@ import com.jarvis.voice.glasses.GlassesLinkState
 import com.jarvis.voice.glasses.GlassesSdk
 import com.jarvis.voice.glasses.GlassesSession
 import com.jarvis.voice.glasses.Registration
+import com.jarvis.voice.mobile.R
 import com.jarvis.voice.mobile.core.JarvisRuntime
 import com.jarvis.voice.mobile.glasses.nav.Nav
 import com.jarvis.voice.mobile.glasses.nav.NavGuidance
 import com.jarvis.voice.mobile.glasses.nav.NavMetrics
+import com.jarvis.voice.mobile.glasses.nav.ui.NavUi
 import com.jarvis.voice.mobile.glasses.remote.RemoteControl
 import com.jarvis.voice.mobile.service.JarvisForegroundService
+import com.jarvis.voice.mobile.ui.AppNavigator
 import com.jarvis.voice.mobile.ui.JarvisColors
+import com.jarvis.voice.mobile.ui.SettingsGroup
 import com.jarvis.voice.mobile.ws.DialogTurn
 import com.jarvis.voice.shared.HeadState
 import kotlinx.coroutines.flow.StateFlow
@@ -88,6 +101,9 @@ object DatGlassesBridge : GlassesBridge {
             activity.startActivity(GlassesActivity.intent(activity, wizard = true))
         }
     }
+
+    /** Solo il tile; "Hey Meta" e Meta AI tornano sull'activity con i loro intent. */
+    override fun startsFromOutside(intent: Intent): Boolean = intent.hasExtra(EXTRA_START)
 
     override fun onNewIntent(activity: ComponentActivity, intent: Intent) {
         if (HeyMeta.onIntent(activity, intent)) return
@@ -273,6 +289,17 @@ object DatGlassesBridge : GlassesBridge {
         NavNotification.decorate(builder)
     }
 
+    // ── Schermate: la navigazione ha un ingresso solo, NavUi (DESIGN-ux-app.md 4.4) ─────────
+
+    override fun ownsRoute(route: String): Boolean = route.startsWith(NavUi.PREFIX)
+
+    @Composable
+    override fun ModuleScreen(route: String, nav: AppNavigator) = NavUi.Screen(route, nav)
+
+    @Composable
+    override fun HomeTop(modifier: Modifier, nav: AppNavigator) = NavUi.HomeTop(modifier, nav)
+
+    @OptIn(ExperimentalLayoutApi::class)
     @Composable
     override fun HomeActions(modifier: Modifier) {
         val context = LocalContext.current
@@ -290,65 +317,98 @@ object DatGlassesBridge : GlassesBridge {
 
         Column(modifier.padding(horizontal = 28.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             if (registration != Registration.REGISTERED) {
-                OutlinedButton(onClick = { context.startActivity(GlassesActivity.intent(context, wizard = true)) }) {
+                OutlinedButton(
+                    onClick = { context.startActivity(GlassesActivity.intent(context, wizard = true)) },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
                     Text("Configura gli occhiali")
                 }
                 return@Column
             }
             val busy = live || (state != HeadState.IDLE && state != HeadState.ERROR)
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                val big = Modifier.heightIn(min = 48.dp)
                 if (busy) {
                     Button(
                         onClick = { GlassesLink.closeFromLens() },
                         colors = ButtonDefaults.buttonColors(containerColor = JarvisColors.red),
+                        modifier = big,
                     ) { Text(if (live) "Chiudi live occhiali" else "Ferma occhiali") }
                 } else {
                     // Servizio senza microfono: si riarma (app visibile) e l'ingresso parte subito dopo
-                    OutlinedButton(onClick = { startFromApp(context, GlassesLink.Mode.TURN) }, enabled = attached) {
-                        Text("👓 Parla")
-                    }
+                    OutlinedButton(
+                        onClick = { startFromApp(context, GlassesLink.Mode.TURN) }, enabled = attached, modifier = big,
+                    ) { GlassesLabel("Parla", "Parla dagli occhiali") }
                     Button(
                         onClick = { startFromApp(context, GlassesLink.Mode.LIVE) },
                         enabled = attached,
                         colors = ButtonDefaults.buttonColors(containerColor = JarvisColors.cyan),
-                    ) { Text("👓 Live") }
+                        modifier = big,
+                    ) { GlassesLabel("Live", "Live dagli occhiali") }
                 }
             }
             Spacer(Modifier.height(6.dp))
             Text(
                 text = audioWarning ?: healthWarning ?: lensLine(lens, lensError, attached, armed, micMuted),
                 color = if (audioWarning != null || healthWarning != null || lens == GlassesSession.Status.FAILED) JarvisColors.red else JarvisColors.textMuted,
-                fontSize = 12.sp,
+                fontSize = 13.sp,
                 textAlign = TextAlign.Center,
             )
         }
     }
 
+    /** Icona degli occhiali e testo; [spoken] è quello che legge TalkBack. */
     @Composable
-    override fun SettingsSection() {
+    private fun GlassesLabel(text: String, spoken: String) {
+        Icon(painterResource(R.drawable.ic_glasses), contentDescription = null, modifier = Modifier.size(22.dp))
+        Spacer(Modifier.width(8.dp))
+        Text(text, Modifier.semantics { contentDescription = spoken })
+    }
+
+    /** Card "Occhiali Meta": stato e tre pulsanti, affiancati da 600 dp in su. */
+    @Composable
+    override fun SettingsSection(nav: AppNavigator) {
         val context = LocalContext.current
         val registration by GlassesSdk.registration.collectAsState()
         val devices by GlassesSdk.devices.collectAsState()
         val g = devices.values.firstOrNull()
-        Spacer(Modifier.height(18.dp))
-        Column(
-            Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(JarvisColors.panel).padding(14.dp),
-        ) {
-            Text("Occhiali Meta", color = JarvisColors.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
-            Spacer(Modifier.height(4.dp))
+        // Le preferenze della configurazione guidata non avvisano: si rileggono al ritorno
+        val tick = rememberResumeTick()
+        val wizard = remember(tick, registration) {
+            wizardStatus(GlassesLink.prefs.onboardingDone, GlassesLink.prefs.onboardingStep, WIZARD_STEPS)
+        }
+        SettingsGroup("Occhiali Meta") {
             Text(
-                "Registrazione: ${registration.label()}" +
-                    (g?.let { "\n${it.name.ifEmpty { it.model }}, firmware ${it.firmware.ifEmpty { "?" }}, batteria ${it.batteryPct}%" } ?: ""),
-                color = JarvisColors.textMuted, fontSize = 12.sp,
+                glassesStatusLine(registration, g?.link, g?.batteryPct),
+                color = JarvisColors.textMuted, fontSize = 13.sp,
             )
             Spacer(Modifier.height(10.dp))
-            Row {
-                OutlinedButton(onClick = { context.startActivity(GlassesActivity.intent(context, wizard = false)) }) {
-                    Text("Impostazioni occhiali")
+            BoxWithConstraints {
+                // Margini della schermata (40 dp) e della card (28 dp): 600 dp di schermo sono 532 qui dentro
+                val row = maxWidth >= 532.dp && LocalDensity.current.fontScale < 1.3f
+                val tiles: @Composable (Modifier) -> Unit = { m ->
+                    NavTile(
+                        R.drawable.ic_gl_tune, JarvisColors.cyan, "Impostazioni occhiali",
+                        "Avvio, lente, fotocamera", m, stacked = row,
+                    ) { context.startActivity(GlassesActivity.intent(context, wizard = false)) }
+                    NavTile(
+                        R.drawable.ic_gl_navigation, JarvisColors.green, "Impostazioni navigazione",
+                        NavUi.settingsSummary().ifEmpty { "Preferiti, percorsi, voce" }, m, stacked = row,
+                    ) { nav.open(NavUi.SETTINGS) }
+                    NavTile(
+                        R.drawable.ic_gl_wizard, JarvisColors.purple, "Configurazione guidata", wizard, m, stacked = row,
+                    ) { context.startActivity(GlassesActivity.intent(context, wizard = true)) }
                 }
-                Spacer(Modifier.width(8.dp))
-                OutlinedButton(onClick = { context.startActivity(GlassesActivity.intent(context, wizard = true)) }) {
-                    Text("Configurazione guidata")
+                if (row) {
+                    Row(
+                        Modifier.fillMaxWidth().height(IntrinsicSize.Min),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) { tiles(Modifier.weight(1f).fillMaxHeight()) }
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) { tiles(Modifier) }
                 }
             }
         }
@@ -385,7 +445,7 @@ fun GlassesLinkState.label(): String = when (this) {
 /** Etichetta italiana dello stato di registrazione. */
 fun Registration.label(): String = when (this) {
     Registration.UNKNOWN -> "da verificare"
-    Registration.UNAVAILABLE -> "non disponibile (Meta AI assente o Developer Mode spenta?)"
+    Registration.UNAVAILABLE -> "non disponibile (controlla Meta AI con la configurazione guidata)"
     Registration.AVAILABLE -> "non registrata"
     Registration.REGISTERING -> "in corso..."
     Registration.REGISTERED -> "registrata"

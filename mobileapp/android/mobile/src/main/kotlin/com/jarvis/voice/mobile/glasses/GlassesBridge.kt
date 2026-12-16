@@ -9,6 +9,7 @@ import androidx.compose.ui.Modifier
 import androidx.core.app.NotificationCompat
 import androidx.lifecycle.LifecycleService
 import com.google.android.gms.wearable.Wearable
+import com.jarvis.voice.mobile.ui.AppNavigator
 import com.jarvis.voice.mobile.ws.DialogTurn
 import com.jarvis.voice.shared.wear.DataLayer
 import com.jarvis.voice.shared.wear.WatchGlasses
@@ -123,11 +124,28 @@ interface GlassesBridge {
     /** Ritocchi alla notifica del foreground service (glasses: visibile sulla schermata di blocco). */
     fun decorateServiceNotification(builder: NotificationCompat.Builder) {}
 
+    /**
+     * [intent] fa partire da solo un turno o una live (glasses: tile "Jarvis occhiali"): MainActivity
+     * torna alla home prima di passarlo a [onNewIntent]. Standard: mai.
+     */
+    fun startsFromOutside(intent: Intent): Boolean = false
+
+    /** Home, sotto la barra in alto: ricerca e navigazione in corso. Standard: niente. */
+    @Composable
+    fun HomeTop(modifier: Modifier, nav: AppNavigator)
+
     /** Comandi degli occhiali nella home (sotto il volto). */
     @Composable
     fun HomeActions(modifier: Modifier)
 
-    /** Sezione nelle impostazioni dell'app. */
+    /** Card nelle impostazioni dell'app. Standard: niente. */
     @Composable
-    fun SettingsSection()
+    fun SettingsSection(nav: AppNavigator)
+
+    /** La build conosce questa rotta (schermate fuori dal guscio). Standard: false. */
+    fun ownsRoute(route: String): Boolean
+
+    /** Schermata di una rotta propria, a tutta finestra. */
+    @Composable
+    fun ModuleScreen(route: String, nav: AppNavigator)
 }
