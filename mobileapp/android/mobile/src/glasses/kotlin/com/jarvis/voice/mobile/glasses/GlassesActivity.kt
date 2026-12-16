@@ -6,19 +6,14 @@ import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.darkColorScheme
-import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.graphics.Color
 import com.jarvis.voice.glasses.GlassesSdk
 import com.jarvis.voice.mobile.ui.AuroraBackground
-import com.jarvis.voice.mobile.ui.JarvisColors
-import com.jarvis.voice.mobile.ui.JarvisText
+import com.jarvis.voice.mobile.ui.JarvisTheme
 
 /**
  * Occhiali Meta (build "glasses"): configurazione guidata al primo avvio (riapribile dalle
@@ -41,7 +36,7 @@ class GlassesActivity : ComponentActivity() {
         val requested = if (intent.hasExtra(EXTRA_WIZARD)) intent.getBooleanExtra(EXTRA_WIZARD, false) else null
         val wizard = opensWizard(requested, GlassesLink.prefs.onboardingDone)
         setContent {
-            GlassesTheme {
+            JarvisTheme {
                 AuroraBackground {
                     var showWizard by rememberSaveable { mutableStateOf(wizard) }
                     // Salvato a parte: il ritorno da Meta AI cambia l'intent, e dopo una piega non si
@@ -92,19 +87,3 @@ class GlassesActivity : ComponentActivity() {
  * il processo ripartito) decide lo stato: la configurazione non finita riprende dov'era.
  */
 internal fun opensWizard(requested: Boolean?, onboardingDone: Boolean): Boolean = requested ?: !onboardingDone
-
-/** Stessi colori di MainActivity. */
-@Composable
-fun GlassesTheme(content: @Composable () -> Unit) {
-    MaterialTheme(
-        colorScheme = darkColorScheme(
-            primary = JarvisColors.cyan,
-            onPrimary = Color(0xFF04141C),
-            secondary = JarvisColors.purple,
-            background = JarvisColors.bgTop,
-            surface = JarvisColors.bgMid,
-            onSurface = JarvisColors.textPrimary,
-            onBackground = JarvisColors.textPrimary,
-        ),
-    ) { JarvisText(content) }
-}

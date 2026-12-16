@@ -37,10 +37,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.lifecycleScope
 import com.jarvis.voice.mobile.glasses.GlassesLink
-import com.jarvis.voice.mobile.glasses.GlassesTheme
 import com.jarvis.voice.mobile.ui.AuroraBackground
 import com.jarvis.voice.mobile.ui.JarvisColors
 import kotlinx.coroutines.launch
+import com.jarvis.voice.mobile.ui.JarvisTheme
 
 /**
  * Approvazione di un abbinamento del telecomando: Marco scrive il codice che vede sulla lente (il
@@ -71,7 +71,7 @@ class PairApproveActivity : ComponentActivity() {
             loading.value = false
         }
         setContent {
-            GlassesTheme {
+            JarvisTheme {
                 AuroraBackground {
                     val req by RemoteControl.pairRequest.collectAsState()
                     val msg by message

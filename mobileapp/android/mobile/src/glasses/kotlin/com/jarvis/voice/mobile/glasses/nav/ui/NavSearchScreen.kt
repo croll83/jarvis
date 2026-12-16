@@ -53,8 +53,10 @@ import com.jarvis.voice.mobile.glasses.nav.NavLocalSearch
 import com.jarvis.voice.mobile.glasses.nav.NavModeRule
 import com.jarvis.voice.mobile.glasses.nav.NavSearchStatus
 import com.jarvis.voice.mobile.glasses.nav.NavTarget
+import com.jarvis.voice.mobile.glasses.rememberResumeTick
 import com.jarvis.voice.mobile.ui.AppNavigator
 import com.jarvis.voice.mobile.ui.JarvisColors
+import com.jarvis.voice.mobile.ui.WIDE_LAYOUT
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -80,7 +82,7 @@ internal fun NavSearchAndPlace(placeRoute: Boolean, nav: AppNavigator) {
         nav.open(NavUi.PLACE)
     }
     BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding(), contentAlignment = Alignment.TopCenter) {
-        if (maxWidth >= WIDE) {
+        if (maxWidth >= WIDE_LAYOUT) {
             Row(Modifier.fillMaxSize()) {
                 NavSearchPane(nav, model, adding = false, keyboard = !placeRoute, Modifier.weight(0.45f).fillMaxHeight(), ::pick)
                 Box(Modifier.width(1.dp).fillMaxHeight().background(JarvisColors.panelBorder))
