@@ -35,8 +35,8 @@ interface NavEngine {
     fun termsAccepted(): Boolean
 
     /**
-     * Mostra i termini Google (`showTermsAndConditionsDialog`). Serve una Activity: si fa dalla
-     * schermata Navigazione del telefono, mai da telefono bloccato. [onResult] sul thread principale.
+     * Mostra i termini Google (`showTermsAndConditionsDialog`). Serve una Activity: si fa dal
+     * telefono (Avvia o impostazioni della navigazione), mai da telefono bloccato. [onResult] sul thread principale.
      */
     fun showTerms(activity: Activity, onResult: (accepted: Boolean) -> Unit)
 

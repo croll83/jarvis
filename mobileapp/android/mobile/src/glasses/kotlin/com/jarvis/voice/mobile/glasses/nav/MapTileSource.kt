@@ -4,7 +4,7 @@ import android.graphics.Bitmap
 
 /*
  * Tile 2D di Google Map Tiles API (DESIGN-navigazione.md, 1.3). INTERFACCIA FISSATA: la usa solo il
- * disegno, ma la schermata di debug e la strumentazione leggono [MapTileSource.stats].
+ * disegno, ma l'area Sviluppo e la strumentazione leggono [MapTileSource.stats].
  */
 
 /** Tile in coordinate Web Mercator (schema XYZ di `.../v1/2dtiles/{z}/{x}/{y}`). */
@@ -63,7 +63,7 @@ interface MapTileSource {
      */
     fun peek(key: TileKey): Bitmap?
 
-    /** Scarica [key] (o lo prende dalla cache); null su errore. Per la schermata di debug e i test. */
+    /** Scarica [key] (o lo prende dalla cache); null su errore. Per i test. */
     suspend fun fetch(key: TileKey): Bitmap?
 
     /**
