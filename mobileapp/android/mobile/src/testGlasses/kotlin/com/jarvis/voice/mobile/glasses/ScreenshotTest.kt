@@ -45,6 +45,7 @@ import com.jarvis.voice.mobile.glasses.nav.NavFavorite
 import com.jarvis.voice.mobile.glasses.nav.NavFavoriteType
 import com.jarvis.voice.mobile.glasses.nav.NavFix
 import com.jarvis.voice.mobile.glasses.nav.NavPlace
+import com.jarvis.voice.mobile.glasses.nav.NavPrefs
 import com.jarvis.voice.mobile.glasses.nav.NavResumeRecord
 import com.jarvis.voice.mobile.glasses.nav.NavSearchState
 import com.jarvis.voice.mobile.glasses.nav.NavSearchStatus
@@ -69,6 +70,8 @@ import com.jarvis.voice.mobile.ws.DialogTurn
 import com.jarvis.voice.mobile.ws.JarvisController
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeFalse
 import org.junit.Assume.assumeTrue
 import org.junit.Rule
@@ -320,6 +323,25 @@ class ScreenshotTest(private val size: Size) {
         compose.onNodeWithText("Salvato").assertExists()
         back()
         compose.onNodeWithText("Dove andiamo?").assertExists()
+    }
+
+    /** "Lente spenta fra le svolte" in Sviluppo: si spegne, e "Ripristina" la riaccende. */
+    @Test fun darkSwitchInDev() {
+        assumeTrue(size == Size.COVER)
+        val prefs = NavPrefs(app)
+        compose.setContent { JarvisTheme { NavUi.Screen(NavUi.SETTINGS, nav) } }
+        settle()
+        toDev()
+        openDev()
+        assertTrue(prefs.darkBetweenManeuvers)
+        scrollTo("Lente spenta fra le svolte")
+        compose.onNodeWithText("Lente spenta fra le svolte").performClick()
+        settle()
+        assertFalse(prefs.darkBetweenManeuvers)
+        scrollTo("Ripristina i valori consigliati")
+        compose.onNodeWithText("Ripristina i valori consigliati").performClick()
+        settle()
+        assertTrue(prefs.darkBetweenManeuvers)
     }
 
     /** Fold aperto: toccare un posto in fondo all'elenco apre la scheda accanto e l'elenco non si muove. */

@@ -86,6 +86,7 @@ internal fun simOrigin(favorites: List<NavFavorite>, chosenId: String?): NavFavo
 internal fun NavDevSection(hasKey: Boolean) {
     val ctx = LocalContext.current
     val prefs = remember { NavPrefs(ctx) }
+    var darkBetween by remember { mutableStateOf(prefs.darkBetweenManeuvers) }
     var linkBoost by remember { mutableStateOf(prefs.linkBoost) }
     var reducedFrame by remember { mutableStateOf(prefs.reducedFrame) }
     var btAudio by remember { mutableStateOf(prefs.bluetoothAudio) }
@@ -98,6 +99,14 @@ internal fun NavDevSection(hasKey: Boolean) {
     Simulation(prefs, speed, { speed = it; prefs.simulationSpeed = it }, inPlace, { inPlace = it; prefs.simulateInPlace = it })
 
     DevTitle("Lente e voce")
+    SwitchRow(
+        "Lente spenta fra le svolte",
+        "Con \"Solo vicino alle svolte\": lente nera e occhiali ancora di Jarvis. Spento: fra svolte lontane torna la home di Meta.",
+        darkBetween,
+    ) {
+        darkBetween = it
+        prefs.darkBetweenManeuvers = it
+    }
     SwitchRow("Collegamento veloce", "Chiede al DAT il Bluetooth classico (come la fotocamera) finché la mappa serve.", linkBoost) {
         linkBoost = it
         prefs.linkBoost = it
@@ -128,8 +137,10 @@ internal fun NavDevSection(hasKey: Boolean) {
     }) { Text("Esporta log") }
 
     DevTitle("Valori consigliati")
-    Note("Collegamento veloce, fotogramma ridotto e audio Bluetooth accesi, microfono muto e \"Simula\" nella scheda spenti, velocità x1.")
+    Note("Lente spenta fra le svolte, collegamento veloce, fotogramma ridotto e audio Bluetooth accesi, microfono muto e \"Simula\" nella scheda spenti, velocità x1.")
     OutlinedButton(onClick = {
+        darkBetween = true
+        prefs.darkBetweenManeuvers = true
         linkBoost = true
         prefs.linkBoost = true
         reducedFrame = true
