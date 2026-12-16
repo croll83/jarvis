@@ -22,11 +22,14 @@ class NavLensVisibility {
     private var shown = Shown.NONE
     /** Mappa tolta da fuori (sessione caduta) mentre la volevamo: da qui conta ancora per il lookback. */
     private var mapLostAt: Long? = null
+    /** La lente è andata giù mentre era nera, e da allora niente di nuovo. */
+    private var darkLost = false
 
     /** Card mandata alla lente a [nowMs]: mappa (anche banda o arrivo), lente nera, altro. */
     @Synchronized
     fun onShown(nowMs: Long, what: Shown) {
         shown = what
+        darkLost = false
         if (what != Shown.NONE) mapLostAt = null
     }
 
@@ -38,8 +41,22 @@ class NavLensVisibility {
     fun onLensDown(nowMs: Long, mapStillWanted: Boolean) {
         if (shown == Shown.MAP && mapStillWanted) mapLostAt = nowMs
         else if (shown != Shown.NONE) mapLostAt = null
+        if (shown != Shown.NONE) darkLost = shown == Shown.DARK
         shown = Shown.NONE
     }
+
+    /** Sessione riaperta: una caduta da qui in poi non è più quella della lente nera. */
+    @Synchronized
+    fun onOpened() {
+        darkLost = false
+    }
+
+    /**
+     * La lente è nera, o lo era quando è andata giù: chi riceve la caduta (1,5 s dopo, verifica di
+     * GlassesSession) la tratta come "già spenta" ([DefaultNavLensRecovery.onDarkLost]).
+     */
+    @Synchronized
+    fun darkNowOrLost(): Boolean = shown == Shown.DARK || darkLost
 
     /** La mappa è sulla lente adesso. */
     @Synchronized
@@ -66,5 +83,6 @@ class NavLensVisibility {
     fun reset() {
         shown = Shown.NONE
         mapLostAt = null
+        darkLost = false
     }
 }

@@ -96,6 +96,11 @@ object GlassesControls {
          * nessun gesto la dà più ([decideNavTap]): resta per il telefono e per usi futuri.
          */
         HIDE_NAV,
+        /**
+         * Navigazione, lente nera: gli occhiali tornano a Meta (sessione chiusa, o il solo Display con
+         * la fotocamera calda). La mappa non è nascosta: torna alla prossima manovra.
+         */
+        RELEASE_DARK,
         /** Navigazione: domanda locale "Fermo la navigazione?" col fuoco su Annulla. */
         ASK_STOP_NAV,
         /**
@@ -194,9 +199,15 @@ object GlassesControls {
      * ma se il DAT lo consegnasse all'app come Back (consumeBack) la mappa deve chiudersi lo
      * stesso, non solo "DISMISS" (review della 0.7.3, punto 8). Con la mappa sulla lente ([layer]
      * NAV o MANEUVER), senza turno né live: [Action.HIDE_NAV]. null = non è la mappa: decide [decide].
+     *
+     * [dark] = sulla lente c'è solo il nero fra due manovre: come il medio che chiude la sessione,
+     * [Action.RELEASE_DARK], anche con una live in silenzio (che continua). Con HIDE_NAV la mappa
+     * sarebbe nascosta senza che Marco l'abbia mai vista, e con una live Back non farebbe niente: la
+     * lente nera terrebbe gli occhiali senza modo di uscirne.
      */
-    fun decideNavBack(layer: LensLayer?, busy: Boolean, live: Boolean): Action? {
+    fun decideNavBack(layer: LensLayer?, busy: Boolean, live: Boolean, dark: Boolean = false): Action? {
         val onMap = layer == LensLayer.NAV || layer == LensLayer.MANEUVER
+        if (onMap && dark) return Action.RELEASE_DARK
         return if (onMap && !busy && !live) Action.HIDE_NAV else null
     }
 
