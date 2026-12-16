@@ -10,7 +10,6 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.jarvis.voice.mobile.R
 import com.jarvis.voice.mobile.glasses.nav.Nav
-import com.jarvis.voice.mobile.glasses.nav.NavDebugActivity
 import com.jarvis.voice.mobile.glasses.nav.NavLog
 import com.jarvis.voice.mobile.glasses.nav.NavStartActivity
 
@@ -64,7 +63,7 @@ object NavNotification {
     /**
      * "Navigazione interrotta, tocca per riprendere" (DESIGN 1.8 e 2f): il processo è morto a
      * navigazione reale in corso (record di [com.jarvis.voice.mobile.glasses.nav.NavResume] ancora
-     * valido). Il tocco apre la schermata Navigazione che la riprende (app in primo piano: il
+     * valido). Il tocco apre [NavStartActivity], che la riprende e poi apre Jarvis (primo piano: il
      * servizio dell'SDK e la posizione partono senza i limiti del background). Testo senza la
      * destinazione: la notifica si vede sulla schermata di blocco. Thread qualsiasi.
      */
@@ -73,7 +72,7 @@ object NavNotification {
         runCatching {
             nm.createNotificationChannel(NotificationChannel(CHANNEL_NAV, "Navigazione", NotificationManager.IMPORTANCE_DEFAULT))
             val open = PendingIntent.getActivity(
-                context, 14, NavDebugActivity.resumeIntent(context),
+                context, 14, NavStartActivity.resumeIntent(context),
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
             )
             val n = NotificationCompat.Builder(context, CHANNEL_NAV)

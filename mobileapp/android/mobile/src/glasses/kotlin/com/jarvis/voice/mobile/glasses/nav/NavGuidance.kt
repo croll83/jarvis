@@ -81,7 +81,7 @@ object NavGuidance {
         ERR_TERMS_NOT_ACCEPTED -> if (termsAccepted) {
             NavFailure(NavError.NETWORK, "Controllo dei termini Google fallito, riprovo", retry = true)
         } else {
-            NavFailure(NavError.TERMS_NOT_ACCEPTED, "Termini Google da accettare nella schermata Navigazione")
+            NavFailure(NavError.TERMS_NOT_ACCEPTED, "Termini di Google da accettare nelle impostazioni della navigazione")
         }
         ERR_NETWORK -> NavFailure(NavError.NETWORK, "Rete non disponibile per la navigazione, riprovo", retry = true)
         ERR_LOCATION_PERMISSION -> NavFailure(NavError.LOCATION_PERMISSION, "Permesso di posizione mancante")
