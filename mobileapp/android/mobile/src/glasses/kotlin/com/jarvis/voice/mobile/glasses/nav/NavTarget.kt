@@ -58,6 +58,21 @@ object NavShare {
     private fun enc(s: String): String = URLEncoder.encode(s, "UTF-8").replace("+", "%20")
 }
 
+/**
+ * Due destinazioni sono lo stesso posto: stesso place id, oppure, se una delle due è a coordinate,
+ * punti ([pa], [pb], null = ignoti) entro [SAME_PLACE_M] metri.
+ */
+internal fun sameDestination(a: NavDestination, pa: GeoPoint?, b: NavDestination, pb: GeoPoint?): Boolean {
+    if (a is NavDestination.Place && b is NavDestination.Place) return a.placeId == b.placeId
+    return pa != null && pb != null && NavModeRule.distanceM(pa, pb) <= SAME_PLACE_M
+}
+
+/** Punto della destinazione, null per un posto di Google (si conosce solo l'id). */
+internal fun NavDestination.pointOrNull(): GeoPoint? = (this as? NavDestination.Coordinates)?.point
+
+/** Un preferito e un risultato di Google entro tanto sono lo stesso posto. */
+private const val SAME_PLACE_M = 30
+
 /** Cosa manca prima di Avvia, in ordine. Pura: i dialoghi li fa la schermata. */
 object NavStart {
     enum class Need { KEY, TERMS, PRECISE_LOCATION, LOCATION_ON, CHANGE_DESTINATION }
@@ -79,6 +94,16 @@ object NavStart {
         !f.locationOn -> Need.LOCATION_ON
         f.navigating && !changeConfirmed -> Need.CHANGE_DESTINATION
         else -> null
+    }
+
+    /**
+     * Avvia per il posto e il mezzo già in calcolo ([running]), partito dal telefono o a voce: come a
+     * voce non si rifà il percorso e non si chiede "Cambiare destinazione?".
+     */
+    fun alreadyComputing(target: NavTarget, mode: NavTravelMode, running: NavComputing?): Boolean {
+        val d = target.destination() ?: return false
+        return running != null && running.mode == mode &&
+            sameDestination(running.destination, running.destination.pointOrNull(), d, target.point)
     }
 
     /** Mezzo di una partenza dal telefono: il preferito di Marco, altrimenti la regola dei 500 m. */

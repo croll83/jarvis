@@ -326,6 +326,28 @@ class NavEngineCoreTest {
         assertEquals(err.second + 1, r.core.navId.value)
     }
 
+    @Test fun computing_onlyARealNavigationStillRouting() {
+        val r = Rig()
+        assertNull(r.core.computing())
+        r.core.start(dest, NavTravelMode.WALKING)
+        r.poster.drain()
+        assertEquals(NavComputing(dest, NavTravelMode.WALKING), r.core.computing())
+        r.sdk.routeCallbacks.last()("OK")
+        r.poster.drain()
+        assertTrue(r.core.state.value is NavState.Guiding)
+        assertNull(r.core.computing())
+        // una simulazione non vale come partita davvero
+        r.core.startSimulated(NavSimulation(dest, NavTravelMode.DRIVING, origin, 1f))
+        r.poster.drain()
+        assertTrue(r.core.state.value is NavState.Routing)
+        assertNull(r.core.computing())
+        // calcolo scaduto: si può rifare
+        r.core.start(dest, NavTravelMode.DRIVING)
+        r.poster.advance(NavGuidance.ROUTING_TIMEOUT_MS + 1)
+        assertTrue(r.core.state.value is NavState.Error)
+        assertNull(r.core.computing())
+    }
+
     @Test fun guidanceLostBySdk_endsInError_andCleansUp() {
         val r = Rig()
         guide(r)

@@ -93,6 +93,8 @@ class GoogleNavEngine(private val app: Application) : NavEngine {
 
     override fun stop() = core.stop()
 
+    override fun computing(): NavComputing? = core.computing()
+
     override fun interrupted(): NavResumeRecord? = core.interrupted()
 
     override fun dismissInterrupted() = core.dismissInterrupted()

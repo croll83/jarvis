@@ -171,6 +171,10 @@ class NavEngineCore(
 
     fun refreshVoice() = onEngine { voice?.refresh() }
 
+    /** Vedi [NavEngine.computing]. Dal thread del motore. */
+    fun computing(): NavComputing? =
+        session?.takeIf { _state.value is NavState.Routing && it.simulation == null }?.let { NavComputing(it.destination, it.mode) }
+
     fun interrupted(): NavResumeRecord? {
         if (_state.value !is NavState.Idle) return null
         val r = NavResume.parse(platform.resumeJson) ?: return null

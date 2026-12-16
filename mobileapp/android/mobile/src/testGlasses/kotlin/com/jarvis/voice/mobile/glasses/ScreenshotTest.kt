@@ -39,6 +39,7 @@ import com.jarvis.voice.mobile.core.JarvisRuntime
 import com.jarvis.voice.mobile.glasses.nav.GeoPoint
 import com.jarvis.voice.mobile.glasses.nav.Nav
 import com.jarvis.voice.mobile.glasses.nav.NavDestination
+import com.jarvis.voice.mobile.glasses.nav.NavComputing
 import com.jarvis.voice.mobile.glasses.nav.NavEngine
 import com.jarvis.voice.mobile.glasses.nav.NavError
 import com.jarvis.voice.mobile.glasses.nav.NavFavorite
@@ -325,6 +326,36 @@ class ScreenshotTest(private val size: Size) {
         compose.onNodeWithText("Dove andiamo?").assertExists()
     }
 
+    /** Avvia per il posto già in calcolo torna alla home e basta; per un altro chiede, e parte solo col sì. */
+    @Test fun startAsksOnlyForAnotherPlace() {
+        assumeTrue(size == Size.COVER)
+        favorites()
+        val gym = NavDestination.Coordinates(GeoPoint(45.4780, 9.1230), "Palestra")
+        compose.setContent { JarvisTheme { AppRoot(homeRequests = 0) } }
+        settle()
+        compose.onNodeWithText("Palestra").performClick()
+        settle()
+        // Intanto è partita a voce per lo stesso posto
+        engine.run(gym, NavTravelMode.DRIVING)
+        compose.onNodeWithText("Avvia").performClick()
+        settle()
+        assertTrue(engine.starts.isEmpty())
+        compose.onNodeWithText("Calcolo il percorso verso Palestra").assertExists()
+        // Finita, e poi una verso un altro posto
+        engine.state.value = NavState.Idle
+        settle()
+        compose.onNodeWithText("Palestra").performClick()
+        settle()
+        engine.run(NavDestination.Place("p1", "Museo del Novecento"), NavTravelMode.DRIVING)
+        compose.onNodeWithText("Avvia").performClick()
+        settle()
+        compose.onNodeWithText("Cambiare destinazione?").assertExists()
+        assertTrue(engine.starts.isEmpty())
+        compose.onNodeWithText("Cambia").performClick()
+        settle()
+        assertEquals(listOf<NavDestination>(gym), engine.starts)
+    }
+
     /** "Lente spenta fra le svolte" in Sviluppo: si spegne, e "Ripristina" la riaccende. */
     @Test fun darkSwitchInDev() {
         assumeTrue(size == Size.COVER)
@@ -575,7 +606,18 @@ class ScreenshotTest(private val size: Size) {
         override fun hasApiKey() = true
         override fun termsAccepted() = terms
         override fun showTerms(activity: Activity, onResult: (Boolean) -> Unit) = onResult(true)
-        override fun start(destination: NavDestination, travelMode: NavTravelMode) {}
+        val starts = mutableListOf<NavDestination>()
+        private var routing: NavComputing? = null
+        override fun start(destination: NavDestination, travelMode: NavTravelMode) {
+            starts += destination
+            run(destination, travelMode)
+        }
+        /** Partita da un'altra parte: percorso in calcolo. */
+        fun run(destination: NavDestination, travelMode: NavTravelMode) {
+            routing = NavComputing(destination, travelMode)
+            state.value = NavState.Routing(destination.label, travelMode)
+        }
+        override fun computing() = routing.takeIf { state.value is NavState.Routing }
         override fun startSimulated(simulation: NavSimulation) {}
         override fun stop() {}
         override fun interrupted(): NavResumeRecord? = resume
