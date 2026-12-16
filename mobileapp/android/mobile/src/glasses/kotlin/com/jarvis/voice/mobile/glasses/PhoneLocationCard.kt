@@ -2,12 +2,7 @@ package com.jarvis.voice.mobile.glasses
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -17,12 +12,8 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import com.jarvis.voice.mobile.ui.JarvisColors
+import com.jarvis.voice.mobile.ui.SwitchRow
 
 /**
  * Riga "Posizione del telefono per Jarvis" ([PhoneGeo]): interruttore (solo nelle impostazioni,
@@ -48,9 +39,9 @@ fun PhoneLocationCard(resumeTick: Int, withSwitch: Boolean) {
     val fgsLocation = remember(resumeTick, answers) { PhoneGeo.fgsHasLocation }
 
     val why = "Nella live Jarvis riceve la posizione del telefono all'avvio, poi dopo 300 m o ogni 5 minuti: " +
-        "così sa dove sei anche fuori casa (ristoranti, meteo, \"dove sono?\"). A voce Gemini nomina al massimo " +
-        "la città o il quartiere; le coordinate esatte vanno solo a Hermes, per le richieste che dipendono dalla " +
-        "posizione. Nei turni classici non parte. Nei log dell'app solo precisione ed età, mai le coordinate."
+        "così sa dove sei anche fuori casa (ristoranti, meteo, \"dove sono?\"). A voce Jarvis nomina al massimo " +
+        "la città o il quartiere; il punto esatto va solo a Hermes, per le richieste che dipendono " +
+        "da dove sei. Nelle domande singole non parte."
     val status = when (permission) {
         PhoneGeo.Permission.PRECISE -> "Permesso: posizione precisa."
         PhoneGeo.Permission.APPROXIMATE -> "Permesso: posizione approssimativa (qualche km): basta per la città, " +
@@ -61,7 +52,7 @@ fun PhoneLocationCard(resumeTick: Int, withSwitch: Boolean) {
     }
     val extra = buildList {
         if (permission != PhoneGeo.Permission.NONE && !locationOn) {
-            add("La posizione è spenta sul telefono (impostazioni rapide): nessun fix finché non la riaccendi.")
+            add("La posizione è spenta sul telefono (impostazioni rapide): finché non la riaccendi Jarvis non sa dove sei.")
         }
         if (enabled && permission != PhoneGeo.Permission.NONE && attached) {
             add(
@@ -73,21 +64,16 @@ fun PhoneLocationCard(resumeTick: Int, withSwitch: Boolean) {
     }.joinToString("\n")
 
     if (withSwitch) {
-        Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Text("Posizione del telefono per Jarvis", color = JarvisColors.textPrimary, fontSize = 14.sp)
-                Text(why, color = JarvisColors.textMuted, fontSize = 12.sp)
-            }
-            Switch(
-                checked = enabled,
-                onCheckedChange = {
-                    enabled = it
-                    prefs.phoneLocation = it
-                    if (it) DatGlassesBridge.rearmIfNeeded(ctx)
-                },
-                modifier = Modifier.padding(start = 12.dp),
-            )
-        }
+        SwitchRow(
+            title = "Posizione del telefono per Jarvis",
+            subtitle = why,
+            checked = enabled,
+            onChange = {
+                enabled = it
+                prefs.phoneLocation = it
+                if (it) DatGlassesBridge.rearmIfNeeded(ctx)
+            },
+        )
     }
     CheckCard(
         state = when {

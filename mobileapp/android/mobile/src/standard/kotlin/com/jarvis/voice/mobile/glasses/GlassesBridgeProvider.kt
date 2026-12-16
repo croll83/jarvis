@@ -9,6 +9,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.core.app.NotificationCompat
 import androidx.lifecycle.LifecycleService
+import com.jarvis.voice.mobile.ui.AppNavigator
 import com.jarvis.voice.mobile.ws.DialogTurn
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -32,9 +33,17 @@ private object NoGlassesBridge : GlassesBridge {
     override fun beforePhoneTurn() {}
     override fun notificationActions(context: Context): List<NotificationCompat.Action> = emptyList()
 
+    override fun ownsRoute(route: String): Boolean = false
+
+    @Composable
+    override fun HomeTop(modifier: Modifier, nav: AppNavigator) {}
+
     @Composable
     override fun HomeActions(modifier: Modifier) {}
 
     @Composable
-    override fun SettingsSection() {}
+    override fun SettingsSection(nav: AppNavigator) {}
+
+    @Composable
+    override fun ModuleScreen(route: String, nav: AppNavigator) {}
 }

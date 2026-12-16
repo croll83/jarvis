@@ -458,7 +458,7 @@ class JarvisController(
             if (ws != null) return
             if (!config.isConfigured) {
                 Log.w(tag, "Orchestrator non configurato (URL mancante)")
-                flashError("Configura l'indirizzo dell'orchestratore nelle impostazioni")
+                flashError("Scrivi l'indirizzo di Jarvis nelle impostazioni")
                 return
             }
             setState(HeadState.CONNECTING)
@@ -583,7 +583,7 @@ class JarvisController(
                 Log.w(tag, "server error: $m")
                 // Non interrompere la riproduzione in corso; altrove segnala l'errore all'utente.
                 if (_state.value != HeadState.SPEAKING && hub == null && pending == null) {
-                    flashError(m?.takeIf { it.isNotBlank() } ?: "Errore dall'orchestratore")
+                    flashError(m?.takeIf { it.isNotBlank() } ?: "Errore di Jarvis")
                 }
             }
             MsgType.TRANSCRIPT -> onTranscript(msg.optString("text"))
@@ -641,8 +641,8 @@ class JarvisController(
             if (hub != null) endHubSession(null, EndReason.ERROR)
             val msg = when {
                 code == 401 || code == 403 -> "Accesso negato: token non valido o mancante"
-                code != null && code >= 500 -> "Errore dell'orchestratore ($code)"
-                else -> "Orchestratore irraggiungibile. Controlla rete e VPN."
+                code != null && code >= 500 -> "Errore di Jarvis ($code)"
+                else -> "Jarvis non è raggiungibile. Controlla rete e VPN."
             }
             flashError(msg)
         }
@@ -1322,7 +1322,7 @@ class JarvisController(
                 localPlayer.stop()
                 if (s == HeadState.CONNECTING) {
                     ws?.cancel(); ws = null
-                    flashError("Timeout: l'orchestratore non risponde")
+                    flashError("Jarvis non risponde")
                 } else {
                     setState(HeadState.IDLE)
                 }
@@ -1357,7 +1357,7 @@ class JarvisController(
 
     companion object {
         private const val FW = "android-mobile-0.1.0"
-        private const val MAX_HISTORY = 10
+        private const val MAX_HISTORY = 50
         private const val TRIGGER_LISTEN_DELAY_MS = 800L  // attesa fine coda TTS prima del multiturn
         private const val ERROR_FLASH_MS = 3600L          // durata visualizzazione messaggio d'errore
         private const val FALLBACK_WAIT_MS = 5_000L       // attesa del ripiego dell'orchestrator dopo hub_rejected/unreachable
