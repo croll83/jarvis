@@ -1,23 +1,32 @@
 package com.jarvis.voice.mobile.ui
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.ProvideTextStyle
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -36,8 +45,10 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import com.jarvis.voice.mobile.R
 
@@ -45,6 +56,15 @@ import com.jarvis.voice.mobile.R
  * Pezzi comuni delle schermate (DESIGN-ux-app.md 4.2). FIRME FISSATE: le usano il guscio e la
  * navigazione. Bersagli di almeno 48 dp, altezze minime e mai fisse (caratteri ingranditi).
  */
+
+/**
+ * Interlinea in proporzione al carattere. Quella di Material3 (24 sp fissi) allunga di un terzo i
+ * testi piccoli delle opzioni. Sta alla radice delle due Activity e vale per ogni [Text] dentro.
+ */
+@Composable
+fun JarvisText(content: @Composable () -> Unit) {
+    ProvideTextStyle(TextStyle(lineHeight = 1.35.em, letterSpacing = 0.2.sp), content)
+}
 
 /** Testata di una schermata interna: freccia Indietro, titolo, azioni a destra. */
 @Composable
@@ -64,6 +84,35 @@ fun ScreenHeader(
             modifier = Modifier.weight(1f).padding(start = 4.dp).semantics { heading() },
         )
         actions()
+    }
+}
+
+/** Larghezza massima delle schermate di opzioni. */
+private val PAGE_WIDTH = 640.dp
+
+/**
+ * Schermata di opzioni a tutta finestra: testata ferma, contenuto che scorre al centro (al più 640
+ * dp), [bottomBar] in fondo. Margini di sistema e tastiera sono già compresi.
+ */
+@Composable
+fun SettingsPage(
+    title: String,
+    onBack: () -> Unit,
+    scroll: ScrollState = rememberScrollState(),
+    bottomBar: @Composable () -> Unit = {},
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    Box(Modifier.fillMaxSize().safeDrawingPadding(), contentAlignment = Alignment.TopCenter) {
+        Column(Modifier.widthIn(max = PAGE_WIDTH + 40.dp).fillMaxSize()) {
+            ScreenHeader(title, onBack, Modifier.padding(horizontal = 8.dp))
+            Column(
+                Modifier.weight(1f).fillMaxWidth().verticalScroll(scroll).padding(horizontal = 20.dp),
+            ) {
+                content()
+                Spacer(Modifier.height(24.dp))
+            }
+            bottomBar()
+        }
     }
 }
 

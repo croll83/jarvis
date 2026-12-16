@@ -18,6 +18,7 @@ import androidx.compose.ui.graphics.Color
 import com.jarvis.voice.glasses.GlassesSdk
 import com.jarvis.voice.mobile.ui.AuroraBackground
 import com.jarvis.voice.mobile.ui.JarvisColors
+import com.jarvis.voice.mobile.ui.JarvisText
 
 /**
  * Occhiali Meta (build "glasses"): configurazione guidata al primo avvio (riapribile dalle
@@ -37,17 +38,22 @@ class GlassesActivity : ComponentActivity() {
         // Un avvio a voce arriva a MainActivity (launcher); qui solo per sicurezza, se Meta AI
         // riportasse in primo piano questa activity invece della radice del task
         if (savedInstanceState == null && !HeyMeta.onIntent(this, intent, claimService = true)) GlassesSdk.handleIntent(this, intent)
-        val wizard = intent.getBooleanExtra(EXTRA_WIZARD, false) || !GlassesLink.prefs.onboardingDone
+        val requested = if (intent.hasExtra(EXTRA_WIZARD)) intent.getBooleanExtra(EXTRA_WIZARD, false) else null
+        val wizard = opensWizard(requested, GlassesLink.prefs.onboardingDone)
         setContent {
             GlassesTheme {
                 AuroraBackground {
                     var showWizard by rememberSaveable { mutableStateOf(wizard) }
+                    // Salvato a parte: il ritorno da Meta AI cambia l'intent, e dopo una piega non si
+                    // saprebbe più che la configurazione era stata aperta da queste impostazioni
+                    var fromSettings by rememberSaveable { mutableStateOf(false) }
                     if (showWizard) {
-                        OnboardingScreen(resumes.intValue, onDone = { if (wizard) finish() else showWizard = false })
+                        val leave = { if (fromSettings) showWizard = false else finish() }
+                        OnboardingScreen(resumes.intValue, onDone = leave, onBack = leave)
                     } else {
                         GlassesSettingsScreen(
                             resumes.intValue,
-                            onWizard = { showWizard = true },
+                            onWizard = { fromSettings = true; showWizard = true },
                             onClose = { finish() },
                         )
                     }
@@ -80,6 +86,13 @@ class GlassesActivity : ComponentActivity() {
     }
 }
 
+/**
+ * Cosa apre [GlassesActivity]: la configurazione guidata se è stata chiesta ([requested] true), le
+ * impostazioni se sono state chieste loro (false). Se l'intent non lo dice (ritorno da Meta AI con
+ * il processo ripartito) decide lo stato: la configurazione non finita riprende dov'era.
+ */
+internal fun opensWizard(requested: Boolean?, onboardingDone: Boolean): Boolean = requested ?: !onboardingDone
+
 /** Stessi colori di MainActivity. */
 @Composable
 fun GlassesTheme(content: @Composable () -> Unit) {
@@ -93,6 +106,5 @@ fun GlassesTheme(content: @Composable () -> Unit) {
             onSurface = JarvisColors.textPrimary,
             onBackground = JarvisColors.textPrimary,
         ),
-        content = content,
-    )
+    ) { JarvisText(content) }
 }

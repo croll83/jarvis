@@ -10,23 +10,20 @@ import android.graphics.drawable.Icon
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.OutlinedButton
@@ -45,7 +42,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.jarvis.voice.glasses.CameraPermission
@@ -58,9 +54,9 @@ import com.jarvis.voice.glasses.GlassesSession
 import com.jarvis.voice.glasses.LensAutoOff
 import com.jarvis.voice.glasses.Registration
 import com.jarvis.voice.mobile.R
-import com.jarvis.voice.mobile.core.JarvisRuntime
 import com.jarvis.voice.mobile.service.JarvisForegroundService
 import com.jarvis.voice.mobile.ui.JarvisColors
+import com.jarvis.voice.mobile.ui.SettingsPage
 import kotlinx.coroutines.launch
 
 private val STEP_TITLES = listOf(
@@ -71,25 +67,30 @@ private val STEP_TITLES = listOf(
     "Riepilogo",
 )
 
+/** Passi della configurazione guidata. */
+internal val WIZARD_STEPS = STEP_TITLES.size
+
 /**
  * Configurazione guidata degli occhiali, in cinque passi. Ogni controllo mostra OK/KO (o "?" se
  * va verificato a mano), spiega in parole semplici cosa fare e ha il suo "Riprova". Si può
- * andare avanti anche con qualcosa di KO: il riepilogo dice cosa manca.
+ * andare avanti anche con qualcosa di KO: il riepilogo dice cosa manca. Indietro (tasto di Android o
+ * freccia) torna al passo prima; dal primo passo esce con [onBack].
  */
 @Composable
-fun OnboardingScreen(resumeTick: Int, onDone: () -> Unit) {
+fun OnboardingScreen(resumeTick: Int, onDone: () -> Unit, onBack: () -> Unit) {
     // Passo corrente nelle preferenze: il ritorno da Meta AI (registrazione, permesso fotocamera)
     // può trovare il processo ucciso, e il wizard deve riaprirsi dov'era.
     var step by remember { mutableIntStateOf(GlassesLink.prefs.onboardingStep.coerceIn(0, STEP_TITLES.lastIndex)) }
+    val scroll = rememberScrollState()
+    val scope = rememberCoroutineScope()
     fun go(n: Int) {
         step = n
         GlassesLink.prefs.onboardingStep = n
+        scope.launch { scroll.scrollTo(0) }   // ogni passo si legge dall'inizio
     }
-    Column(
-        Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()
-            .padding(horizontal = 20.dp, vertical = 12.dp).verticalScroll(rememberScrollState()),
-    ) {
-        Text("Occhiali Meta", color = JarvisColors.textPrimary, fontWeight = FontWeight.Bold, fontSize = 26.sp)
+    val back = { if (step > 0) go(step - 1) else onBack() }
+    BackHandler { back() }
+    SettingsPage("Configurazione guidata", onBack = back, scroll = scroll) {
         Text(
             "Passo ${step + 1} di ${STEP_TITLES.size}: ${STEP_TITLES[step]}",
             color = JarvisColors.cyanSoft, fontSize = 15.sp,
@@ -103,11 +104,13 @@ fun OnboardingScreen(resumeTick: Int, onDone: () -> Unit) {
             else -> SummaryStep(resumeTick)
         }
         Spacer(Modifier.height(18.dp))
+        val big = Modifier.heightIn(min = 48.dp)
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            if (step > 0) OutlinedButton(onClick = { go(step - 1) }) { Text("Indietro") } else Spacer(Modifier)
+            if (step > 0) OutlinedButton(onClick = { go(step - 1) }, big) { Text("Indietro") } else Spacer(Modifier)
             if (step < STEP_TITLES.lastIndex) {
                 Button(
                     onClick = { go(step + 1) },
+                    modifier = big,
                     colors = ButtonDefaults.buttonColors(containerColor = JarvisColors.cyan),
                 ) { Text("Avanti") }
             } else {
@@ -117,11 +120,11 @@ fun OnboardingScreen(resumeTick: Int, onDone: () -> Unit) {
                         GlassesLink.prefs.onboardingStep = 0
                         onDone()
                     },
+                    modifier = big,
                     colors = ButtonDefaults.buttonColors(containerColor = JarvisColors.green),
                 ) { Text("Fine") }
             }
         }
-        Spacer(Modifier.height(24.dp))
     }
 }
 
@@ -192,7 +195,7 @@ private fun PrerequisitesStep(resumeTick: Int) {
         },
         title = "Meta Ray-Ban Display abbinati e funzionanti in Meta AI",
         detail = when {
-            g != null -> "Il DAT vede ${g.name.ifEmpty { g.model }} (${g.link.label()})."
+            g != null -> "Vedo ${g.name.ifEmpty { g.model }} (${g.link.label()})."
             !b.isNullOrEmpty() -> "Abbinati al telefono: ${b.joinToString()}. Controlla in Meta AI che rispondano (per esempio una foto)."
             b == null -> "Per controllarlo serve il permesso \"Dispositivi nelle vicinanze\" (passo 2). " +
                 "Intanto verifica in Meta AI, Dispositivi, che gli occhiali risultino collegati."
@@ -257,7 +260,7 @@ private fun PrerequisitesStep(resumeTick: Int) {
     val lowBattery = g != null && g.batteryPct in 0..9
     ManualCheck(
         id = "dat",
-        title = "Componente DAT installato sugli occhiali",
+        title = "Componente per le app installato sugli occhiali",
         detail = "Nella pagina Developer Mode di Meta AI premi Install: occhiali indossati, Meta AI aperta, " +
             "batteria degli occhiali sopra il 10% (sotto fallisce). Dura 5-10 secondi." +
             (g?.let { "\nBatteria degli occhiali ora: ${it.batteryPct}%." } ?: ""),
@@ -279,7 +282,7 @@ private fun PrerequisitesStep(resumeTick: Int) {
         },
         title = "Bluetooth: \"Chiamate\" attivo per gli occhiali",
         detail = when (hfp) {
-            true -> "Gli occhiali sono collegati anche per le chiamate (HFP)."
+            true -> "Gli occhiali sono collegati anche per le chiamate."
             false -> "Gli occhiali non risultano collegati per le chiamate. Impostazioni Bluetooth, " +
                 "rotella accanto agli occhiali, attiva \"Chiamate\". Serve per microfono e altoparlanti degli occhiali."
             null -> "Non riesco a verificarlo ora (Bluetooth spento o permesso mancante). Controlla a mano: " +
@@ -293,14 +296,14 @@ private fun PrerequisitesStep(resumeTick: Int) {
     CheckCard(
         state = CheckState.INFO,
         title = "Tailscale: lascialo acceso",
-        detail = "Su Android il DAT usa solo il Bluetooth, quindi Tailscale può restare acceso come sempre. " +
+        detail = "Gli occhiali parlano col telefono solo via Bluetooth, quindi Tailscale può restare acceso come sempre. " +
             "Tieni l'exit node su None: con un exit node gli import di foto di Meta AI possono fallire.",
     )
     CheckCard(
         state = CheckState.INFO,
         title = "Una sola app registrata alla volta",
         detail = "In Developer Mode resta registrata una sola app di terze parti: registrare un'altra app " +
-            "(un esempio di Meta, la Jarvis DAT Lab) cancella la registrazione di Jarvis, e viceversa. " +
+            "(per esempio un'app di prova) cancella la registrazione di Jarvis, e viceversa. " +
             "Se gli occhiali smettono di rispondere a Jarvis, rifai il passo 3.",
     )
 }
@@ -360,7 +363,7 @@ private fun PermissionsStep(resumeTick: Int) {
         val (title, why) = when (p) {
             Manifest.permission.RECORD_AUDIO -> "Microfono" to "Per parlare con Jarvis (turni e sessione live)."
             Manifest.permission.BLUETOOTH_CONNECT -> "Dispositivi nelle vicinanze" to
-                "Il DAT lo usa per parlare con gli occhiali: va concesso prima della registrazione."
+                "Serve per parlare con gli occhiali: va concesso prima della registrazione."
             else -> "Notifiche" to "Per la notifica di Jarvis con i comandi \"Occhiali: parla\" e \"Occhiali: live\" " +
                 "(anche dalla schermata di blocco), e per il telecomando (abbinamento, \"premi Parla\")."
         }
@@ -478,7 +481,7 @@ private fun RegistrationStep() {
     if (!initialized) {
         CheckCard(
             state = CheckState.KO,
-            title = "Toolkit degli occhiali (DAT) non avviato",
+            title = "Collegamento con gli occhiali non avviato",
             detail = initError ?: "Concedi \"Dispositivi nelle vicinanze\" al passo 2, poi riprova.",
         ) {
             OutlinedButton(onClick = { GlassesLink.init(ctx) }) { Text("Riprova") }
@@ -515,7 +518,7 @@ private fun RegistrationStep() {
         CheckCard(
             state = CheckState.UNKNOWN,
             title = "Occhiali",
-            detail = "Registrata, ma il DAT non vede ancora gli occhiali: accendili, indossali e controlla in Meta AI che siano collegati.",
+            detail = "Registrata, ma non vedo ancora gli occhiali: accendili, indossali e controlla in Meta AI che siano collegati.",
         )
     }
     if (registered && devices.isNotEmpty() && !ConnectRetry.anyEligible(devices.values)) {
@@ -625,7 +628,7 @@ private fun LensStep() {
 }
 
 private val LENS_TIPS =
-    "Cosa controllare: occhiali indossati e accesi; componente DAT installato (passo 1); firmware 130 o " +
+    "Cosa controllare: occhiali indossati e accesi; componente per le app installato (passo 1); firmware 130 o " +
         "successivo; nessun tocco sul touchpad durante la prova; nessuna altra app registrata in Developer Mode. " +
         "La card resta accesa ${LensAutoOff.TEST_CARD_MS / 1_000} secondi, poi Jarvis spegne la lente: se te la sei persa, riprova."
 
@@ -665,15 +668,15 @@ private fun SummaryStep(resumeTick: Int) {
     CheckCard(st(mic && attached), "Microfono e servizio di Jarvis", if (mic && attached) "attivi" else "concedi il microfono (passo 2) e riapri l'app")
     CheckCard(
         when (hfp) { true -> CheckState.OK; false -> CheckState.KO; null -> CheckState.UNKNOWN },
-        "Bluetooth \"Chiamate\" (HFP)",
-        "Servirà per microfono e altoparlanti degli occhiali.",
+        "Bluetooth \"Chiamate\"",
+        "Serve per microfono e altoparlanti degli occhiali.",
     )
 
     SectionTitle("Come si avvia Jarvis sugli occhiali")
     CheckCard(
         CheckState.INFO, "Dall'app",
-        "Nella schermata principale: \"👓 Live\" apre una sessione live; se l'orchestrator non la concede parte " +
-            "il turno classico, dove puoi dire \"avvia sessione live\". \"👓 Parla\" fa un turno classico.",
+        "Nella schermata principale, i pulsanti con gli occhiali: \"Live\" apre una conversazione continua; se Jarvis " +
+            "non può aprirla parte una domanda sola, dove puoi dire \"avvia sessione live\". \"Parla\" fa una domanda sola.",
     )
     CheckCard(
         CheckState.INFO, "Dalla notifica di Jarvis",
@@ -684,8 +687,8 @@ private fun SummaryStep(resumeTick: Int) {
     CheckCard(
         CheckState.INFO, "Dal tile \"Jarvis occhiali\"",
         "Nelle Impostazioni rapide: un tocco avvia " +
-            (if (prefs.tileMode == GlassesLink.Mode.LIVE) "la live" else "un turno classico") +
-            " (si cambia nelle impostazioni degli occhiali). Per aggiungerlo a mano: abbassa le Impostazioni " +
+            (if (prefs.tileMode == GlassesLink.Mode.LIVE) "la live" else "una domanda sola") +
+            " (si cambia in Impostazioni occhiali, Avvio). Per aggiungerlo a mano: abbassa le Impostazioni " +
             "rapide, matita, trascina \"Jarvis occhiali\"." + (tileResult?.let { "\n$it" } ?: ""),
     ) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -693,9 +696,9 @@ private fun SummaryStep(resumeTick: Int) {
         }
     }
     CheckCard(
-        CheckState.INFO, "Dal telecomando sulla lente (Web App)",
+        CheckState.INFO, "Dal telecomando sulla lente",
         "L'icona Jarvis nella griglia delle app degli occhiali: \"Chiedi\" o \"Live\", anche con il telefono " +
-            "bloccato in tasca. Si configura nelle impostazioni degli occhiali, sezione Telecomando: token del " +
+            "bloccato in tasca. Si configura in Impostazioni occhiali, Telecomando: codice del " +
             "telefono, \"Telecomando attivo\", \"Abbina telecomando\" e \"Prova\". Consigliati \"Mostra sopra " +
             "altre app\" (passo 2) e Jarvis tra le \"App mai in sospensione\" di Samsung." +
             if (Settings.canDrawOverlays(ctx)) "" else "\n\"Mostra sopra altre app\" non è consentito: ogni comando chiederà un tocco sul telefono.",
@@ -705,7 +708,7 @@ private fun SummaryStep(resumeTick: Int) {
         "La card mostra lo stato: ascolto, penso, parlo, live con l'ultima frase. La lente si accende solo " +
             "quando c'è qualcosa da mostrare: senza novità Jarvis la spegne (da sola resterebbe accesa e " +
             "consumerebbe batteria), a fine turno la risposta resta qualche secondo, poi la sessione si chiude " +
-            "e gli occhiali tornano a Meta AI. I tempi si cambiano nelle impostazioni degli occhiali. " +
+            "e gli occhiali tornano a Meta AI. I tempi si cambiano in Impostazioni occhiali, Lente. " +
             "Un aggiornamento che cambia solo il testo fa lampeggiare la lente, così lo noti. Comandi: un tocco " +
             "sul touchpad (o un pinch della Neural Band) fa l'azione della card (nel turno \"ho finito\" o " +
             "\"interrompi\", nella live spegne o riaccende il microfono), un doppio tocco chiude, gli swipe " +
@@ -713,17 +716,17 @@ private fun SummaryStep(resumeTick: Int) {
             "chiude Jarvis.",
     )
     CheckCard(
-        CheckState.INFO, "Orchestrator",
-        "Gli occhiali sono un dispositivo a sé, con device_id ${JarvisRuntime.config.glassesDeviceId} " +
-            "(tipo AndroidPhone). Nel pannello dell'orchestrator imposta forced_user_id e la casa, come per il telefono.",
+        CheckState.INFO, "Nel pannello di Jarvis",
+        "Per Jarvis gli occhiali sono un dispositivo a parte: nel suo pannello assegnali a te e alla casa, come il telefono." +
+            if (DevOptions.ENABLED) " Il loro identificativo è in Impostazioni occhiali, Sviluppo." else "",
     )
     CheckCard(
         CheckState.INFO, "Limiti di oggi",
         "Turni e live partono solo con il servizio di Jarvis acceso col microfono: se Android non lo concede " +
             "(telefono bloccato, servizio avviato da solo) compare la notifica \"premi Parla\". " +
             "Il tasto della fotocamera non fa ancora rispondere Jarvis da solo: scatta la foto, poi chiedi " +
-            "\"cosa vedi?\". L'avvio a voce (\"Hey Meta, apri Jarvis\") non è disponibile in Developer Mode: " +
-            "restano app, tile, notifica, telecomando e tasto della fotocamera.",
+            "\"cosa vedi?\". L'avvio a voce (\"Hey Meta, apri Jarvis\") non c'è in Developer Mode: serve la versione di " +
+            "Jarvis del canale Beta di Meta. Restano app, tile, notifica, telecomando e tasto della fotocamera.",
     )
 }
 
