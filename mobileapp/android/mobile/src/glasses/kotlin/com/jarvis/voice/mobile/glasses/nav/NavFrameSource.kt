@@ -132,7 +132,7 @@ interface NavFrameSource {
 
     /**
      * Come [render] ma restituisce una COPIA della bitmap, fatta sotto lo stesso lock del disegno
-     * (anteprima della schermata di debug a servizio spento). Mai dal thread principale.
+     * (anteprima in Sviluppo a servizio spento). Mai dal thread principale.
      */
     fun snapshot(state: NavState, fix: NavFix?, mode: NavFrameMode, nowMs: Long, options: NavRenderOptions = NavRenderOptions()): NavFrame?
 

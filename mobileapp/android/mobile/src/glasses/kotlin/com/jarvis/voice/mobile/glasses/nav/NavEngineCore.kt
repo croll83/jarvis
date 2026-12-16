@@ -208,7 +208,7 @@ class NavEngineCore(
         retryAttempt = 0
         canceledRetried = false
         if (!platform.hasApiKey()) return fail(NavError.MISSING_KEY, NavKeys.MISSING_KEY_MESSAGE)
-        if (!platform.termsAccepted()) return fail(NavError.TERMS_NOT_ACCEPTED, "Termini Google da accettare nella schermata Navigazione")
+        if (!platform.termsAccepted()) return fail(NavError.TERMS_NOT_ACCEPTED, "Termini di Google da accettare nelle impostazioni della navigazione")
         if (!platform.hasLocationPermission()) return fail(NavError.LOCATION_PERMISSION, "Permesso di posizione precisa mancante")
         _state.value = NavState.Routing(s.label, s.mode, simulated = s.simulation != null)
         // Navigazione reale: si ricorda per "Navigazione interrotta" se il processo muore (1.8)

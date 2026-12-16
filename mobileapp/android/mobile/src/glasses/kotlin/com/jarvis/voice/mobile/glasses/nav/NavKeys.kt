@@ -24,8 +24,8 @@ import java.security.MessageDigest
  */
 object NavKeys {
 
-    /** Testo per la schermata Navigazione e per gli errori quando la build non ha la chiave. */
-    const val MISSING_KEY_MESSAGE = "Chiave mancante: navigazione non disponibile in questa build"
+    /** Testo per le schermate e per gli errori quando la build non ha la chiave. */
+    const val MISSING_KEY_MESSAGE = "La navigazione non è disponibile in questa versione dell'app"
 
     const val HEADER_PACKAGE = "X-Android-Package"
     const val HEADER_CERT = "X-Android-Cert"

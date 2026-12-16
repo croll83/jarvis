@@ -17,6 +17,9 @@ class NavPrefs(context: Context) {
 
     private val prefs = context.getSharedPreferences(FILE, Context.MODE_PRIVATE)
 
+    /** Righe per preferiti, recenti e contatori ([NavFavoritesStore], [NavRecents], [NavQuota]). */
+    val storage: NavStorage = PrefsNavStorage(prefs)
+
     /** "Mappa sempre" o "solo vicino alle manovre" (DESIGN 1.10); si parte da sempre, M2 decide. */
     var lensMode: LensNavMode
         get() = prefs.getString(KEY_LENS_MODE, null)
@@ -68,7 +71,7 @@ class NavPrefs(context: Context) {
 
     /**
      * Guadagno di luminosità delle strade ([NavMapStyle.roadGain]): 2,2 di partenza (strade al 55,
-     * 78 e 99%), regolabile da 1,0 a 2,6 nella schermata Navigazione per P2.
+     * 78 e 99%), regolabile da 1,0 a 2,6 nelle impostazioni della navigazione.
      */
     var roadGain: Float
         get() = prefs.getFloat(KEY_ROAD_GAIN, NavMapStyle.DEFAULT_GAIN).coerceIn(NavMapStyle.MIN_GAIN, NavMapStyle.MAX_GAIN)
@@ -99,22 +102,30 @@ class NavPrefs(context: Context) {
         get() = prefs.getBoolean(KEY_SMALL_BAND, true)
         set(v) = prefs.edit().putBoolean(KEY_SMALL_BAND, v).apply()
 
-    /** Ultimo modo scelto nella schermata Navigazione. */
+    /**
+     * "Mezzo preferito" delle partenze dal telefono: null = automatico (a piedi sotto i 500 m, se no
+     * in auto). A voce resta la regola di [NavModeRule].
+     */
+    var preferredMode: NavTravelMode?
+        get() = prefs.getString(KEY_PREFERRED_MODE, null)?.let { v -> NavTravelMode.entries.firstOrNull { it.name == v } }
+        set(v) = prefs.edit().apply { if (v == null) remove(KEY_PREFERRED_MODE) else putString(KEY_PREFERRED_MODE, v.name) }.apply()
+
+    /** Ultimo mezzo usato a voce o nelle simulazioni. */
     var travelMode: NavTravelMode
         get() = prefs.getString(KEY_TRAVEL_MODE, null)
             ?.let { v -> NavTravelMode.entries.firstOrNull { it.name == v } }
             ?: NavTravelMode.DRIVING
         set(v) = prefs.edit().putString(KEY_TRAVEL_MODE, v.name).apply()
 
-    /** Velocità del simulatore (moltiplicatore), schermata di debug. */
+    /** Partenza delle simulazioni: id di un preferito, null = la casa (Sviluppo). */
+    var simOriginId: String?
+        get() = prefs.getString(KEY_SIM_ORIGIN, null)
+        set(v) = prefs.edit().putString(KEY_SIM_ORIGIN, v).apply()
+
+    /** Velocità del simulatore (moltiplicatore), Sviluppo. */
     var simulationSpeed: Float
         get() = prefs.getFloat(KEY_SIM_SPEED, 1f)
         set(v) = prefs.edit().putFloat(KEY_SIM_SPEED, v).apply()
-
-    /** Preferiti (nome, sinonimi, coordinate) in JSON: MAI nei log ([NavDestinations]). */
-    var favoritesJson: String
-        get() = prefs.getString(KEY_FAVORITES, "") ?: ""
-        set(v) = prefs.edit().putString(KEY_FAVORITES, v).apply()
 
     /**
      * Navigazione reale in corso ([NavResume]): JSON con la destinazione, per offrire la ripresa
@@ -137,7 +148,8 @@ class NavPrefs(context: Context) {
         private const val KEY_PHONE_VOICE = "phone_voice_without_glasses"
         private const val KEY_TRAVEL_MODE = "travel_mode"
         private const val KEY_SIM_SPEED = "simulation_speed"
-        private const val KEY_FAVORITES = "favorites"
+        private const val KEY_PREFERRED_MODE = "preferred_mode"
+        private const val KEY_SIM_ORIGIN = "sim_origin_id"
         private const val KEY_RESUME = "resume_session"
         private const val KEY_VIEW_3D = "view_3d"
         private const val KEY_ROAD_GAIN = "road_gain"

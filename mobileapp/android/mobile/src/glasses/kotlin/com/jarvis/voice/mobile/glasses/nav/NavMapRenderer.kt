@@ -17,8 +17,8 @@ import java.util.EnumMap
  * quella del fotogramma adottato o dell'ultimo mandato (il DAT la comprime in modo asincrono e il
  * pilota può rimandarla).
  *
- * Thread: [render] e [markSent] da un solo thread alla volta (sincronizzati comunque, per la
- * schermata di debug che disegna l'anteprima). Mai coordinate nei log.
+ * Thread: [render] e [markSent] da un solo thread alla volta (sincronizzati comunque, per
+ * l'area Sviluppo che disegna l'anteprima). Mai coordinate nei log.
  */
 class NavMapRenderer(
     private val app: Application,

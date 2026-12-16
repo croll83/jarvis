@@ -206,7 +206,7 @@ class NavAudioPolicy(
         applied = null
     }
 
-    /** Contesto cambiato (preferenze dalla schermata di debug, occhiali, chiamata): rifà le impostazioni. */
+    /** Contesto cambiato (preferenze cambiate nelle impostazioni, occhiali, chiamata): rifà le impostazioni. */
     fun refresh() {
         if (!running) return
         val live = liveOpen()

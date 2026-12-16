@@ -9,24 +9,16 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
-import org.json.JSONArray
 import org.json.JSONObject
 import java.text.Normalizer
 import java.util.concurrent.TimeUnit
 
-/** Un preferito: nome ("casa"), sinonimi e coordinate. toString senza coordinate. */
-data class NavFavorite(val name: String, val point: GeoPoint, val aliases: List<String> = emptyList()) {
-    override fun toString(): String = "NavFavorite(name=$name, aliases=$aliases)"
-
-    fun destination(): NavDestination = NavDestination.Coordinates(point, name)
-}
-
 /**
  * Un risultato della ricerca Places (New). [address] = `shortFormattedAddress`, vuoto se manca.
- * toString senza coordinate.
+ * toString senza nome, indirizzo né coordinate.
  */
 data class NavPlace(val placeId: String, val name: String, val point: GeoPoint?, val address: String = "") {
-    override fun toString(): String = "NavPlace(name=$name)"
+    override fun toString(): String = "NavPlace(point=${point != null}, address=${address.isNotEmpty()})"
 
     fun destination(): NavDestination = NavDestination.Place(placeId, name)
 }
@@ -34,22 +26,35 @@ data class NavPlace(val placeId: String, val name: String, val point: GeoPoint?,
 /**
  * Opzioni della ricerca (DESIGN-nav-voce.md 3.4.10): [nearby] = ricerca per categoria intorno a
  * Marco (`rankPreference: DISTANCE`, bias di 5 km), [openNow] = solo posti aperti adesso (filtro
- * della richiesta, non un campo: nessun costo in più).
+ * della richiesta, non un campo: nessun costo in più), [pageSize] = risultati chiesti (5 a voce, 10
+ * sul telefono, stesso costo).
  */
-data class NavSearchOptions(val nearby: Boolean = false, val openNow: Boolean = false)
+data class NavSearchOptions(
+    val nearby: Boolean = false,
+    val openNow: Boolean = false,
+    val pageSize: Int = NavDestinations.MAX_RESULTS,
+)
 
 /** Esito di una ricerca. */
 sealed interface NavSearchResult {
     data class Found(val places: List<NavPlace>) : NavSearchResult
-    /** [message] in italiano, da mostrare così. */
-    data class Failed(val message: String, val httpCode: Int = 0) : NavSearchResult
+    /**
+     * [message] in italiano, da mostrare o dire così. [quota] = quale quota è finita (429);
+     * [reached] = false se la richiesta non è arrivata a Google (chiave assente, rete giù): non conta.
+     */
+    data class Failed(
+        val message: String,
+        val httpCode: Int = 0,
+        val quota: NavQuotaKind? = null,
+        val reached: Boolean = true,
+    ) : NavSearchResult
 }
 
 /**
  * Destinazioni (DESIGN-navigazione.md, 1.7, "Ricerca").
  *
- * 1. Preferiti locali in [NavPrefs.favoritesJson] (file `jarvis_nav`, escluso dal backup), mai
- *    nel repo e mai nei log. "casa" è un preferito come gli altri, salvato da Marco.
+ * 1. Preferiti locali ([NavFavoritesStore], file `jarvis_nav` escluso dal backup), mai nel repo e
+ *    mai nei log. "casa" è un preferito come gli altri, salvato da Marco.
  * 2. Places API (New) Text Search via REST con OkHttp: `X-Goog-FieldMask` limitato a id,
  *    posizione, nome e indirizzo breve (tutti Text Search Pro), `locationBias` di 30 km intorno
  *    all'ultimo fix (5 km per le ricerche "vicino"), chiave ristretta ad Android quindi con
@@ -59,7 +64,8 @@ sealed interface NavSearchResult {
  * (può essere un indirizzo), i nomi né le coordinate.
  */
 class NavDestinations(
-    private val prefs: NavPrefs,
+    private val favorites: () -> List<NavFavorite>,
+    private val quota: NavQuota,
     private val apiKey: () -> String,
     private val headers: () -> Map<String, String>,
     private val client: OkHttpClient = defaultClient,
@@ -67,24 +73,13 @@ class NavDestinations(
 ) {
 
     constructor(context: Context) : this(
-        NavPrefs(context.applicationContext),
+        favorites = { Nav.favorites(context).items },
+        quota = Nav.quota(context),
         apiKey = { NavKeys.mapsApiKey(context.applicationContext) },
         headers = { NavKeys.androidHeaders(context.applicationContext) },
     )
 
     // ── preferiti ─────────────────────────────────────────────────────────
-
-    fun favorites(): List<NavFavorite> = parseFavorites(prefs.favoritesJson)
-
-    /** Aggiunge o sostituisce (stesso nome) un preferito. */
-    fun save(fav: NavFavorite) {
-        val list = favorites().filterNot { normalize(it.name) == normalize(fav.name) } + fav
-        prefs.favoritesJson = favoritesToJson(list)
-    }
-
-    fun remove(name: String) {
-        prefs.favoritesJson = favoritesToJson(favorites().filterNot { normalize(it.name) == normalize(name) })
-    }
 
     /** Il preferito che corrisponde a [query] ("casa", "a casa", "verso l'ufficio"), o null. */
     fun matchFavorite(query: String): NavFavorite? = matchFavorite(favorites(), query)
@@ -92,11 +87,12 @@ class NavDestinations(
     // ── Places (New) ──────────────────────────────────────────────────────
 
     /**
-     * Text Search. [near] = ultimo fix per il `locationBias` (30 km), null = nessun bias.
-     * Thread IO, sospende.
+     * Text Search. [near] = ultimo fix per il `locationBias` (30 km), null = nessun bias. [auto] =
+     * partita da sola mentre Marco scrive. Thread IO, sospende.
      */
-    suspend fun search(query: String, near: GeoPoint?, opts: NavSearchOptions = NavSearchOptions()): NavSearchResult =
-        search(client, baseUrl, apiKey(), headers(), query, near, opts)
+    suspend fun search(
+        query: String, near: GeoPoint?, opts: NavSearchOptions = NavSearchOptions(), auto: Boolean = false,
+    ): NavSearchResult = counted(client, query, near, opts, auto)
 
     /**
      * Text Search della navigazione a voce: al più [timeoutMs] in tutto (5 s), con un client
@@ -104,7 +100,15 @@ class NavDestinations(
      */
     fun searchBlocking(query: String, near: GeoPoint, opts: NavSearchOptions, timeoutMs: Long = VOICE_TIMEOUT_MS): NavSearchResult {
         val c = client.newBuilder().callTimeout(timeoutMs, TimeUnit.MILLISECONDS).build()
-        return runBlocking { search(c, baseUrl, apiKey(), headers(), query, near, opts) }
+        return runBlocking { counted(c, query, near, opts, auto = false) }
+    }
+
+    /** Una ricerca, contata in [quota] se è arrivata a Google. */
+    private suspend fun counted(c: OkHttpClient, query: String, near: GeoPoint?, opts: NavSearchOptions, auto: Boolean): NavSearchResult {
+        val r = search(c, baseUrl, apiKey(), headers(), query, near, opts)
+        if (r !is NavSearchResult.Failed || r.reached) withContext(Dispatchers.IO) { quota.onSearch(auto) }
+        if (r is NavSearchResult.Failed && r.quota == NavQuotaKind.DAY) withContext(Dispatchers.IO) { quota.onSearchDayLimit() }
+        return r
     }
 
     companion object {
@@ -139,7 +143,7 @@ class NavDestinations(
             near: GeoPoint?,
             opts: NavSearchOptions = NavSearchOptions(),
         ): NavSearchResult = withContext(Dispatchers.IO) {
-            if (key.isEmpty()) return@withContext NavSearchResult.Failed(NavKeys.MISSING_KEY_MESSAGE)
+            if (key.isEmpty()) return@withContext NavSearchResult.Failed(NavKeys.MISSING_KEY_MESSAGE, reached = false)
             val t0 = System.nanoTime()
             fun ms() = (System.nanoTime() - t0) / 1_000_000
             val body = searchBody(query, near, opts).toString().toRequestBody(JSON)
@@ -152,8 +156,9 @@ class NavDestinations(
                 client.newCall(req).execute().use { resp ->
                     val text = resp.body?.string().orEmpty()
                     if (!resp.isSuccessful) {
-                        NavLog.i(TAG, "ricerca Places: HTTP ${resp.code} nearby=${opts.nearby} open_now=${opts.openNow} ms=${ms()}")
-                        return@withContext NavSearchResult.Failed(httpMessage(resp.code), resp.code)
+                        val quota = if (resp.code == 429) NavQuota.kindOf(text) else null
+                        NavLog.i(TAG, "ricerca Places: HTTP ${resp.code}${quota?.let { " quota=$it" } ?: ""} nearby=${opts.nearby} open_now=${opts.openNow} ms=${ms()}")
+                        return@withContext NavSearchResult.Failed(httpMessage(resp.code), resp.code, quota)
                     }
                     val places = parsePlaces(text)
                     NavLog.i(TAG, "ricerca Places: ${places.size} risultati HTTP ${resp.code} nearby=${opts.nearby} open_now=${opts.openNow} ms=${ms()}")
@@ -161,12 +166,16 @@ class NavDestinations(
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "ricerca Places fallita: ${e.javaClass.simpleName} ms=${ms()}")
-                NavSearchResult.Failed("Ricerca non riuscita: rete non disponibile")
+                NavSearchResult.Failed("Ricerca non riuscita: rete non disponibile", reached = !neverSent(e))
             }
         }
 
+        /** Errore prima che la richiesta parta: telefono senza rete o Google irraggiungibile. */
+        internal fun neverSent(e: Exception): Boolean =
+            e is java.net.UnknownHostException || e is java.net.ConnectException || e is java.net.NoRouteToHostException
+
         /**
-         * Corpo della richiesta Text Search (italiano, Italia, `pageSize` 5). Bias di 30 km, di 5 km
+         * Corpo della richiesta Text Search (italiano, Italia, `pageSize` di [opts]). Bias di 30 km, di 5 km
          * con [NavSearchOptions.nearby] (più `rankPreference: DISTANCE`, che Google consiglia solo
          * per le query di categoria); `openNow` solo se chiesto.
          */
@@ -174,7 +183,7 @@ class NavDestinations(
             put("textQuery", query.trim())
             put("languageCode", "it")
             put("regionCode", "IT")
-            put("pageSize", MAX_RESULTS)
+            put("pageSize", opts.pageSize)
             if (near != null) {
                 put("locationBias", JSONObject().put("circle", JSONObject()
                     .put("center", JSONObject().put("latitude", near.lat).put("longitude", near.lng))
@@ -209,29 +218,7 @@ class NavDestinations(
             else -> "Ricerca non riuscita (HTTP $code)"
         }
 
-        // ── preferiti: JSON e confronto ───────────────────────────────────
-
-        fun parseFavorites(json: String): List<NavFavorite> {
-            if (json.isBlank()) return emptyList()
-            return runCatching {
-                val arr = JSONArray(json)
-                (0 until arr.length()).mapNotNull { i ->
-                    val o = arr.optJSONObject(i) ?: return@mapNotNull null
-                    val name = o.optString("name").takeIf { it.isNotBlank() } ?: return@mapNotNull null
-                    if (!o.has("lat") || !o.has("lng")) return@mapNotNull null
-                    val aliases = o.optJSONArray("aliases")?.let { a -> (0 until a.length()).map { a.optString(it) } }
-                        ?.filter { it.isNotBlank() }.orEmpty()
-                    NavFavorite(name, GeoPoint(o.getDouble("lat"), o.getDouble("lng")), aliases)
-                }
-            }.getOrDefault(emptyList())
-        }
-
-        fun favoritesToJson(list: List<NavFavorite>): String = JSONArray().apply {
-            list.forEach { f ->
-                put(JSONObject().put("name", f.name).put("lat", f.point.lat).put("lng", f.point.lng)
-                    .put("aliases", JSONArray(f.aliases)))
-            }
-        }.toString()
+        // ── testo e confronto ─────────────────────────────────────────────
 
         /**
          * Coordinate scritte a mano per un preferito: "45.46415, 9.19160" (come le copia Google
@@ -273,13 +260,24 @@ class NavDestinations(
             return words.joinToString(" ")
         }
 
-        /** Nome o sinonimo uguale (dopo [normalize] e senza le parole iniziali), poi contenuto. */
+        /**
+         * Nome o sinonimo uguale (dopo [normalize] e senza le parole iniziali), poi contenuto. Se
+         * nessuno corrisponde, "casa" è il primo preferito di tipo Casa e "lavoro" o "ufficio" il
+         * primo di tipo Lavoro ("portami a casa" trova "Casa Albani").
+         */
         fun matchFavorite(list: List<NavFavorite>, query: String): NavFavorite? {
             val q = strip(query)
             if (q.isEmpty()) return null
             fun names(f: NavFavorite) = (listOf(f.name) + f.aliases).map(::strip)
             list.firstOrNull { f -> names(f).any { it == q } }?.let { return it }
-            return list.firstOrNull { f -> names(f).any { n -> n.isNotEmpty() && Regex("\\b${Regex.escape(n)}\\b").containsMatchIn(q) } }
+            list.firstOrNull { f -> names(f).any { n -> n.isNotEmpty() && Regex("\\b${Regex.escape(n)}\\b").containsMatchIn(q) } }
+                ?.let { return it }
+            val type = when (q) {
+                "casa", "casa mia" -> NavFavoriteType.HOME
+                "lavoro", "ufficio", "mio ufficio" -> NavFavoriteType.WORK
+                else -> return null
+            }
+            return list.firstOrNull { it.type == type }
         }
     }
 }

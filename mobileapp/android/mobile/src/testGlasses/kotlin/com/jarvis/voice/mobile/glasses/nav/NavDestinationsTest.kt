@@ -36,19 +36,72 @@ class NavDestinationsTest {
     )
 
     @Test
-    fun preferitiInJsonAndataERitorno() {
-        val back = NavDestinations.parseFavorites(NavDestinations.favoritesToJson(favs))
-        assertEquals(favs, back)
-        assertTrue(NavDestinations.parseFavorites("").isEmpty())
-        assertTrue(NavDestinations.parseFavorites("non json").isEmpty())
-        // Voci senza nome o senza coordinate: saltate
-        assertEquals(1, NavDestinations.parseFavorites("""[{"name":"x"},{"lat":1,"lng":2},{"name":"y","lat":1,"lng":2}]""").size)
+    fun nienteDatiPersonaliNeiToString() {
+        val fav = NavFavorite("Casa Rossi", GeoPoint(45.46, 9.19), listOf("nido"), "id1", NavFavoriteType.HOME, "Via Verdi 1", "ChIJ")
+        val place = NavPlace("ChIJ", "Casa Rossi", GeoPoint(45.46, 9.19), "Via Verdi 1")
+        val target = NavTarget.of(fav)
+        val recent = NavRecent("Casa Rossi", "Via Verdi 1", "ChIJ", GeoPoint(45.46, 9.19), 1L)
+        val search = NavSearchState(text = "Casa Rossi Via Verdi", places = listOf(place), lastSearched = "casa rossi")
+        val action = NavSearchState.Action.Search("Casa Rossi", auto = true, seq = 1)
+        val store = NavFavoritesStore.State(listOf(fav))
+        for (t in listOf(fav, place, target, recent, search, action, store, NavSearchResult.Found(listOf(place)),
+            NavSearchStatus.Point(GeoPoint(45.46, 9.19)), NavLocalSearch.Found(listOf(fav), listOf(recent)))) {
+            val s = t.toString()
+            for (secret in listOf("45", "9.19", "Rossi", "rossi", "Verdi", "ChIJ", "nido")) assertFalse("$secret in $s", s.contains(secret))
+        }
     }
 
     @Test
-    fun preferitiSenzaCoordinateNeiLog() {
-        assertFalse(favs[0].toString().contains("45"))
-        assertFalse(NavPlace("id", "Duomo", GeoPoint(45.46, 9.19)).toString().contains("45"))
+    fun casaELavoroPerTipo() {
+        fun f(name: String, type: NavFavoriteType, vararg aliases: String) = NavFavorite(name, GeoPoint(45.0, 9.0), aliases.toList(), type = type)
+        val list = listOf(
+            f("Palestra", NavFavoriteType.SPORT),
+            f("Casa Albani", NavFavoriteType.HOME),
+            f("Casa al mare", NavFavoriteType.HOME),
+            f("Via Torino", NavFavoriteType.WORK),
+        )
+        assertEquals("Casa Albani", NavDestinations.matchFavorite(list, "portami a casa")?.name)
+        assertEquals("Casa al mare", NavDestinations.matchFavorite(list, "casa al mare")?.name)
+        assertEquals("Via Torino", NavDestinations.matchFavorite(list, "al lavoro")?.name)
+        assertEquals("Via Torino", NavDestinations.matchFavorite(list, "in ufficio")?.name)
+        // Il nome vince sul tipo, e la casa di qualcun altro non è casa nostra
+        assertEquals("Ufficio", NavDestinations.matchFavorite(list + f("Ufficio", NavFavoriteType.OTHER), "ufficio")?.name)
+        assertNull(NavDestinations.matchFavorite(list, "casa di Luca"))
+        assertNull(NavDestinations.matchFavorite(list.filter { it.type == NavFavoriteType.SPORT }, "casa"))
+    }
+
+    @Test
+    fun ricercheContateEQuota() = runBlocking {
+        val storage = FakeNavStorage()
+        val quota = NavQuota(storage) { 1_800_000_000_000L }
+        val d = NavDestinations({ emptyList() }, quota, { "KEY" }, { emptyMap() }, client, server.url("/").toString())
+        server.enqueue(MockResponse().setBody("{}"))
+        assertTrue(d.search("bar", null, NavSearchOptions(pageSize = 10), auto = true) is NavSearchResult.Found)
+        assertEquals(10, JSONObject(server.takeRequest().body.readUtf8()).getInt("pageSize"))
+        // La voce conta nello stesso posto
+        server.enqueue(MockResponse().setBody("{}"))
+        d.searchBlocking("bar", GeoPoint(45.4, 9.1), NavSearchOptions())
+        assertEquals(NavQuota.Counts(search = 2, auto = 1, route = 0, blocked = false), quota.counts())
+
+        server.enqueue(MockResponse().setResponseCode(429).setBody("""{"error":{"message":"Quota exceeded: SearchTextRequest per minute"}}"""))
+        assertEquals(NavQuotaKind.MINUTE, (d.search("bar", null) as NavSearchResult.Failed).quota)
+        assertTrue(quota.autoAllowed())
+        server.enqueue(MockResponse().setResponseCode(429).setBody("""{"error":{"details":[{"metadata":{"quota_unit":"1/d/{project}"}}]}}"""))
+        assertEquals(NavQuotaKind.DAY, (d.search("bar", null) as NavSearchResult.Failed).quota)
+        assertFalse(quota.autoAllowed())
+        assertTrue(quota.counts().blocked)
+    }
+
+    @Test
+    fun ricercaMaiPartitaNonConta() = runBlocking {
+        val quota = NavQuota(FakeNavStorage()) { 1_800_000_000_000L }
+        val url = server.url("/").toString()
+        server.shutdown()
+        val offline = NavDestinations({ emptyList() }, quota, { "KEY" }, { emptyMap() }, client, url).search("bar", null, auto = true)
+        assertFalse((offline as NavSearchResult.Failed).reached)
+        val noKey = NavDestinations({ emptyList() }, quota, { "" }, { emptyMap() }, client, url).search("bar", null, auto = true)
+        assertFalse((noKey as NavSearchResult.Failed).reached)
+        assertEquals(0, quota.counts().search)
     }
 
     @Test
