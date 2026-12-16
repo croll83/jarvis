@@ -29,8 +29,8 @@ import kotlinx.coroutines.flow.StateFlow
  * sono solo il navigator vero ([SdkNavigator]), i servizi Android ([AndroidPlatform]) e il thread
  * principale ([MainPoster]).
  *
- * Avvio: `setApiKey` (una volta, prima di `getNavigator`), termini già accettati dalla schermata
- * Navigazione, `getNavigator(Application)`; su `NETWORK_ERROR` (e sul `TERMS_NOT_ACCEPTED` spurio
+ * Avvio: `setApiKey` (una volta, prima di `getNavigator`), termini già accettati sul
+ * telefono, `getNavigator(Application)`; su `NETWORK_ERROR` (e sul `TERMS_NOT_ACCEPTED` spurio
  * con i termini già accettati) nuovi tentativi a 2, 5 e 10 s. Destinazione per place id o
  * coordinate; a percorso pronto: servizio dei NavInfo ([NavUpdatesService], due passi in anteprima e
  * senza bitmap), voce ([NavAudioPolicy]), `startGuidance`, simulatore se chiesto, posizione
@@ -101,7 +101,7 @@ class GoogleNavEngine(private val app: Application) : NavEngine {
 
     override fun debugCounters(): String = core.debugCounters() + " servizio_navinfo=${NavUpdatesService.alive}"
 
-    /** Preferenze della voce cambiate dalla schermata di debug: subito, senza aspettare il controllo. */
+    /** Preferenze della voce cambiate nelle impostazioni: subito, senza aspettare il controllo. */
     fun refreshVoice() = core.refreshVoice()
 
     private fun ensureKey(): Boolean {

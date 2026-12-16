@@ -29,8 +29,8 @@
          NavigationService (foregroundServiceType location) e android:largeHeap="true".
          - WRITE_EXTERNAL_STORAGE: tolto. Con minSdk 29 e scoped storage non serve a nulla.
          - ACCESS_BACKGROUND_LOCATION: resta dichiarato ma non si chiede mai da solo: lo propone
-           solo la schermata Navigazione, spiegando che serve durante una navigazione avviata a
-           telefono bloccato (misura M8). Dichiararlo non lo concede. Senza "Consenti sempre" la
+           solo le impostazioni della navigazione, spiegando che serve per partire a telefono
+           bloccato (misura M8). Dichiararlo non lo concede. Senza "Consenti sempre" la
            regola del 14/12 resta: posizione solo mentre il service c'è.
          - largeHeap: resta, lo chiede l'SDK (motore di guida nativo più cache dei tile nostra).
          - gli altri: innocui, restano come li vuole l'SDK. -->
@@ -94,6 +94,7 @@
             android:exported="true"
             android:label="Occhiali Jarvis"
             android:launchMode="singleTop"
+            android:windowSoftInputMode="adjustResize"
             android:theme="@style/Theme.JarvisVoice">
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
@@ -137,15 +138,8 @@
             android:name=".glasses.nav.NavUpdatesService"
             android:exported="false" />
 
-        <!-- Navigazione: schermata di prova di N0 (dalle impostazioni degli occhiali) -->
-        <activity
-            android:name=".glasses.nav.NavDebugActivity"
-            android:exported="false"
-            android:label="Navigazione"
-            android:theme="@style/Theme.JarvisVoice" />
-
-        <!-- Navigazione a voce: avvio dal primo piano dalla notifica "tocca per partire" (DESIGN-nav-voce.md
-             3.4.8), finestra trasparente che avvia e si chiude -->
+        <!-- Navigazione: avvio dal primo piano dalle notifiche "tocca per partire" (DESIGN-nav-voce.md
+             3.4.8) e "Navigazione interrotta", finestra trasparente che avvia e si chiude -->
         <activity
             android:name=".glasses.nav.NavStartActivity"
             android:exported="false"

@@ -27,11 +27,13 @@ sealed interface NavDestination {
 
     /** Preferito a coordinate: `Waypoint.builder().setLatLng(...)`. */
     data class Coordinates(val point: GeoPoint, override val label: String) : NavDestination {
-        override fun toString(): String = "Coordinates(label=$label)"
+        override fun toString(): String = "Coordinates(***)"
     }
 
     /** Risultato di Places: `Waypoint.builder().setPlaceIdString(placeId)`. */
-    data class Place(val placeId: String, override val label: String) : NavDestination
+    data class Place(val placeId: String, override val label: String) : NavDestination {
+        override fun toString(): String = "Place(***)"
+    }
 }
 
 /**
@@ -239,7 +241,7 @@ data class NavFix(
 enum class NavError {
     /** `maps_api_key` vuota nella build: la schermata dice "chiave mancante". */
     MISSING_KEY,
-    /** Termini Google non accettati (`showTermsAndConditionsDialog` dalla schermata Navigazione). */
+    /** Termini Google non accettati (`showTermsAndConditionsDialog` sul telefono). */
     TERMS_NOT_ACCEPTED,
     /** Errore di rete, anche `NETWORK_ERROR` al controllo dei termini (7.9.1): si riprova. */
     NETWORK,

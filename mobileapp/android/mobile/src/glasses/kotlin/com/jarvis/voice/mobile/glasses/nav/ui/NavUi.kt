@@ -1,13 +1,19 @@
 package com.jarvis.voice.mobile.glasses.nav.ui
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import com.jarvis.voice.mobile.glasses.nav.Nav
+import com.jarvis.voice.mobile.glasses.nav.NavKeys
+import com.jarvis.voice.mobile.glasses.nav.NavText
 import com.jarvis.voice.mobile.ui.AppNavigator
 
 /**
  * Porta d'ingresso della navigazione nell'app del telefono (DESIGN-ux-app.md 4.4). INTERFACCIA
- * FISSATA: il guscio (DatGlassesBridge) chiama solo questo oggetto. Qui le funzioni sono vuote: le
- * riempie PART-NAV.
+ * FISSATA: il guscio (DatGlassesBridge) chiama solo questo oggetto.
  */
 object NavUi {
     /** Tutte le rotte della navigazione cominciano così. */
@@ -24,13 +30,23 @@ object NavUi {
 
     /** Home, sotto la barra in alto: casella di ricerca e preferiti, oppure la navigazione in corso. */
     @Composable
-    fun HomeTop(modifier: Modifier, nav: AppNavigator) {}
+    fun HomeTop(modifier: Modifier, nav: AppNavigator) = NavHomeTop(modifier, nav)
 
     /** Schermata di [route], a tutta finestra; margini di sistema e tastiera li gestisce lei. */
     @Composable
-    fun Screen(route: String, nav: AppNavigator) {}
+    fun Screen(route: String, nav: AppNavigator) {
+        when (route) {
+            SEARCH, PLACE -> NavSearchAndPlace(placeRoute = route == PLACE, nav)
+            SEARCH_ADD -> NavSearchAddScreen(nav)
+            SETTINGS -> NavSettingsScreen(nav)
+        }
+    }
 
     /** Riga di stato del pulsante "Impostazioni navigazione", per esempio "4 preferiti". */
     @Composable
-    fun settingsSummary(): String = ""
+    fun settingsSummary(): String {
+        val ctx = LocalContext.current
+        val favorites by remember { Nav.favorites(ctx).state }.collectAsState()
+        return if (NavKeys.hasMapsApiKey(ctx)) NavText.favorites(favorites.items.size) else "Non disponibile in questa versione"
+    }
 }
