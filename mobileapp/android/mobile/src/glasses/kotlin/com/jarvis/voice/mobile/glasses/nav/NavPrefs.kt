@@ -29,14 +29,14 @@ class NavPrefs(context: Context) {
         set(v) = prefs.edit().putString(KEY_LENS_MODE, v.name).apply()
 
     /**
-     * "Lente nera fra le manovre" (prova su strada del 16/12): con "solo vicino alle manovre" la
-     * sessione resta aperta con una card nera a qualunque distanza, e dopo "Sei arrivato" ancora per
-     * [NavDarkPolicy.Config.tailMs], così gli occhiali non tornano alla home di Meta con le notifiche.
+     * "Lente spenta fra le svolte" in Sviluppo (prova su strada del 16/12): con "solo vicino alle
+     * manovre" la sessione resta aperta con una card nera a qualunque distanza, e dopo "Sei arrivato"
+     * ancora per [NavDarkPolicy.Config.tailMs], così gli occhiali non tornano alla home di Meta con le notifiche.
      * Accesa di default. Spenta = come fino alla 0.8.0: nei tratti lunghi e alla fine la sessione si
      * chiude (tasto foto di Meta e notifiche disponibili fra le manovre).
      */
     var darkBetweenManeuvers: Boolean
-        get() = prefs.getBoolean(KEY_DARK_BETWEEN, true)
+        get() = DevOptions.or(true) { prefs.getBoolean(KEY_DARK_BETWEEN, true) }
         set(v) = prefs.edit().putBoolean(KEY_DARK_BETWEEN, v).apply()
 
     /**
