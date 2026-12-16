@@ -12,6 +12,10 @@ package com.jarvis.voice.mobile.glasses.nav
  *    ricalcolo, stima saltata) si aspetta il collegamento veloce al più [Config.mapHoldMs].
  *  - **Card nera non mandata**: si riprova dopo [Config.retryMs], e dopo [Config.maxFails] di fila si
  *    chiude la sessione come prima: meglio la home per 20 s che una mappa ferma sulla lente.
+ *  - **Nero che non serve a nessuno** ([idle]): fermi da [Config.stillMs] (auto parcheggiata lontano
+ *    dalla destinazione, navigazione dimenticata) o occhiali tolti da [Config.unwornMs]. Prima del
+ *    nero a qualunque distanza la sessione era già chiusa; tenerla per ore toglierebbe tasto foto,
+ *    touchpad e notifiche di Meta. Chiusa non si riapre per il nero, la mappa torna come sempre.
  *
  * Logica pura (test JVM), un thread solo (il pilota della lente). Tempi in `elapsedRealtime`.
  */
@@ -26,12 +30,24 @@ class NavDarkPolicy(private val config: Config = Config()) {
         val maxFails: Int = 3,
         /** La mappa si ridisegna tanto prima di tornare sulla lente (tile da scaricare). */
         val drawLeadS: Int = 3,
+        /** Fermi da tanto (meno di [stillM] metri di spostamento): la lente nera si lascia. Oltre una coda o un semaforo. */
+        val stillMs: Long = 5 * 60_000L,
+        val stillM: Int = 50,
+        /** Occhiali tolti da tanto (un DOFFED di passaggio non conta). */
+        val unwornMs: Long = 10_000L,
     )
 
     private var tailUntil: Long? = null
     private var holdSince: Long? = null
     private var fails = 0
     private var retryAt = 0L
+    private var stillFrom: GeoPoint? = null
+    private var stillSince: Long? = null
+    private var unwornSince: Long? = null
+
+    /** L'ultima risposta di [idle]: anche il collegamento veloce non si chiede in anticipo. */
+    var idle = false
+        private set
 
     // ── coda dopo la fine ──
 
@@ -78,6 +94,32 @@ class NavDarkPolicy(private val config: Config = Config()) {
         holdSince = null
     }
 
+    // ── nero che non serve a nessuno ──
+
+    /**
+     * Da chiamare a ogni giro con la lente nera fra due manovre: [worn] = occhiali indossati (null =
+     * non si sa), [point] = posizione (null = nessuna: in un garage vale come fermi). true = lasciare
+     * la sessione.
+     */
+    fun idle(nowMs: Long, worn: Boolean?, point: GeoPoint?): Boolean {
+        unwornSince = if (worn == false) unwornSince ?: nowMs else null
+        val from = stillFrom
+        if (stillSince == null || (point != null && (from == null || NavModeRule.distanceM(from, point) > config.stillM))) {
+            stillFrom = point
+            stillSince = nowMs
+        }
+        idle = nowMs - (stillSince ?: nowMs) >= config.stillMs || unwornSince?.let { nowMs - it >= config.unwornMs } == true
+        return idle
+    }
+
+    /** Serve di nuovo qualcosa sulla lente: al prossimo nero si riparte a contare. */
+    fun notDark() {
+        stillFrom = null
+        stillSince = null
+        unwornSince = null
+        idle = false
+    }
+
     // ── invii della card nera ──
 
     /** La card nera si può mandare adesso (dopo un invio fallito si aspetta). */
@@ -102,6 +144,7 @@ class NavDarkPolicy(private val config: Config = Config()) {
     /** Navigazione nuova. */
     fun reset() {
         tailUntil = null
+        notDark()
         onShown()
     }
 

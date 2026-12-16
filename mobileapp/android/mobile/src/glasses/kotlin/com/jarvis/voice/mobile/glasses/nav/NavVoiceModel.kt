@@ -136,6 +136,8 @@ data class NavResultItem(
     val etaMin: Int?,
     /** null per un preferito (ha solo coordinate, che non escono dal telefono). */
     val placeId: String?,
+    /** Uno dei posti salvati da Marco ("casa"): l'hub dice a Gemini di fidarsi, senza chiedere l'indirizzo. */
+    val favorite: Boolean = false,
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("n", n)
@@ -145,6 +147,8 @@ data class NavResultItem(
         put("mode", NavModeRule.wire(mode))
         put("eta_min", etaMin ?: JSONObject.NULL)
         placeId?.takeIf { PLACE_ID.matches(it) }?.let { put("place_id", it) }
+        // Solo se vero: chi non conosce il campo lo ignora
+        if (favorite) put("favorite", true)
     }
 
     override fun toString(): String =

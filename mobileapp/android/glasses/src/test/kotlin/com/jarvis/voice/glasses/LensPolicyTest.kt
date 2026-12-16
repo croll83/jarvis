@@ -4,6 +4,8 @@ import com.jarvis.voice.glasses.GlassesSession.Status
 import com.jarvis.voice.glasses.LensPolicy.OffAction
 import com.jarvis.voice.glasses.LensPolicy.OnAction
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** Tabella di decisione del pilota della lente: aprire, togliere il display o chiudere la sessione. */
@@ -103,5 +105,13 @@ class LensPolicyTest {
         assertEquals(LensPolicy.DarkAction.KEEP, LensPolicy.whenDark(Status.PAUSED, 0))
         assertEquals(LensPolicy.DarkAction.KEEP, LensPolicy.whenDark(Status.PAUSED, LensPolicy.DARK_PAUSED_MAX_MS - 1))
         assertEquals(LensPolicy.DarkAction.OFF, LensPolicy.whenDark(Status.PAUSED, LensPolicy.DARK_PAUSED_MAX_MS))
+    }
+
+    @Test fun paused_inTheDark_doesNotKeepTheMapOut() {
+        assertFalse(LensPolicy.resumePaused(Status.PAUSED, pausedInDark = true, pausedMs = LensPolicy.DARK_PAUSED_RESUME_MS - 1))
+        assertTrue(LensPolicy.resumePaused(Status.PAUSED, pausedInDark = true, pausedMs = LensPolicy.DARK_PAUSED_RESUME_MS))
+        // Pausa con la mappa: si aspetta come prima. Sessione pronta: niente da riprendere
+        assertFalse(LensPolicy.resumePaused(Status.PAUSED, pausedInDark = false, pausedMs = 60_000))
+        assertFalse(LensPolicy.resumePaused(Status.READY, pausedInDark = true, pausedMs = 60_000))
     }
 }

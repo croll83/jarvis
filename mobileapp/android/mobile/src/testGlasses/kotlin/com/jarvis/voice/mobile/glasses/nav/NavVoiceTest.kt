@@ -149,6 +149,7 @@ class NavVoiceTest {
         assertEquals(6, first.getInt("eta_min"))
         assertEquals("ChIJ1", first.getString("place_id"))
         assertEquals("Via Roma 3, Milano", first.getString("address"))
+        assertFalse(first.has("favorite"))
         assertEquals("driving", res.getJSONObject(1).getString("mode"))
         // opzioni fino a Places, con il tempo della voce
         assertEquals("farmacia|true|true|5000", env.searches.single())
@@ -193,6 +194,8 @@ class NavVoiceTest {
         assertEquals("Casa", v.getString("name"))
         assertEquals("", v.getString("address"))
         assertFalse(v.has("place_id"))
+        // l'hub sa che è il posto giusto; un risultato di Google non ha il campo
+        assertEquals(true, v.get("favorite"))
         assertEquals("walking", v.getString("mode"))
         // avvio verso le coordinate del preferito
         assertTrue(tool("nav_start").ok)
@@ -695,5 +698,42 @@ class NavVoiceTest {
         env.state = NavState.Routing("Altro posto", NavTravelMode.DRIVING)
         assertEquals("no_pick", tool("nav_start").error)
         assertEquals("replace", search("Duomo", """{"query":"Duomo"}""").result!!.getString("stage"))
+    }
+
+    @Test fun avvioRipetutoInCalcolo_lHubSaComunqueComeFinisce() {
+        env.onStart = { d, m -> env.id++; env.state = NavState.Routing(d.label, m) }
+        env.result = NavSearchResult.Found(farmacie)
+        search()
+        tool("nav_start", """{"n":2}""")
+        // Gemini rifà la ricerca e l'avvio della stessa voce: risposta "in calcolo"
+        search()
+        assertEquals("computing", tool("nav_start", """{"n":2}""").result!!.getString("status"))
+        // il percorso fallisce dopo 20 s, oltre gli 8 della finestra: l'avviso arriva, e una volta sola
+        env.advance(20_000)
+        assertEquals(1, env.logs.count { it.contains("ancora in calcolo dopo 8 s") })
+        env.state = NavState.Error(NavError.NETWORK, "Percorso non calcolato: rete lenta o assente")
+        env.advance(2_000)
+        val ev = env.events.filter { it.event == HubClient.NAV_EVENT_START_FAILED }
+        assertEquals(1, ev.size)
+        assertEquals("pick01", ev.single().pick)
+    }
+
+    @Test fun calcoloLento_guidaPartitaDopo17s_eventiAllHub() {
+        pinchConCalcoloLento()
+        env.advance(17_000)
+        env.state = guiding("Duomo di Milano", NavTravelMode.DRIVING)
+        env.advance(1_000)
+        assertEquals(1, env.events.count { it.event == HubClient.NAV_EVENT_STARTED })
+        nv.onEngineState(NavState.Arrived("Duomo di Milano", 0), env.id)
+        assertEquals(1, env.events.count { it.event == HubClient.NAV_EVENT_ARRIVED })
+    }
+
+    @Test fun avvioSostituito_ilControlloDiPrimaSiFerma() {
+        pinchConCalcoloLento()
+        env.advance(2_000)
+        env.id++
+        env.state = guiding("Altro posto", NavTravelMode.DRIVING)
+        env.advance(120_000)
+        assertEquals(0, env.events.count { it.event == HubClient.NAV_EVENT_STARTED })
     }
 }
