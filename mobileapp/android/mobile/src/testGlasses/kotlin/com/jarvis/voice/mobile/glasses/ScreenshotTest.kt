@@ -1,0 +1,448 @@
+package com.jarvis.voice.mobile.glasses
+
+import android.Manifest
+import android.app.Activity
+import android.app.Application
+import android.content.ComponentName
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.location.LocationManager
+import androidx.activity.ComponentActivity
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.Surface
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.MutableState
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.lifecycle.ViewModelProvider
+import com.jarvis.voice.glasses.GlassesInfo
+import com.jarvis.voice.glasses.GlassesLinkState
+import com.jarvis.voice.glasses.GlassesSdk
+import com.jarvis.voice.glasses.GlassesSession
+import com.jarvis.voice.glasses.Registration
+import com.jarvis.voice.mobile.core.JarvisRuntime
+import com.jarvis.voice.mobile.glasses.nav.GeoPoint
+import com.jarvis.voice.mobile.glasses.nav.Nav
+import com.jarvis.voice.mobile.glasses.nav.NavDestination
+import com.jarvis.voice.mobile.glasses.nav.NavEngine
+import com.jarvis.voice.mobile.glasses.nav.NavFavorite
+import com.jarvis.voice.mobile.glasses.nav.NavFavoriteType
+import com.jarvis.voice.mobile.glasses.nav.NavFix
+import com.jarvis.voice.mobile.glasses.nav.NavPlace
+import com.jarvis.voice.mobile.glasses.nav.NavResumeRecord
+import com.jarvis.voice.mobile.glasses.nav.NavSearchState
+import com.jarvis.voice.mobile.glasses.nav.NavSearchStatus
+import com.jarvis.voice.mobile.glasses.nav.NavSimulation
+import com.jarvis.voice.mobile.glasses.nav.NavState
+import com.jarvis.voice.mobile.glasses.nav.NavTarget
+import com.jarvis.voice.mobile.glasses.nav.NavTravelMode
+import com.jarvis.voice.mobile.glasses.nav.NavTrip
+import com.jarvis.voice.mobile.glasses.nav.ui.NavPosition
+import com.jarvis.voice.mobile.glasses.nav.ui.NavSearchModel
+import com.jarvis.voice.mobile.glasses.nav.ui.NavUi
+import com.jarvis.voice.mobile.glasses.remote.FirebaseInit
+import com.jarvis.voice.mobile.ui.AppNavigator
+import com.jarvis.voice.mobile.ui.AppRoot
+import com.jarvis.voice.mobile.ui.AuroraBackground
+import com.jarvis.voice.mobile.ui.HistoryScreen
+import com.jarvis.voice.mobile.ui.JarvisTheme
+import com.jarvis.voice.mobile.ui.ResponsiveHome
+import com.jarvis.voice.mobile.ui.SettingsScreen
+import com.jarvis.voice.mobile.ws.DialogTurn
+import com.jarvis.voice.mobile.ws.JarvisController
+import kotlinx.coroutines.flow.MutableStateFlow
+import org.junit.Assume.assumeFalse
+import org.junit.Assume.assumeTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.ExternalResource
+import org.junit.rules.RuleChain
+import org.junit.runner.RunWith
+import org.robolectric.ParameterizedRobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import java.io.File
+import java.io.IOException
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.net.ProxySelector
+import java.net.SocketAddress
+import java.net.URI
+import java.time.ZoneId
+import java.time.ZonedDateTime
+
+/**
+ * Immagini delle schermate vere con dati inventati, per guardarle senza telefono. Si accende solo
+ * con `-Pscreenshots=/cartella` (vedi mobile/build.gradle.kts).
+ *
+ * Differenze dal telefono: il volto è [com.jarvis.voice.mobile.ui.JarvisFace] (Rive è nativo), non
+ * ci sono barra di stato, tastiera, menu e dialoghi. Posti pubblici di Milano e telefono senza rete:
+ * nessuna richiesta a Google.
+ */
+@RunWith(ParameterizedRobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(sdk = [35], application = Application::class)
+class ScreenshotTest(private val size: Size) {
+
+    /** [tall] = tutta la schermata in una sola immagine, solo per le opzioni che scorrono. */
+    enum class Size(val label: String, val w: Int, val h: Int, val tall: Boolean = false) {
+        COVER("copertina", 390, 860),
+        INNER("interno", 830, 920),
+        COVER_TALL("copertina-intera", 390, 4300, tall = true),
+        INNER_TALL("interno-intera", 830, 3300, tall = true),
+    }
+
+    private val compose = createAndroidComposeRule<ComponentActivity>()
+
+    @get:Rule
+    val rules: RuleChain = RuleChain.outerRule(object : ExternalResource() {
+        override fun before() = prepare()
+    }).around(compose)
+
+    private val engine = FakeEngine()
+    private val nav = object : AppNavigator {
+        override fun open(route: String) {}
+        override fun back() {}
+        override fun home() {}
+    }
+
+    // ── home ─────────────────────────────────────────────────────────────────
+
+    @Test fun home() = screen("01-home-senza-preferiti") { ResponsiveHome(wide, nav, false) {} }
+
+    @Test fun homeFavorites() {
+        favorites()
+        fillHistory()
+        screen("02-home-preferiti") { ResponsiveHome(wide, nav, false) {} }
+    }
+
+    @Test fun homeNavigating() {
+        favorites()
+        fillHistory()
+        guiding()
+        screen("03-home-navigazione-in-corso") { ResponsiveHome(wide, nav, false) {} }
+    }
+
+    // ── storico ──────────────────────────────────────────────────────────────
+
+    @Test fun history() {
+        // A schermo largo lo storico sta nella home (02)
+        assumeTrue(size == Size.COVER)
+        fillHistory()
+        screen("04-storico") { HistoryScreen(nav) }
+    }
+
+    // ── cerca e scheda ───────────────────────────────────────────────────────
+
+    @Test fun searchEmpty() {
+        favorites()
+        Nav.recents(app).add("Cinema Anteo", "Piazza Venticinque Aprile 8, Milano", "r1", GeoPoint(45.4803, 9.1872))
+        Nav.recents(app).add("Triennale di Milano", "Viale Emilio Alemagna 6, Milano", "r2", GeoPoint(45.4722, 9.1736))
+        here()
+        screen("05-cerca-vuota") { NavUi.Screen(NavUi.SEARCH, nav) }
+    }
+
+    @Test fun searchResults() {
+        here()
+        search(NavSearchStatus.Results, PLACES)
+        screen("06-cerca-risultati") { NavUi.Screen(NavUi.SEARCH, nav) }
+    }
+
+    @Test fun searchOffline() {
+        here()
+        search(NavSearchStatus.Offline)
+        screen("07-cerca-errore-rete") { NavUi.Screen(NavUi.SEARCH, nav) }
+    }
+
+    @Test fun searchQuota() {
+        here()
+        search(NavSearchStatus.DayLimit(epoch(17, 9, 0)))
+        screen("08-cerca-quota-finita") { NavUi.Screen(NavUi.SEARCH, nav) }
+    }
+
+    @Test fun place() {
+        here()
+        search(NavSearchStatus.Results, PLACES)
+        openPlace(NavTravelMode.DRIVING, NavTrip(5_200, 19 * 60, exact = true))
+        screen("09-scheda-posto") { NavUi.Screen(NavUi.PLACE, nav) }
+    }
+
+    @Test fun placeSilent() {
+        here()
+        glasses(connected = false)
+        search(NavSearchStatus.Results, PLACES)
+        openPlace(NavTravelMode.WALKING, NavTrip(4_300, 57 * 60, exact = true))
+        screen("10-scheda-posto-a-piedi-senza-occhiali") { NavUi.Screen(NavUi.PLACE, nav) }
+    }
+
+    // ── impostazioni ─────────────────────────────────────────────────────────
+
+    @Test fun appSettings() {
+        favorites()
+        screen("11-impostazioni-app", settings = true) { SettingsScreen(JarvisRuntime.config, nav) }
+    }
+
+    @Test fun navSettings() {
+        favorites()
+        screen("12-impostazioni-navigazione", settings = true) { NavUi.Screen(NavUi.SETTINGS, nav) }
+    }
+
+    @Test fun navSettingsDevClosed() {
+        assumeFalse(size.tall)
+        favorites()
+        screen("13-navigazione-sviluppo-chiuso", act = { toDev() }) { NavUi.Screen(NavUi.SETTINGS, nav) }
+    }
+
+    @Test fun navSettingsDevOpen() {
+        favorites()
+        screen("14-navigazione-sviluppo-aperto", settings = true, act = { toDev(); openDev() }) { NavUi.Screen(NavUi.SETTINGS, nav) }
+    }
+
+    @Test fun glassesSettings() = screen("15-impostazioni-occhiali", settings = true) {
+        GlassesSettingsScreen(resumeTick = 0, onWizard = {}, onClose = {})
+    }
+
+    @Test fun glassesSettingsDevOpen() = screen("16-occhiali-sviluppo-aperto", settings = true, act = { toDev(); openDev() }) {
+        GlassesSettingsScreen(resumeTick = 0, onWizard = {}, onClose = {})
+    }
+
+    // ── percorso vero fra le schermate ───────────────────────────────────────
+
+    /** L'app intera, dai tasti: home, storico, impostazioni, impostazioni navigazione, Indietro. */
+    @Test fun walkThroughTheApp() {
+        assumeTrue(size == Size.COVER)
+        favorites()
+        fillHistory()
+        compose.setContent { JarvisTheme { AppRoot(homeRequests = 0) } }
+        settle()
+        compose.onNodeWithText("Dove andiamo?").assertExists()
+        compose.onNodeWithContentDescription("Conversazione").performClick()
+        settle()
+        compose.onNodeWithText("Resta finché Jarvis è aperto").assertExists()
+        back()
+        compose.onNodeWithContentDescription("Impostazioni").performClick()
+        settle()
+        compose.onNodeWithText("Impostazioni navigazione").performClick()
+        settle()
+        compose.onNodeWithText("PREFERITI", ignoreCase = true).assertExists()
+        back()
+        compose.onNodeWithText("Impostazioni occhiali").assertExists()
+        back()
+        compose.onNodeWithText("Dove andiamo?").performClick()
+        settle()
+        compose.onNodeWithText("Cerca un posto o un indirizzo").assertExists()
+        back()
+        // Un preferito apre la sua scheda; Indietro torna alla home
+        compose.onNodeWithText("Palestra").performClick()
+        settle()
+        compose.onNodeWithText("Avvia").assertExists()
+        compose.onNodeWithText("Nei preferiti").assertExists()
+        back()
+        compose.onNodeWithText("Dove andiamo?").assertExists()
+    }
+
+    // ── attrezzi ─────────────────────────────────────────────────────────────
+
+    private val app: Application get() = RuntimeEnvironment.getApplication()
+    private val wide get() = size.w >= 720
+
+    private fun screen(name: String, settings: Boolean = false, act: () -> Unit = {}, content: @Composable () -> Unit) {
+        assumeTrue(settings || !size.tall)
+        compose.setContent {
+            // Il testo senza colore, come quello della barra della home, prende quello del tema
+            JarvisTheme { Surface(Modifier.fillMaxSize(), color = Color.Transparent) { AuroraBackground { content() } } }
+        }
+        settle()
+        act()
+        settle()
+        val out = File(checkNotNull(System.getProperty("jarvis.screenshots"))).apply { mkdirs() }
+        // Disegno diretto della finestra: captureToImage aspetta un fotogramma che l'orologio a mano non dà
+        val image = compose.runOnUiThread {
+            val root = compose.activity.window.decorView
+            Bitmap.createBitmap(root.width, root.height, Bitmap.Config.ARGB_8888).also { root.draw(Canvas(it)) }
+        }
+        File(out, "$name-${size.label}.png").outputStream().use { image.compress(Bitmap.CompressFormat.PNG, 100, it) }
+    }
+
+    /** Un secondo di animazioni, con l'orologio a mano: alcune non finiscono mai. */
+    private fun settle() {
+        compose.mainClock.autoAdvance = false
+        compose.mainClock.advanceTimeBy(1_500)
+        shadowOf(android.os.Looper.getMainLooper()).idle()
+        compose.mainClock.advanceTimeBy(500)
+    }
+
+    private fun back() {
+        compose.activity.onBackPressedDispatcher.onBackPressed()
+        settle()
+    }
+
+    private fun toDev() = scrollTo("Sviluppo")
+
+    private fun openDev() {
+        compose.onNodeWithText("Sviluppo").performClick()
+        settle()
+        if (size.tall) return
+        // Fino in fondo e poi su: il titolo resta in cima e si vede la prima parte dell'area
+        scrollTo("Ripristina i valori consigliati")
+        scrollTo("Sviluppo")
+    }
+
+    /** Lo scorrimento è un'animazione: con l'orologio fermo [performScrollTo] non finirebbe mai. */
+    private fun scrollTo(text: String) {
+        compose.mainClock.autoAdvance = true
+        compose.onNodeWithText(text).performScrollTo()
+        settle()
+    }
+
+    /** Prima dell'Activity: misure dello schermo, permessi, istanze pulite. */
+    private fun prepare() {
+        RuntimeEnvironment.setQualifiers("it-rIT-w${size.w}dp-h${size.h}dp-port-night-xhdpi")
+        // Nessuna rete, per nessuno
+        ProxySelector.setDefault(object : ProxySelector() {
+            override fun select(uri: URI?) = listOf(Proxy(Proxy.Type.HTTP, InetSocketAddress.createUnresolved("127.0.0.1", 9)))
+            override fun connectFailed(uri: URI?, sa: SocketAddress?, e: IOException?) {}
+        })
+        val sApp = shadowOf(app)
+        sApp.grantPermissions(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+        shadowOf(app.getSystemService(LocationManager::class.java)).setLocationEnabled(true)
+        shadowOf(app.packageManager).addActivityIfNotPresent(ComponentName(app.packageName, ComponentActivity::class.java.name))
+
+        // Le istanze uniche restano da un test all'altro
+        for (f in listOf("favorites", "recents", "quota", "trips", "tiles", "renderer", "previewRenderer")) set(Nav, f, null)
+        set(Nav, "engine", engine)
+        // Subito, con l'Application di questo test: GlassesLink tiene quella del primo e le creerebbe da lì
+        Nav.favorites(app)
+        Nav.recents(app)
+        Nav.quota(app)
+        // Solo il contesto: GlassesLink.init aprirebbe il DAT e il diario remoto
+        if (get(GlassesLink, "appCtx") == null) set(GlassesLink, "appCtx", app)
+        GlassesLink.prefs.onboardingDone = true
+        // In JVM il suo provider non parte: come in una build vera, senza crearlo
+        set(FirebaseInit, "status", FirebaseInit.Status.READY)
+        JarvisRuntime.init(app)
+        JarvisRuntime.config.url = "ws://jarvis.example:5000"
+        JarvisRuntime.config.token = "codice-inventato"
+        turns(JarvisRuntime.controller, emptyList())
+        turns(JarvisRuntime.relayController, emptyList())
+        turns(GlassesLink.controller, emptyList())
+        glasses(connected = true)
+    }
+
+    private fun glasses(connected: Boolean) {
+        flow<Registration>(GlassesSdk, "_registration").value = Registration.REGISTERED
+        flow<Map<String, GlassesInfo>>(GlassesSdk, "_devices").value = mapOf(
+            "g" to GlassesInfo(
+                "g", "Ray-Ban Display", "Ray-Ban Display", "125.0", 82, false,
+                if (connected) GlassesLinkState.CONNECTED else GlassesLinkState.DISCONNECTED,
+                hingeOpen = connected, worn = connected, compatibility = "", displayCapable = true, thermal = "",
+            ),
+        )
+        flow<Boolean>(GlassesLink, "_attached").value = true
+        flow<Boolean>(GlassesLink, "_micArmed").value = true
+        flow<GlassesSession.Status>(GlassesLink.session, "_status").value =
+            if (connected) GlassesSession.Status.LENS_OFF else GlassesSession.Status.WAITING_DEVICE
+    }
+
+    private fun favorites() {
+        val store = Nav.favorites(app)
+        store.add(NavFavorite("Casa", GeoPoint(45.4706, 9.1797), type = NavFavoriteType.HOME, address = "Piazza Castello, Milano"))
+        store.add(NavFavorite("Lavoro", GeoPoint(45.4838, 9.1904), type = NavFavoriteType.WORK, address = "Piazza Gae Aulenti, Milano"))
+        store.add(NavFavorite("Palestra", GeoPoint(45.4780, 9.1230), type = NavFavoriteType.SPORT, address = "Piazzale Angelo Moratti, Milano"))
+        store.add(NavFavorite("Scuola", GeoPoint(45.4720, 9.1880), type = NavFavoriteType.SCHOOL, address = "Via Brera 28, Milano"))
+    }
+
+    private fun fillHistory() {
+        turns(JarvisRuntime.controller, listOf(
+            DialogTurn("Che tempo fa domani?", "Domani sereno, massima 9 gradi. La mattina c'è nebbia fino alle dieci.", epoch(15, 21, 10)),
+            DialogTurn("Accendi la luce della cucina", "Fatto, luce della cucina accesa.", epoch(16, 14, 2)),
+        ))
+        turns(JarvisRuntime.relayController, listOf(DialogTurn("Metti un timer di dieci minuti", "Timer di dieci minuti avviato.", epoch(16, 14, 10))))
+        turns(GlassesLink.controller, listOf(
+            DialogTurn("Portami al Duomo", "Ho trovato Duomo di Milano, 19 minuti in auto. Vuoi partire?", epoch(16, 14, 31)),
+        ))
+    }
+
+    private fun guiding() {
+        engine.state.value = NavState.Guiding(
+            destinationLabel = "Duomo di Milano", travelMode = NavTravelMode.DRIVING, step = null, distanceToStepM = 240,
+            timeToStepS = 30, remainingDistanceM = 3_400, remainingTimeS = 12 * 60, etaEpochMs = epoch(16, 14, 32),
+            startedAtMs = 0, updatedAtMs = 0,
+        )
+    }
+
+    private val model: NavSearchModel get() = ViewModelProvider(compose.activity)[NavSearchModel::class.java]
+
+    private fun here() {
+        state<GeoPoint?>(model, "here").value = GeoPoint(45.4796, 9.1439)
+        state<NavPosition>(model, "position").value = NavPosition.READY
+        // Troppo vecchia perché parta una richiesta di percorso
+        set(model, "hereAt", -3_600_000L)
+    }
+
+    private fun search(status: NavSearchStatus, places: List<NavPlace> = emptyList()) {
+        state<NavSearchState>(model, "search").value = NavSearchState("museo", status, places, "museo", 1)
+    }
+
+    private fun openPlace(mode: NavTravelMode, trip: NavTrip) {
+        model.open(NavTarget.of(PLACES.first()), fromSearch = true)
+        model.selectMode(mode)
+        state<Map<NavTravelMode, NavTrip>>(model, "trips").value = mapOf(mode to trip)
+    }
+
+    private fun turns(c: JarvisController, list: List<DialogTurn>) { flow<List<DialogTurn>>(c, "_history").value = list }
+
+    private fun epoch(day: Int, h: Int, m: Int): Long {
+        val today = ZonedDateTime.now(ZoneId.systemDefault()).toLocalDate()
+        return today.plusDays((day - 16).toLong()).atTime(h, m).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+    }
+
+    /** Motore finto: lo stato lo mette il test, niente SDK di Google. */
+    private class FakeEngine : NavEngine {
+        override val state = MutableStateFlow<NavState>(NavState.Idle)
+        override val location = MutableStateFlow<NavFix?>(null)
+        override val navId = MutableStateFlow(0L)
+        override fun hasApiKey() = true
+        override fun termsAccepted() = true
+        override fun showTerms(activity: Activity, onResult: (Boolean) -> Unit) = onResult(true)
+        override fun start(destination: NavDestination, travelMode: NavTravelMode) {}
+        override fun startSimulated(simulation: NavSimulation) {}
+        override fun stop() {}
+        override fun interrupted(): NavResumeRecord? = null
+        override fun dismissInterrupted() {}
+    }
+
+    companion object {
+        @JvmStatic
+        @ParameterizedRobolectricTestRunner.Parameters(name = "{0}")
+        fun sizes() = Size.entries.map { arrayOf<Any>(it) }
+
+        private val PLACES = listOf(
+            NavPlace("p1", "Museo del Novecento", GeoPoint(45.4636, 9.1903), "Piazza del Duomo 8, Milano"),
+            NavPlace("p2", "Museo Poldi Pezzoli", GeoPoint(45.4687, 9.1914), "Via Alessandro Manzoni 12, Milano"),
+            NavPlace("p3", "Museo Nazionale Scienza e Tecnologia Leonardo da Vinci", GeoPoint(45.4625, 9.1710), "Via San Vittore 21, Milano"),
+            NavPlace("p4", "Museo di Storia Naturale", GeoPoint(45.4727, 9.2030), "Corso Venezia 55, Milano"),
+            NavPlace("p5", "MUDEC, Museo delle Culture", GeoPoint(45.4518, 9.1613), "Via Tortona 56, Milano"),
+        )
+
+        private fun field(o: Any, name: String) = generateSequence<Class<*>>(o.javaClass) { it.superclass }
+            .firstNotNullOf { c -> c.declaredFields.firstOrNull { it.name == name } }.apply { isAccessible = true }
+
+        private fun get(o: Any, name: String): Any? = field(o, name).get(o)
+        private fun set(o: Any, name: String, v: Any?) = field(o, name).set(o, v)
+
+        @Suppress("UNCHECKED_CAST")
+        private fun <T> flow(o: Any, name: String) = get(o, name) as MutableStateFlow<T>
+
+        /** Stato Compose dietro una proprietà `by mutableStateOf`. */
+        @Suppress("UNCHECKED_CAST")
+        private fun <T> state(o: Any, name: String) = get(o, "$name\$delegate") as MutableState<T>
+    }
+}

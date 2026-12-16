@@ -15,12 +15,10 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -35,7 +33,6 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -43,7 +40,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
@@ -77,11 +73,14 @@ import com.jarvis.voice.mobile.ui.ChoiceRow
 import com.jarvis.voice.mobile.ui.JarvisColors
 import com.jarvis.voice.mobile.ui.ScreenHeader
 import com.jarvis.voice.mobile.ui.SettingsGroup
+import com.jarvis.voice.mobile.ui.SettingsPage
 import com.jarvis.voice.mobile.ui.SwitchRow
 import com.jarvis.voice.mobile.ui.WIDE_LAYOUT
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withTimeoutOrNull
+
+private const val TITLE = "Impostazioni navigazione"
 
 /** Impostazioni navigazione (DESIGN-ux-app.md 5.7): largo, preferiti a sinistra e opzioni a destra. */
 @Composable
@@ -96,9 +95,9 @@ internal fun NavSettingsScreen(nav: AppNavigator) {
 
     BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding()) {
         if (maxWidth >= WIDE_LAYOUT) {
-            Column(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
-                ScreenHeader("Impostazioni navigazione", onBack = { nav.back() })
-                Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+            Column(Modifier.fillMaxSize()) {
+                ScreenHeader(TITLE, onBack = { nav.back() }, Modifier.padding(horizontal = 8.dp))
+                Row(Modifier.fillMaxSize().padding(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                     Column(Modifier.weight(1f).fillMaxHeight().verticalScroll(rememberScrollState())) {
                         ReadyRow(ready, refresh)
                         FavoritesGroup(model, nav)
@@ -111,15 +110,10 @@ internal fun NavSettingsScreen(nav: AppNavigator) {
                 }
             }
         } else {
-            Column(
-                Modifier.align(Alignment.TopCenter).widthIn(max = 640.dp).fillMaxSize()
-                    .verticalScroll(rememberScrollState()).padding(horizontal = 20.dp),
-            ) {
-                ScreenHeader("Impostazioni navigazione", onBack = { nav.back() })
+            SettingsPage(TITLE, onBack = { nav.back() }) {
                 ReadyRow(ready, refresh)
                 FavoritesGroup(model, nav)
                 Options(ready, refresh)
-                Spacer(Modifier.height(24.dp))
             }
         }
     }
