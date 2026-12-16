@@ -47,7 +47,7 @@ CI (`.github/workflows/mobile-release.yml`): pubblica come prima `jarvis-mobile-
 | `mobile/src/main/.../glasses/GlassesBridge.kt` | interfaccia usata dal codice comune (MainActivity, foreground service, home, impostazioni) |
 | `mobile/src/standard/` | `GlassesBridgeProvider` con un'implementazione vuota |
 | `mobile/src/glasses/` | implementazione vera: `GlassesLink`, `GlassesActivity` (onboarding e impostazioni), tile, azioni della notifica, telecomando (`glasses/remote/`), manifest con i meta-data DAT |
-| `mobile/src/glasses/.../glasses/nav/` | navigazione (0.7.0): `Nav` (istanze uniche), `GoogleNavEngine` (Navigation SDK senza mappa), `NavUpdatesService` (NavInfo), `HttpMapTileSource` (Map Tiles), `NavMapRenderer` e `ManeuverGlyphs` (fotogrammi della lente), `NavAudioPolicy`, `NavDestinations`, `NavMetrics`, `NavLensFrames`, schermata `NavDebugScreen`; dalla 0.7.3 `NavEngineCore` (logica del motore senza SDK), `NavLensLifecycle` (confine fra navigazioni), `NavLensOpener` (apertura fuori dal pilota); nel modulo `:glasses` `LayeredLensArbiter`, `ManeuverWindow`, `DefaultNavLensRecovery` |
+| `mobile/src/glasses/.../glasses/nav/` | navigazione (0.7.0): `Nav` (istanze uniche), `GoogleNavEngine` (Navigation SDK senza mappa), `NavUpdatesService` (NavInfo), `HttpMapTileSource` (Map Tiles), `NavMapRenderer` e `ManeuverGlyphs` (fotogrammi della lente), `NavAudioPolicy`, `NavDestinations`, `NavMetrics`, `NavLensFrames`; schermate in `nav/ui/` con l'unico ingresso `NavUi` (0.9.0); dalla 0.7.3 `NavEngineCore` (logica del motore senza SDK), `NavLensLifecycle` (confine fra navigazioni), `NavLensOpener` (apertura fuori dal pilota); nel modulo `:glasses` `LayeredLensArbiter`, `ManeuverWindow`, `DefaultNavLensRecovery` |
 
 ## Come funziona
 
@@ -355,6 +355,17 @@ Progetto in `ai-glasses/DESIGN-ux-app.md`. Telefono e orologio passano a 0.9.0 (
 - **Impostazioni occhiali** a gruppi chiusi con un riassunto (Stato, Avvio, Gesti e fotocamera, Lente, Telecomando, Telefono). Ogni scelta vale subito. "Codice del telefono" nel gruppo Telecomando è il `PHONE_TOKEN` del servizio glasses-remote.
 - **Configurazione guidata**: Indietro torna al passo prima. `GlassesActivity` la apre solo se richiesta, o se l'intent non dice niente (ritorno da Meta AI) e non è finita (`opensWizard`); prima, a configurazione non finita, le impostazioni degli occhiali non si potevano aprire.
 
+### Navigazione nell'app
+
+- **Home**: casella "Dove andiamo?", primi 6 preferiti, riquadro della navigazione in corso, arrivata, non riuscita o interrotta (Ferma, Solo voce, Riprendi lente, Riprendi, Dimentica). Dalla home nessuna richiesta a Google.
+- **Cerca** (`nav/search`): preferiti e recenti subito, senza rete. Places Text Search parte da sola da 4 caratteri dopo 800 ms, o col tasto Cerca da 2. Cache di 20 ricerche per 10 minuti, al più 60 automatiche al giorno. Le coordinate incollate aprono "Punto indicato" senza rete.
+- **Scheda del posto** (`nav/place`): km e minuti veri solo per il mezzo scelto (`NavTripClient`, Places Nearby Search con `routingSummaries`, al più 30 al giorno, cache 10 minuti, niente sotto i 500 m); per gli altri la stima, con "circa". Non consuma destinazioni del Navigation SDK. Avvia chiede una alla volta le cose che mancano (`NavStart`).
+- **Impostazioni navigazione** (`nav/settings`): preferiti (cerca, dove sono adesso, coordinate, icona, ordine, elimina con Annulla), mezzo preferito (solo partenze dal telefono), lente, voce (anche "Chiedi la strada a voce", prima nelle impostazioni degli occhiali), permessi e termini, recenti.
+- **Preferiti**: `Nav.favorites(context)`, unico per processo. Stessa chiave e formato della 0.8.0 più `id`, `type`, `address`, `place_id`. Alla prima lettura migra e tiene la copia in `favorites_v1_backup`. Un elenco illeggibile si copia e non si riscrive finché non se ne aggiunge uno. "Casa" e "lavoro" a voce trovano il primo preferito di quel tipo.
+- **Contatori** (`NavQuota`): ricerche, anche a voce, e percorsi del giorno, con il giorno del Pacifico. Si leggono in Sviluppo.
+- `NavDebugActivity` non c'è più: la notifica "Navigazione interrotta" apre `NavStartActivity`, che riprende e apre Jarvis.
+- Build locali: Google risponde 403 a ricerca e percorsi (certificato di debug); si provano con la release della CI.
+
 ### Area Sviluppo
 
 Tutto quello che esiste solo per le prove sta nel gruppo "Sviluppo", chiuso, in fondo a ognuna delle due schermate di impostazioni (occhiali e navigazione). **Un solo interruttore**: `DevOptions.ENABLED` in `mobile/src/glasses/.../glasses/DevOptions.kt`.
@@ -362,3 +373,4 @@ Tutto quello che esiste solo per le prove sta nel gruppo "Sviluppo", chiuso, in 
 - Per nasconderla: `ENABLED = false`. Prima conviene premere "Ripristina i valori consigliati" in ogni area, perché nasconderla non cambia i valori salvati.
 - Per eliminarla: si cancella `DevOptions.kt` e il compilatore indica ogni punto da togliere.
 - Negli occhiali contiene: stato tecnico (registrazione, sessione, comandi, canale "Hey Meta" con ultimo errore e ultimo avvio), Firebase, `device_id` degli occhiali, voce e microfono HFP. Il `device_id` serve a chi registra gli occhiali nel pannello dell'orchestrator (`forced_user_id` e casa): annotarlo prima di nascondere l'area.
+- Nella navigazione contiene (`NavDevSection.kt`): simulazioni e velocità, partenza, percorsi pronti, anteprima della lente, collegamento veloce, fotogramma ridotto, audio Bluetooth, microfono muto, stato tecnico, contatori, log. In più "Simula" nella scheda del posto, dietro lo stesso interruttore.

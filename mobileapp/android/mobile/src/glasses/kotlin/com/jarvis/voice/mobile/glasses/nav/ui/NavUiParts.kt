@@ -25,11 +25,9 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
@@ -49,8 +47,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ViewModelProvider
 import com.jarvis.voice.glasses.GlassesSdk
 import com.jarvis.voice.mobile.R
@@ -58,9 +54,6 @@ import com.jarvis.voice.mobile.glasses.nav.NavFavoriteType
 import com.jarvis.voice.mobile.glasses.nav.NavTravelMode
 import com.jarvis.voice.mobile.ui.JarvisColors
 import kotlinx.coroutines.delay
-
-/** Da questa larghezza ci stanno due parti affiancate (Fold aperto). */
-internal val WIDE = 720.dp
 
 /** Da questa scala dei caratteri le righe affiancate vanno una sotto l'altra. */
 internal const val BIG_FONT = 1.5f
@@ -79,19 +72,6 @@ internal fun Context.activity(): ComponentActivity? {
 internal fun navModel(): NavSearchModel {
     val activity = checkNotNull(LocalContext.current.activity()) { "schermata fuori da un'Activity" }
     return remember(activity) { ViewModelProvider(activity)[NavSearchModel::class.java] }
-}
-
-/** Cambia a ogni ritorno sulla schermata: permessi e posizione possono essere cambiati fuori. */
-@Composable
-internal fun rememberResumeTick(): Int {
-    val activity = LocalContext.current.activity()
-    var tick by remember { mutableIntStateOf(0) }
-    DisposableEffect(activity) {
-        val o = LifecycleEventObserver { _, e -> if (e == Lifecycle.Event.ON_RESUME) tick++ }
-        activity?.lifecycle?.addObserver(o)
-        onDispose { activity?.lifecycle?.removeObserver(o) }
-    }
-    return tick
 }
 
 /** Occhiali collegati e aperti, come li vede la voce del navigatore. */

@@ -652,7 +652,7 @@ object GlassesLink {
 
     private val _navVoiceOnly = MutableStateFlow(false)
     /**
-     * "Solo voce" (notifica, schermata Navigazione): la mappa non va sulla lente fino a "Riprendi
+     * "Solo voce" (notifica, home): la mappa non va sulla lente fino a "Riprendi
      * lente" o alla fine della navigazione, nemmeno nelle finestre di manovra. Niente disegno.
      */
     val navVoiceOnly: StateFlow<Boolean> = _navVoiceOnly.asStateFlow()
@@ -668,7 +668,7 @@ object GlassesLink {
     private val navPreviewUsers = AtomicInteger()
     val navPreviewWanted: Boolean get() = navPreviewUsers.get() > 0
 
-    /** La schermata Navigazione mostra l'anteprima: da accoppiare con [navPreviewRelease]. */
+    /** Sviluppo (navigazione) mostra l'anteprima: da accoppiare con [navPreviewRelease]. */
     fun navPreviewAcquire() {
         navPreviewUsers.incrementAndGet()
         lensKick.trySend(Unit)
@@ -3268,7 +3268,7 @@ object GlassesLink {
     }
 
     /**
-     * Anteprima per la schermata Navigazione: copia del fotogramma che l'arbitro manda alla lente
+     * Anteprima per l'area Sviluppo della navigazione: copia del fotogramma che l'arbitro manda alla lente
      * (anche con gli occhiali spenti: il pilota decide lo stesso), solo se qualcuno la guarda. La
      * copia si fa qui, sul pilota, quindi mai su una bitmap che il renderer sta ridisegnando.
      */

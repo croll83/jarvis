@@ -26,10 +26,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ProvideTextStyle
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -64,6 +66,22 @@ import com.jarvis.voice.mobile.R
 @Composable
 fun JarvisText(content: @Composable () -> Unit) {
     ProvideTextStyle(TextStyle(lineHeight = 1.35.em, letterSpacing = 0.2.sp), content)
+}
+
+/** Tema dell'app: colori di [JarvisColors] e testi di [JarvisText]. Uno solo per tutte le Activity. */
+@Composable
+fun JarvisTheme(content: @Composable () -> Unit) {
+    MaterialTheme(
+        colorScheme = darkColorScheme(
+            primary = JarvisColors.cyan,
+            onPrimary = Color(0xFF04141C),
+            secondary = JarvisColors.purple,
+            background = JarvisColors.bgTop,
+            surface = JarvisColors.bgMid,
+            onSurface = JarvisColors.textPrimary,
+            onBackground = JarvisColors.textPrimary,
+        ),
+    ) { JarvisText(content) }
 }
 
 /** Testata di una schermata interna: freccia Indietro, titolo, azioni a destra. */

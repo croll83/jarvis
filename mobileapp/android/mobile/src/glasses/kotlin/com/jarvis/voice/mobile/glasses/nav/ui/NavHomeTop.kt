@@ -51,6 +51,7 @@ import com.jarvis.voice.mobile.glasses.nav.NavPrefs
 import com.jarvis.voice.mobile.glasses.nav.NavState
 import com.jarvis.voice.mobile.glasses.nav.NavTarget
 import com.jarvis.voice.mobile.glasses.nav.NavText
+import com.jarvis.voice.mobile.glasses.rememberResumeTick
 import com.jarvis.voice.mobile.ui.AppNavigator
 import com.jarvis.voice.mobile.ui.JarvisColors
 

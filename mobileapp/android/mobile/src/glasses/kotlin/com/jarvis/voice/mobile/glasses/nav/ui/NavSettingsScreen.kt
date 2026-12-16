@@ -71,12 +71,14 @@ import com.jarvis.voice.mobile.glasses.nav.NavMapStyle
 import com.jarvis.voice.mobile.glasses.nav.NavPrefs
 import com.jarvis.voice.mobile.glasses.nav.NavTarget
 import com.jarvis.voice.mobile.glasses.nav.NavTravelMode
+import com.jarvis.voice.mobile.glasses.rememberResumeTick
 import com.jarvis.voice.mobile.ui.AppNavigator
 import com.jarvis.voice.mobile.ui.ChoiceRow
 import com.jarvis.voice.mobile.ui.JarvisColors
 import com.jarvis.voice.mobile.ui.ScreenHeader
 import com.jarvis.voice.mobile.ui.SettingsGroup
 import com.jarvis.voice.mobile.ui.SwitchRow
+import com.jarvis.voice.mobile.ui.WIDE_LAYOUT
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withTimeoutOrNull
@@ -93,7 +95,7 @@ internal fun NavSettingsScreen(nav: AppNavigator) {
     val refresh = { answers++; Unit }
 
     BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding()) {
-        if (maxWidth >= WIDE) {
+        if (maxWidth >= WIDE_LAYOUT) {
             Column(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
                 ScreenHeader("Impostazioni navigazione", onBack = { nav.back() })
                 Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
