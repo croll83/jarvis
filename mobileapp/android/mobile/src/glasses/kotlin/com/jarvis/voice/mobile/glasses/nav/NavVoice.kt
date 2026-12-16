@@ -55,7 +55,8 @@ class NavVoiceFlow(
         fun readiness(): String?
         /** Posizione per la ricerca, attesa al più [waitMs]; null = nessun fix (3.4.9). */
         fun fix(waitMs: Long): NavHere?
-        fun matchFavorite(query: String): NavFavorite?
+        /** Preferiti che sono il posto detto, vuoto = nessuno: si guarda prima di Google. */
+        fun matchFavorites(query: String): List<NavFavorite>
         /** Places Text Search (3.4.10), al più [timeoutMs]. */
         fun search(query: String, near: GeoPoint, nearby: Boolean, openNow: Boolean, timeoutMs: Long): NavSearchResult
         fun engineState(): NavState
@@ -225,10 +226,12 @@ class NavVoiceFlow(
             env.log("ricerca: op=search esito=no_location ms=${env.now() - t0}")
             return NavOutcome.fail(NavOp.SEARCH, NavStatus.NO_LOCATION)
         }
-        val fav = env.matchFavorite(req.query)
-        val cands: List<Cand> = if (fav != null) {
-            val d = NavModeRule.distanceM(here.point, fav.point)
-            listOf(cand(1, fav.name, "", d, null, fav.destination(), req.mode, fav.point, favorite = true))
+        // Prima i preferiti: se il posto è uno dei suoi, nessuna richiesta a Google
+        val favs = env.matchFavorites(req.query)
+        val cands: List<Cand> = if (favs.isNotEmpty()) {
+            favs.take(NavDestinations.MAX_SHOWN).mapIndexed { i, f ->
+                cand(i + 1, f.name, "", NavModeRule.distanceM(here.point, f.point), null, f.destination(), req.mode, f.point, favorite = true)
+            }
         } else {
             val timeout = minOf(SEARCH_TIMEOUT_MS, (deadline - env.now() - LENS_RESERVE_MS).coerceAtLeast(1_000L))
             when (val r = env.search(req.query, here.point, req.nearby, req.openNow, timeout)) {
@@ -245,8 +248,9 @@ class NavVoiceFlow(
             env.log("ricerca: op=search risultati=0 ms=${env.now() - t0}")
             return NavOutcome.fail(NavOp.SEARCH, NavStatus.NO_RESULTS)
         }
-        val clear = fav != null || cands.size == 1 ||
-            NavDestinations.normalize(cands[0].item.name) == NavDestinations.normalize(req.query)
+        // Più preferiti per lo stesso nome ("casa" con due case): si sceglie dalla lista
+        val clear = cands.size == 1 ||
+            favs.isEmpty() && NavDestinations.normalize(cands[0].item.name) == NavDestinations.normalize(req.query)
         // Il posto trovato è quello dell'avvio appena fatto: niente "Cambio destinazione?" per lo stesso posto
         if (clear) runningStart()?.let { (w, phase) ->
             if (sameStart(w, cands[0], req.mode)) return alreadyStarted(NavOp.SEARCH, w, phase)
@@ -277,7 +281,7 @@ class NavVoiceFlow(
         val out = outcome(NavOp.SEARCH, p, lens, gateReason, show, all = true)
         env.log("ricerca: op=search risultati=${cands.size} fase=${out.stage} lente=${out.lens} " +
             "mezzo=${NavModeRule.wire(p.mode)}(${p.why.wire}) fix_acc=${here.accuracyM?.toInt() ?: "-"} " +
-            "fix_age=${here.ageS}s nearby=${req.nearby} open_now=${req.openNow} ms=${env.now() - t0}")
+            "fix_age=${here.ageS}s nearby=${req.nearby} open_now=${req.openNow} preferiti=${minOf(favs.size, cands.size)} ms=${env.now() - t0}")
         return out
     }
 
@@ -1034,7 +1038,7 @@ internal class NavVoiceAndroidEnv(private val app: android.content.Context) : Na
         return NavHere(GeoPoint(g.lat, g.lon), g.accM?.toFloat(), g.ageS)
     }
 
-    override fun matchFavorite(query: String): NavFavorite? = dest.matchFavorite(query)
+    override fun matchFavorites(query: String): List<NavFavorite> = dest.matchFavorites(query)
 
     override fun search(query: String, near: GeoPoint, nearby: Boolean, openNow: Boolean, timeoutMs: Long): NavSearchResult =
         dest.searchBlocking(query, near, NavSearchOptions(nearby, openNow), timeoutMs)

@@ -60,14 +60,29 @@ class NavDestinationsTest {
             f("Casa al mare", NavFavoriteType.HOME),
             f("Via Torino", NavFavoriteType.WORK),
         )
-        assertEquals("Casa Albani", NavDestinations.matchFavorite(list, "portami a casa")?.name)
-        assertEquals("Casa al mare", NavDestinations.matchFavorite(list, "casa al mare")?.name)
-        assertEquals("Via Torino", NavDestinations.matchFavorite(list, "al lavoro")?.name)
-        assertEquals("Via Torino", NavDestinations.matchFavorite(list, "in ufficio")?.name)
+        fun names(query: String, l: List<NavFavorite> = list) = NavDestinations.matchFavorites(l, query).map { it.name }
+        // Due case: tutte e due, nell'ordine dell'elenco
+        for (q in listOf("casa", "a casa", "portami a casa", "casa mia", "a casa nostra", "torniamo a casa")) {
+            assertEquals(q, listOf("Casa Albani", "Casa al mare"), names(q))
+            assertEquals(q, listOf("Casa Albani"), names(q, list.filter { it.name != "Casa al mare" }))
+        }
+        for (q in listOf("lavoro", "al lavoro", "in ufficio", "il mio ufficio", "posto di lavoro")) {
+            assertEquals(q, listOf("Via Torino"), names(q))
+        }
         // Il nome vince sul tipo, e la casa di qualcun altro non è casa nostra
-        assertEquals("Ufficio", NavDestinations.matchFavorite(list + f("Ufficio", NavFavoriteType.OTHER), "ufficio")?.name)
-        assertNull(NavDestinations.matchFavorite(list, "casa di Luca"))
-        assertNull(NavDestinations.matchFavorite(list.filter { it.type == NavFavoriteType.SPORT }, "casa"))
+        assertEquals(listOf("Casa al mare"), names("casa al mare"))
+        assertEquals(listOf("Ufficio"), names("ufficio", list + f("Ufficio", NavFavoriteType.OTHER)))
+        assertEquals(listOf("Ufficio"), names("il mio ufficio", list + f("Ufficio", NavFavoriteType.OTHER)))
+        val withCasa = list + f("Casa", NavFavoriteType.HOME)
+        for (q in listOf("casa", "a casa", "a casa mia")) assertEquals(q, listOf("Casa"), names(q, withCasa))
+        // ... e il nome vince sul sinonimo di un altro
+        val alias = listOf(f("Villa", NavFavoriteType.HOME, "casa"))
+        for (q in listOf("casa", "a casa")) {
+            assertEquals(q, listOf("Villa"), names(q, alias + list))
+            assertEquals(q, listOf("Casa"), names(q, alias + withCasa))
+        }
+        assertEquals(emptyList<String>(), names("casa di Luca"))
+        assertEquals(emptyList<String>(), names("casa", list.filter { it.type == NavFavoriteType.SPORT }))
     }
 
     @Test
@@ -106,14 +121,28 @@ class NavDestinationsTest {
 
     @Test
     fun confrontoDelNome() {
-        assertEquals("Casa", NavDestinations.matchFavorite(favs, "casa")?.name)
-        assertEquals("Casa", NavDestinations.matchFavorite(favs, "Portami a casa")?.name)
-        assertEquals("Ufficio", NavDestinations.matchFavorite(favs, "verso l'ufficio")?.name)
-        assertEquals("Ufficio", NavDestinations.matchFavorite(favs, "al lavoro")?.name)
-        assertEquals("Casa al mare", NavDestinations.matchFavorite(favs, "casa al mare")?.name)
-        assertEquals("Casa", NavDestinations.matchFavorite(favs, "a casa mia")?.name)
-        assertNull(NavDestinations.matchFavorite(favs, "Duomo di Milano"))
-        assertNull(NavDestinations.matchFavorite(favs, "   "))
+        fun name(query: String, list: List<NavFavorite> = favs) = NavDestinations.matchFavorites(list, query).also { assertTrue(it.size < 2) }.firstOrNull()?.name
+        assertEquals("Casa", name("casa"))
+        assertEquals("Casa", name("Portami a casa"))
+        assertEquals("Ufficio", name("verso l'ufficio"))
+        assertEquals("Ufficio", name("al lavoro"))
+        assertEquals("Casa al mare", name("casa al mare"))
+        assertEquals("Casa", name("a casa mia"))
+        assertNull(name("Duomo di Milano"))
+        assertNull(name("   "))
+        // Maiuscole, accenti, articoli
+        val others = listOf(NavFavorite("Casa Albani", GeoPoint(45.3, 9.3)), NavFavorite("L'Università", GeoPoint(45.4, 9.4)),
+            NavFavorite("Da Mamma", GeoPoint(45.5, 9.5)), NavFavorite("Casa A", GeoPoint(45.6, 9.6)))
+        assertEquals("Casa Albani", name("CASA ALBANI", others))
+        assertEquals("Casa Albani", name("la casa degli Albani", others))
+        assertEquals("L'Università", name("universita", others))
+        assertEquals("L'Università", name("all'Università", others))
+        assertEquals("Da Mamma", name("da mamma", others))
+        assertNull(name("casa", others))
+        // Il nome intero: dentro un altro posto, o a metà, non vale
+        assertNull(name("casa della pizza"))
+        assertNull(name("parcheggio casa albani", others))
+        assertNull(name("Albani", others))
         assertEquals("perche e cosi", NavDestinations.normalize("Perché è così!"))
     }
 

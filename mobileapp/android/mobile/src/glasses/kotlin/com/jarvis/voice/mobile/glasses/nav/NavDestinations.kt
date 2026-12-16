@@ -81,8 +81,8 @@ class NavDestinations(
 
     // ── preferiti ─────────────────────────────────────────────────────────
 
-    /** Il preferito che corrisponde a [query] ("casa", "a casa", "verso l'ufficio"), o null. */
-    fun matchFavorite(query: String): NavFavorite? = matchFavorite(favorites(), query)
+    /** I preferiti che corrispondono a [query] ("casa", "a casa", "verso l'ufficio"). Nessuna richiesta a Google. */
+    fun matchFavorites(query: String): List<NavFavorite> = matchFavorites(favorites(), query)
 
     // ── Places (New) ──────────────────────────────────────────────────────
 
@@ -249,10 +249,22 @@ class NavDestinations(
         }
 
         /** Parole iniziali da ignorare: "portami a casa", "verso l'ufficio", "al lavoro". */
-        private val LEADING = listOf(
-            "portami", "naviga", "navigazione", "andiamo", "vai", "verso", "fino", "a", "al", "allo", "alla",
-            "ai", "agli", "alle", "all", "in", "da", "dal", "dalla", "il", "lo", "la", "l", "i", "gli", "le",
+        private val LEADING = setOf(
+            "portami", "naviga", "navigazione", "andiamo", "vai", "torna", "torniamo", "tornare", "verso", "fino",
+            "a", "al", "allo", "alla", "ai", "agli", "alle", "all", "in", "da", "dal", "dallo", "dalla", "dai",
+            "il", "lo", "la", "l", "i", "gli", "le",
         )
+
+        /** Articoli e preposizioni dentro un nome: "casa degli Albani" è "Casa Albani". */
+        private val LINKS = setOf(
+            "il", "lo", "la", "l", "i", "gli", "le", "a", "al", "allo", "alla", "ai", "agli", "alle", "all",
+            "di", "del", "dello", "della", "dei", "degli", "delle", "dell", "d", "da", "dal", "dallo", "dalla",
+        )
+
+        private val POSSESSIVES = setOf("mio", "mia", "nostro", "nostra")
+
+        private val HOME_WORDS = setOf("casa")
+        private val WORK_WORDS = setOf("lavoro", "ufficio", "posto lavoro")
 
         private fun strip(q: String): String {
             var words = normalize(q).split(' ').filter { it.isNotEmpty() }
@@ -260,24 +272,45 @@ class NavDestinations(
             return words.joinToString(" ")
         }
 
+        /** Nome senza articoli né preposizioni. L'ultima parola resta sempre: "Casa A" non è "casa". */
+        private fun key(s: String): String {
+            val words = strip(s).split(' ')
+            return words.filterIndexed { i, w -> i == words.lastIndex || w !in LINKS }.joinToString(" ")
+        }
+
+        private fun withoutPossessives(key: String): String {
+            val words = key.split(' ').filter { it !in POSSESSIVES }
+            return words.joinToString(" ").ifEmpty { key }
+        }
+
         /**
-         * Nome o sinonimo uguale (dopo [normalize] e senza le parole iniziali), poi contenuto. Se
-         * nessuno corrisponde, "casa" è il primo preferito di tipo Casa e "lavoro" o "ufficio" il
-         * primo di tipo Lavoro ("portami a casa" trova "Casa Albani").
+         * I preferiti di [list] che sono il posto detto in [query]. Il nome deve essere quello intero,
+         * senza badare a maiuscole, accenti e articoli: "casa della pizza" non è "Casa", perché di un
+         * preferito ci si fida senza chiedere a Google. Vince il primo gruppo che trova qualcosa: nome
+         * uguale, nome senza articoli, sinonimo, lo stesso senza "mio" e "nostro", poi il tipo ("casa" e
+         * "casa mia" = Casa, "lavoro" e "ufficio" = Lavoro). Più preferiti nello stesso gruppo restano
+         * tutti, nell'ordine dell'elenco. Il mezzo ("in bici") non arriva qui: lo tolgono già l'hub e la
+         * skill, che lo mandano a parte (DESIGN-nav-voce.md 3.5.2).
          */
-        fun matchFavorite(list: List<NavFavorite>, query: String): NavFavorite? {
-            val q = strip(query)
-            if (q.isEmpty()) return null
-            fun names(f: NavFavorite) = (listOf(f.name) + f.aliases).map(::strip)
-            list.firstOrNull { f -> names(f).any { it == q } }?.let { return it }
-            list.firstOrNull { f -> names(f).any { n -> n.isNotEmpty() && Regex("\\b${Regex.escape(n)}\\b").containsMatchIn(q) } }
-                ?.let { return it }
-            val type = when (q) {
-                "casa", "casa mia" -> NavFavoriteType.HOME
-                "lavoro", "ufficio", "mio ufficio" -> NavFavoriteType.WORK
-                else -> return null
+        fun matchFavorites(list: List<NavFavorite>, query: String): List<NavFavorite> {
+            val q = normalize(query)
+            if (q.isEmpty()) return emptyList()
+            val k = key(q)
+            val own = withoutPossessives(k)
+            val type = when (own) {
+                in HOME_WORDS -> NavFavoriteType.HOME
+                in WORK_WORDS -> NavFavoriteType.WORK
+                else -> null
             }
-            return list.firstOrNull { it.type == type }
+            fun names(f: NavFavorite) = (listOf(f.name) + f.aliases).map(::key)
+            val groups = sequenceOf<(NavFavorite) -> Boolean>(
+                { normalize(it.name) == q },
+                { key(it.name) == k },
+                { k in names(it) },
+                { f -> names(f).any { withoutPossessives(it) == own } },
+                { type != null && it.type == type },
+            )
+            return groups.map { list.filter(it) }.firstOrNull { it.isNotEmpty() }.orEmpty()
         }
     }
 }
