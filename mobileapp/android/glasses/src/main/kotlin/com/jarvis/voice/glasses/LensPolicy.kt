@@ -89,8 +89,20 @@ object LensPolicy {
         GlassesSession.Status.CLOSED, GlassesSession.Status.LENS_OFF, GlassesSession.Status.FAILED -> DarkAction.OFF
     }
 
+    /**
+     * Card da mostrare (mappa, contenuto, conferma) con la sessione in pausa da [pausedMs], iniziata
+     * con la lente nera ([pausedInDark]): true = riaprire (`GlassesSession.open` prima prova `resume()`).
+     * Senza, la pausa ereditata dal nero terrebbe la mappa fuori dalla manovra; prima del nero a
+     * qualunque distanza non poteva succedere, perché fra le manovre la sessione era chiusa. Le altre
+     * pause si aspettano come sempre.
+     */
+    fun resumePaused(status: GlassesSession.Status, pausedInDark: Boolean, pausedMs: Long): Boolean =
+        status == GlassesSession.Status.PAUSED && pausedInDark && pausedMs >= DARK_PAUSED_RESUME_MS
+
     /** Sessione in pausa con la lente nera: oltre tanto si chiude. */
     const val DARK_PAUSED_MAX_MS = 15_000L
+    /** Pausa iniziata col nero e qualcosa da mostrare: tanto per leggere una notifica, poi si riprende la lente. */
+    const val DARK_PAUSED_RESUME_MS = 5_000L
 
     private fun offAction(busy: Boolean, keepSession: Boolean): OffAction =
         if (busy && keepSession) OffAction.RELEASE_DISPLAY else OffAction.CLOSE

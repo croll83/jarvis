@@ -130,7 +130,7 @@ class NavVoiceFlow(
         val tag: String get() = if (stage == Stage.LIST) NavPickCards.listTag(id) else NavPickCards.goTag(id)
     }
 
-    /** Avvio in corso e suo controllo fino a [NEEDS_PHONE_WINDOW_MS]. */
+    /** Avvio in corso e suo controllo finché il motore calcola ([scheduleWatch]). */
     private class StartWatch(
         val pick: String, val n: Int, val dest: NavDestination, val mode: NavTravelMode,
         val live: Boolean, val beforeId: Long, val at: Long,
@@ -144,6 +144,7 @@ class NavVoiceFlow(
         @Volatile var done = false
         /** Il chiamante a voce aspetta la risposta: niente eventi all'hub finché non torna. */
         @Volatile var voiceWaiting = false
+        @Volatile var slowLogged = false
     }
 
     private val lock = Any()
@@ -227,7 +228,7 @@ class NavVoiceFlow(
         val fav = env.matchFavorite(req.query)
         val cands: List<Cand> = if (fav != null) {
             val d = NavModeRule.distanceM(here.point, fav.point)
-            listOf(cand(1, fav.name, "", d, null, fav.destination(), req.mode, fav.point))
+            listOf(cand(1, fav.name, "", d, null, fav.destination(), req.mode, fav.point, favorite = true))
         } else {
             val timeout = minOf(SEARCH_TIMEOUT_MS, (deadline - env.now() - LENS_RESERVE_MS).coerceAtLeast(1_000L))
             when (val r = env.search(req.query, here.point, req.nearby, req.openNow, timeout)) {
@@ -335,7 +336,9 @@ class NavVoiceFlow(
             mode = p.mode
             closeLocked(p, null, null, sendEvent = false)
             w = watchLocked(p, c, mode, beforeId, running?.first)
-            w.voiceWaiting = true
+            // Solo l'avvio nuovo: quello già in corso ha il suo controllo, che deve ancora dire
+            // all'hub com'è finito (started, start_failed)
+            if (w !== running?.first) w.voiceWaiting = true
         }
         if (running != null && w === running.first) return alreadyStarted(NavOp.START, w, running.second)
         launch(p, c, w, "voice")
@@ -610,6 +613,8 @@ class NavVoiceFlow(
         if (w.done) return null
         val (st, id) = env.engineSnapshot()
         if (id <= w.beforeId) return null
+        // Sostituita da una navigazione più nuova: quello stato non è il suo
+        if (id > w.beforeId + 1) return null
         val result = when (st) {
             is NavState.Guiding, is NavState.Arrived -> NavStatus.OK
             // Solo la posizione assente è il caso M8 (telefono bloccato). Il permesso mancante non si
@@ -646,13 +651,23 @@ class NavVoiceFlow(
         return result
     }
 
-    /** Controllo in background fino a [NEEDS_PHONE_WINDOW_MS] dall'avvio. */
+    /**
+     * Controllo in background finché il motore calcola (al più [START_WATCH_MAX_MS], il suo tempo
+     * massimo è 90 s). Prima finiva dopo [NEEDS_PHONE_WINDOW_MS]: con un calcolo di 17 s (strada del
+     * 16/12) l'hub non sapeva più com'era finito, e adesso che a Gemini si dice di aspettare un avvio
+     * fallito dopo 20 s resterebbe senza nessuno che lo dica.
+     */
     private fun scheduleWatch(w: StartWatch) {
         env.schedule(POLL_WATCH_MS) {
             if (w.done) return@schedule
             evaluate(w, reportToHub = !w.voiceWaiting)
-            if (!w.done && env.now() - w.at < NEEDS_PHONE_WINDOW_MS) scheduleWatch(w)
-            else if (!w.done) env.log("avvio: ancora in calcolo dopo ${NEEDS_PHONE_WINDOW_MS / 1000} s")
+            if (w.done || phaseOf(w) == StartPhase.GONE) return@schedule
+            val ms = env.now() - w.at
+            if (ms >= NEEDS_PHONE_WINDOW_MS && !w.slowLogged) {
+                w.slowLogged = true
+                env.log("avvio: ancora in calcolo dopo ${NEEDS_PHONE_WINDOW_MS / 1000} s")
+            }
+            if (ms < START_WATCH_MAX_MS) scheduleWatch(w)
         }
     }
 
@@ -679,10 +694,11 @@ class NavVoiceFlow(
 
     // ── scelta: stati, card, scadenze ────────────────────────────────────────
 
-    private fun cand(n: Int, name: String, address: String, distanceM: Int?, placeId: String?, dest: NavDestination, spoken: NavTravelMode?, point: GeoPoint?): Cand {
+    private fun cand(n: Int, name: String, address: String, distanceM: Int?, placeId: String?, dest: NavDestination, spoken: NavTravelMode?, point: GeoPoint?,
+        favorite: Boolean = false): Cand {
         val ch = NavModeRule.choose(spoken, distanceM)
         val item = NavResultItem(n, NavResultItem.clean(name, NavResultItem.MAX_NAME), NavResultItem.clean(address, NavResultItem.MAX_ADDRESS),
-            distanceM, ch.mode, NavModeRule.etaMin(distanceM, ch.mode), placeId)
+            distanceM, ch.mode, NavModeRule.etaMin(distanceM, ch.mode), placeId, favorite)
         return Cand(item, dest, ch.why, point)
     }
 
@@ -892,6 +908,8 @@ class NavVoiceFlow(
         const val POLL_MS = 100L
         private const val POLL_WATCH_MS = 500L
 
+        /** Controllo di un avvio: poco oltre il tempo massimo del motore ([NavGuidance.ROUTING_TIMEOUT_MS]). */
+        private const val START_WATCH_MAX_MS = NavGuidance.ROUTING_TIMEOUT_MS + 5_000L
         /** Un avvio conta ancora come "appena fatto" per tanto (poi "vai" senza scelta è di nuovo `no_pick`). */
         const val RECENT_START_MS = 60_000L
         /** Tempo del motore per prendere un avvio appena chiesto (thread principale). */

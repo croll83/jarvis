@@ -7,6 +7,7 @@ import android.graphics.Bitmap
 import android.media.AudioManager
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
 import androidx.core.content.ContextCompat
@@ -248,6 +249,8 @@ object GlassesLink {
             // Dalla 0.7.3 niente tasto "Nascondi" sotto la mappa (decisione di Marco dopo il P1 bis):
             // mappa 600x600, chiusa col medio
             it.navButton = { false }
+            // Lente nera in pausa (notifica, chiamata): si aspetta, non si rifà la sessione per il nero
+            it.leavePaused = { card -> card.tag == NAV_DARK_TAG }
             // Sul collector del DAT: solo accodare (il buffer degli eventi del DAT è di 64)
             it.onInput = { input -> if (_attached.value) inputQueue.trySend(Cmd.Input(input)) }
         }
@@ -469,6 +472,8 @@ object GlassesLink {
     private const val NAV_DARK_SIDE = 600
     /** Prima mappa dopo il nero in attesa del collegamento veloce, o card nera da rimandare: ogni quanto si riguarda. */
     private const val NAV_DARK_HOLD_POLL_MS = 200L
+    /** Margine del wake lock dopo la fine della navigazione: il tempo di chiudere sessione e collegamento. */
+    private const val NAV_END_WAKE_MARGIN_MS = 3_000L
     private const val NAV_INPUT_TAG = "JarvisNavInput"
     /** "Hey Meta, avvia Jarvis" con la mappa nascosta: la mappa resta per tanto anche fuori dalle manovre. */
     private const val NAV_PEEK_MS = 20_000L
@@ -575,6 +580,11 @@ object GlassesLink {
     @Volatile private var navAsk: NavAsk? = null
     /** Lente nera fra le manovre e dopo l'arrivo, e le sue misure (solo dal pilota della lente). */
     private val navDark = NavDarkPolicy()
+    private val navEndWake: PowerManager.WakeLock by lazy {
+        (appCtx.getSystemService(Context.POWER_SERVICE) as PowerManager)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "jarvis:nav-end")
+            .also { it.setReferenceCounted(false) }
+    }
     private val navDarkMeter = NavDarkMeter()
     /** La navigazione dell'ultimo giro attivo era a "Sei arrivato": per la coda nera dopo la fine. */
     private var navWasArrived = false
@@ -857,6 +867,13 @@ object GlassesLink {
         // Apertura della navigazione in corso: interrotta (GlassesSession smonta quello che aveva aperto)
         navOpener.cancel()
         session.close()
+        // Il collegamento veloce lo rilascia il pilota, che qui è appena stato fermato: con la
+        // navigazione attiva o nell'attesa dopo la fine resterebbe chiesto fino al prossimo avvio
+        val pilot = pilotJob
+        scope.launch {
+            pilot?.join()
+            if (!_attached.value && GlassesLinkBoost.active) releaseNavLink(SystemClock.elapsedRealtime(), "service fermato")
+        }
     }
 
     private fun hasMic(): Boolean =
@@ -1187,6 +1204,13 @@ object GlassesLink {
         return true
     }
 
+    /** Back con la lente nera: gli occhiali tornano a Meta come col medio, la mappa torna alla prossima manovra. */
+    private fun releaseNavDark() {
+        NavLog.i(NAV_TAG, "lente nera lasciata col Back: la mappa torna alla prossima manovra")
+        navRecovery.onDarkLost(SystemClock.elapsedRealtime())
+        scope.launch { lensOff(session, navOn = true) }
+    }
+
     /** Lente persa a navigazione attiva (GlassesSession non la riaggancia): decide NavLensRecovery. */
     private fun onNavLensLost(cause: LensLossCause) {
         if (navDarkLost("$cause")) return
@@ -1244,7 +1268,9 @@ object GlassesLink {
             NavLog.i(NAV_INPUT_TAG, "swipe ${input.direction} (${input.source}) con la navigazione, livello ${lastDecision?.layer}: come senza (live ${c.liveHub.value})")
         }
         if (input is GlassesInput.Back && navActive()) {
-            val a = GlassesControls.decideNavBack(lastDecision?.layer, isBusy(), controller.liveHub.value)
+            val a = GlassesControls.decideNavBack(
+                lastDecision?.layer, isBusy(), controller.liveHub.value, dark = navKeepDark() && navVisibility.darkNow(),
+            )
             if (a != null) {
                 NavLog.i(NAV_INPUT_TAG, "Back (${input.source}) sulla mappa: $a")
                 runAction(a)
@@ -1336,6 +1362,7 @@ object GlassesLink {
             GlassesControls.Action.PAGE_PREV -> page(-1)
             GlassesControls.Action.PAGE_NEXT -> page(+1)
             GlassesControls.Action.HIDE_NAV -> hideNavLens("gesto")
+            GlassesControls.Action.RELEASE_DARK -> releaseNavDark()
             GlassesControls.Action.ASK_STOP_NAV -> askStopNav()
             GlassesControls.Action.ASK_START_LIVE -> askStartLive()
             GlassesControls.Action.NONE -> {}
@@ -2435,6 +2462,8 @@ object GlassesLink {
         var failedAt = 0L
         /** Sessione in pausa da (0 = non lo è), per la lente nera ([LensPolicy.whenDark]). */
         var pausedAt = 0L
+        /** La pausa è iniziata con la lente nera: non può tenere fuori la mappa ([LensPolicy.resumePaused]). */
+        var pausedInDark = false
         /** Serve la mappa ma c'era solo il nero: giro in più già chiesto. */
         var frameKicked = false
     }
@@ -2517,7 +2546,10 @@ object GlassesLink {
             card = navDarkCard
         }
         if (status != GlassesSession.Status.PAUSED) p.pausedAt = 0L
-        else if (p.pausedAt == 0L) p.pausedAt = SystemClock.elapsedRealtime()
+        else if (p.pausedAt == 0L) {
+            p.pausedAt = SystemClock.elapsedRealtime()
+            p.pausedInDark = navOn && navVisibility.darkNow()
+        }
         if (status == GlassesSession.Status.CLOSED || status == GlassesSession.Status.FAILED ||
             status == GlassesSession.Status.LENS_OFF || status == GlassesSession.Status.RECONNECTING
         ) {
@@ -2534,6 +2566,7 @@ object GlassesLink {
             p.shown = null
             lensConfirmId = null
             pilotPhase = "lente spenta"
+            navDark.notDark()
             navDarkEnd("lente_spenta")
             lensOff(s, navOn)
             return
@@ -2543,8 +2576,14 @@ object GlassesLink {
             val now = SystemClock.elapsedRealtime()
             navDark.cancelHold()
             navDarkMeter.onMapNotWanted()
+            // Fermi da minuti o occhiali tolti: il nero non serve a nessuno. Si guarda anche a sessione
+            // chiusa: quando si riparte l'anticipo del collegamento veloce deve tornare
+            val wasIdle = navDark.idle
+            val idle = navOn && navDark.idle(now, GlassesSdk.firstGlasses()?.worn, navFix?.point)
+            if (idle && !wasIdle) NavLog.i(NAV_TAG, "lente nera senza nessuno che guarda (fermi da minuti o occhiali tolti): " +
+                "lascio la sessione, la mappa torna alla prossima manovra")
             // Mai aprire una sessione per il nero: già chiusa va bene così, a metà si lascia
-            if (LensPolicy.whenDark(s.status.value, if (p.pausedAt > 0) now - p.pausedAt else 0L) == LensPolicy.DarkAction.OFF) {
+            if (idle || LensPolicy.whenDark(s.status.value, if (p.pausedAt > 0) now - p.pausedAt else 0L) == LensPolicy.DarkAction.OFF) {
                 p.shown = null
                 lensConfirmId = null
                 pilotPhase = "lente spenta"
@@ -2563,8 +2602,9 @@ object GlassesLink {
             } else {
                 p.frameKicked = false
             }
-        } else if (card.isMapCard()) {
-            navDarkMeter.onMapWanted(SystemClock.elapsedRealtime())
+        } else {
+            navDark.notDark()
+            if (card.isMapCard()) navDarkMeter.onMapWanted(SystemClock.elapsedRealtime())
         }
         if (lensRetryNow) {
             // Supervisore: caldo passato, la lente fallita si riprova una volta
@@ -2574,10 +2614,14 @@ object GlassesLink {
         }
         val sinceFail = SystemClock.elapsedRealtime() - p.failedAt
         val retryFailed = card != p.failedFor && sinceFail >= FAILED_RETRY_MS
-        if (navOn) {
+        if (darkKept) {
+            // Mai aprire per il nero, nemmeno se la sessione è caduta dopo il controllo qui sopra
+        } else if (navOn) {
             // Con la navigazione l'apertura gira fuori dal pilota (NavLensOpener): intanto il
             // pilota disegna, pubblica l'anteprima e manda appena la lente è pronta (0.7.3)
-            if (!navOpener.busy && navShouldOpen(s)) launchNavOpen(s)
+            val resume = LensPolicy.resumePaused(s.status.value, p.pausedInDark,
+                if (p.pausedAt > 0) SystemClock.elapsedRealtime() - p.pausedAt else 0L)
+            if (!navOpener.busy && navShouldOpen(s, resume)) launchNavOpen(s)
         } else if (LensPolicy.whenOn(s.status.value, retryFailed) == LensPolicy.OnAction.OPEN) {
             pilotPhase = "apertura"
             if (s.open()) {
@@ -2653,6 +2697,9 @@ object GlassesLink {
                     lensOff(s, navOn)
                     return
                 }
+                // Dopo la fine della navigazione non c'è il tick che fa riprovare: "Sei arrivato"
+                // resterebbe acceso per tutta la coda
+                if (!navOn) wakeForPace(SystemClock.elapsedRealtime() + NAV_DARK_HOLD_POLL_MS)
             }
             if (navOn && card.isNav) {
                 // Invii lenti da troppo: sessione e lente rifatte una volta (sezione 9, esperimento
@@ -2865,6 +2912,7 @@ object GlassesLink {
                 NavLog.i(NAV_TAG, "navigazione #${ch.id} finita: " + if (tailUntil == null) "lente come senza navigazione"
                     else "lente nera ancora ${(tailUntil - now) / 1000} s, poi come senza navigazione")
                 tailUntil?.let { wakeAt(it) }
+                navEndAwake(now, tailUntil)
                 // I contatori qualche secondo dopo: il pilota ha già chiuso la lente (P2 del 15/12: a fine
                 // #1 "sessione READY lente=1", letti nello stesso giro prima della chiusura)
                 val id = ch.id
@@ -3018,6 +3066,8 @@ object GlassesLink {
         if (navRecovery.hidden || navRecovery.contested(now)) return null
         if (navState !is NavState.Guiding) return null
         val w = arbiter.lastWindow
+        // Fermi da minuti nel nero, o occhiali tolti: niente anticipo tenuto per ore da un'auto parcheggiata
+        if (navDark.idle) return null
         // Finestra "rilasciata" dopo la durata massima: la mappa non torna finché non si riapre
         if (w.released) return null
         val until = w.untilOpenS ?: return null
@@ -3347,11 +3397,14 @@ object GlassesLink {
 
     /**
      * Con la navigazione: la lente non è pronta e c'è qualcosa da mostrare. true = aprire adesso,
-     * secondo [DefaultNavLensRecovery]; altrimenti una sveglia quando l'attesa finisce.
+     * secondo [DefaultNavLensRecovery]; altrimenti una sveglia quando l'attesa finisce. [resumePaused]
+     * = sessione rimasta in pausa dal nero ([LensPolicy.resumePaused]): vale come una lente da riaprire.
      */
-    private fun navShouldOpen(s: GlassesSession): Boolean {
+    private fun navShouldOpen(s: GlassesSession, resumePaused: Boolean = false): Boolean {
         val st = s.status.value
-        if (st != GlassesSession.Status.CLOSED && st != GlassesSession.Status.LENS_OFF && st != GlassesSession.Status.FAILED) {
+        if (st != GlassesSession.Status.CLOSED && st != GlassesSession.Status.LENS_OFF && st != GlassesSession.Status.FAILED &&
+            !resumePaused
+        ) {
             return false
         }
         val now = SystemClock.elapsedRealtime()
@@ -3592,6 +3645,16 @@ object GlassesLink {
             delay(NAV_LINK_GRACE_MS)
             lensKick.trySend(Unit)
         }
+    }
+
+    /**
+     * Processo sveglio fino alla fine della coda nera ([tailUntil]) e dell'attesa del collegamento
+     * veloce. Finita la guida la posizione non sveglia più il telefono: a schermo spento i timer si
+     * fermano con la CPU e la sessione nera (e il collegamento) resterebbe aperta per minuti. Scade da solo.
+     */
+    private fun navEndAwake(now: Long, tailUntil: Long?) {
+        val until = maxOf(tailUntil ?: 0L, navLinkGraceUntil)
+        if (until > now) runCatching { navEndWake.acquire(until - now + NAV_END_WAKE_MARGIN_MS) }
     }
 
     /** Senza navigazione: collegamento veloce rilasciato a fine attesa (o subito se revocato). */

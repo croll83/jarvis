@@ -218,4 +218,12 @@ class GlassesControlsTest {
         assertEquals(null, GlassesControls.decideNavSwipe(Direction.DOWN, LensLayer.CONTENT, busy = false, ready = true))
         assertEquals(null, GlassesControls.decideNavSwipe(Direction.DOWN, LensLayer.NAV, busy = false, ready = false))
     }
+
+    @Test fun navBack_onTheDarkLens_givesTheGlassesBack_withoutHiding() {
+        assertEquals(Action.RELEASE_DARK, GlassesControls.decideNavBack(LensLayer.NAV, busy = false, live = false, dark = true))
+        // Live in silenzio dietro il nero: Back non deve restare senza effetto
+        assertEquals(Action.RELEASE_DARK, GlassesControls.decideNavBack(LensLayer.NAV, busy = true, live = true, dark = true))
+        // Una card sopra: decide la card
+        assertEquals(null, GlassesControls.decideNavBack(LensLayer.CONTENT, busy = false, live = false, dark = true))
+    }
 }

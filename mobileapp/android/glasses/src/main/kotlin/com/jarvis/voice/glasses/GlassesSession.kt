@@ -175,6 +175,14 @@ class GlassesSession(private val scope: CoroutineScope) {
      */
     @Volatile var navButton: () -> Boolean = { false }
 
+    /**
+     * Card con cui una pausa si lascia com'è, anche con Inputs ACTIVE (lente nera della navigazione):
+     * lì la pausa può essere una notifica o una chiamata, e riaprire la sessione ([reviveSession])
+     * la toglierebbe e farebbe comparire la home di Meta solo per rimettere il nero. Quanto
+     * aspettare lo decide il pilota ([LensPolicy.whenDark], [LensPolicy.resumePaused]).
+     */
+    @Volatile var leavePaused: (LensCard) -> Boolean = { false }
+
     /** Durata dell'ultimo sendContent (riuscito o no), in ms. */
     @Volatile var lastSendMs: Long = 0L
         private set
@@ -501,7 +509,9 @@ class GlassesSession(private val scope: CoroutineScope) {
                 val lensShown = display != null && displayState == DisplayState.STARTED
                 _pausedWithoutLens.value = display == null
                 _status.value = Status.PAUSED
-                if (GlassesControls.pausedMeansBrokenInputs(lensShown, _inputs.value == InputsStatus.ACTIVE, lastCard != null)) {
+                if (lastCard?.let { leavePaused(it) } == true) {
+                    Log.i(tag, "sessione in pausa con la lente nera: aspetto")
+                } else if (GlassesControls.pausedMeansBrokenInputs(lensShown, _inputs.value == InputsStatus.ACTIVE, lastCard != null)) {
                     reviveSession(s)
                 }
             }
