@@ -366,6 +366,14 @@ Progetto in `ai-glasses/DESIGN-ux-app.md`. Telefono e orologio passano a 0.9.0 (
 - `NavDebugActivity` non c'è più: la notifica "Navigazione interrotta" apre `NavStartActivity`, che riprende e apre Jarvis.
 - Build locali: Google risponde 403 a ricerca e percorsi (certificato di debug); si provano con la release della CI.
 
+### Immagini delle schermate
+
+`ScreenshotTest` (solo flavor `glasses`, Robolectric) disegna in JVM le schermate vere con dati inventati, a misura di copertina (390x860 dp) e di schermo interno (830x920 dp), e percorre l'app dai tasti. Parte solo con la cartella di uscita; senza, i test di sempre non lo vedono:
+
+`./gradlew :mobile:testGlassesDebugUnitTest --tests '*ScreenshotTest' -Pscreenshots=/cartella`
+
+Non si vedono il volto Rive (c'è quello di riserva), barre di sistema, tastiera, menu e dialoghi.
+
 ### Area Sviluppo
 
 Tutto quello che esiste solo per le prove sta nel gruppo "Sviluppo", chiuso, in fondo a ognuna delle due schermate di impostazioni (occhiali e navigazione). **Un solo interruttore**: `DevOptions.ENABLED` in `mobile/src/glasses/.../glasses/DevOptions.kt`.

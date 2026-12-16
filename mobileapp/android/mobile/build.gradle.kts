@@ -25,6 +25,11 @@ val localProps = Properties().apply {
 // Valori del progetto Firebase (vedi il flavor "glasses"), stessi nomi in local.properties.
 val FCM_KEYS = listOf("fcm_project_id", "fcm_application_id", "fcm_api_key", "fcm_sender_id")
 
+// Immagini delle schermate (ScreenshotTest, flavor "glasses"): solo a richiesta, con la cartella di
+// uscita. Senza, i test di sempre non caricano Robolectric né le risorse dell'app.
+//   ./gradlew :mobile:testGlassesDebugUnitTest --tests '*ScreenshotTest' -Pscreenshots=/cartella
+val screenshotsDir = providers.gradleProperty("screenshots").orNull
+
 android {
     namespace = "com.jarvis.voice.mobile"
     compileSdk = 36
@@ -106,6 +111,17 @@ android {
     testOptions {
         // android.util.Log nei test JVM del controller: no-op invece di "Method not mocked"
         unitTests.isReturnDefaultValues = true
+        unitTests.isIncludeAndroidResources = screenshotsDir != null
+        unitTests.all { t ->
+            if (screenshotsDir == null) {
+                t.exclude("**/*ScreenshotTest*")
+            } else {
+                t.systemProperty("jarvis.screenshots", screenshotsDir)
+                t.maxHeapSize = "1g"
+                // Le immagini vanno rifatte a ogni richiesta, anche senza modifiche
+                t.outputs.upToDateWhen { false }
+            }
+        }
     }
 
     buildTypes {
@@ -191,4 +207,8 @@ dependencies {
     testImplementation(libs.junit)
     testImplementation(libs.org.json)
     testImplementation(libs.okhttp.mockwebserver)
+    // Schermate in JVM (ScreenshotTest)
+    "testGlassesImplementation"(platform(libs.compose.bom))
+    "testGlassesImplementation"(libs.compose.ui.test.junit4)
+    "testGlassesImplementation"(libs.robolectric)
 }
