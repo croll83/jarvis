@@ -43,6 +43,12 @@ object NavStatus {
     const val NEEDS_PHONE = "needs_phone"
     const val DISABLED = "disabled"
     const val BAD_ARGS = "bad_args"
+    /**
+     * La navigazione verso quel posto sta già partendo, il percorso è in calcolo (prova su strada del
+     * 16/12): non è un errore, chi ha chiesto aspetta e non rifà ricerca né avvio. Allo strumento
+     * della live va senza `error`: un hub che non lo conosce mostra a Gemini il testo di [NavOutcome.output].
+     */
+    const val COMPUTING = "computing"
 }
 
 /** `stage` dell'esito (3.1.2). */
@@ -130,6 +136,8 @@ data class NavResultItem(
     val etaMin: Int?,
     /** null per un preferito (ha solo coordinate, che non escono dal telefono). */
     val placeId: String?,
+    /** Uno dei posti salvati da Marco ("casa"): l'hub dice a Gemini di fidarsi, senza chiedere l'indirizzo. */
+    val favorite: Boolean = false,
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("n", n)
@@ -139,6 +147,8 @@ data class NavResultItem(
         put("mode", NavModeRule.wire(mode))
         put("eta_min", etaMin ?: JSONObject.NULL)
         placeId?.takeIf { PLACE_ID.matches(it) }?.let { put("place_id", it) }
+        // Solo se vero: chi non conosce il campo lo ignora
+        if (favorite) put("favorite", true)
     }
 
     override fun toString(): String =
@@ -244,6 +254,7 @@ data class NavOutcome(
 
     /** Testo breve e fisso di `tool_result.output` (3.2.4). */
     fun output(): String = when {
+        status == NavStatus.COMPUTING -> OUT_COMPUTING
         op == NavOp.STOP -> "navigazione fermata"
         op == NavOp.STATUS -> "stato della navigazione"
         stage == NavStage.LIST -> "lista sulla lente"
@@ -256,7 +267,7 @@ data class NavOutcome(
 
     /** Per lo strumento della live: `ok` con il blocco, oppure l'errore con il blocco (3.2.4). */
     fun toToolOutcome(): HubClient.ToolOutcome =
-        if (ok) HubClient.ToolOutcome.ok(output(), toJson()) else HubClient.ToolOutcome.error(status, toJson())
+        if (ok || status == NavStatus.COMPUTING) HubClient.ToolOutcome.ok(output(), toJson()) else HubClient.ToolOutcome.error(status, toJson())
 
     /** Solo codici e numeri: mai nomi, indirizzi, place id, query. */
     override fun toString(): String =
@@ -266,6 +277,7 @@ data class NavOutcome(
     companion object {
         const val MAX_RESULTS = 4
         const val MAX_MESSAGE = 120
+        const val OUT_COMPUTING = "navigazione già avviata, percorso in calcolo: aspetta, non rifare ricerca né avvio"
 
         /** Esito senza scelta né lente: errori e op senza lente. */
         fun fail(op: NavOp, status: String, message: String = ""): NavOutcome = NavOutcome(op, status, message = message)

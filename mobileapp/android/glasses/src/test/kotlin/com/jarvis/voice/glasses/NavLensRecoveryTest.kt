@@ -427,4 +427,31 @@ class NavLensRecoveryTest {
         assertTrue(r.contested(t))
         return r
     }
+
+    // ── sessione finita con la lente nera (prova su strada del 16/12) ──
+
+    @Test fun darkLost_isNotHiddenNorContested_andTheMapOpensAtOnce() {
+        val r = DefaultNavLensRecovery()
+        r.onManeuver(t0, "passo:3", open = false)
+        repeat(3) { i ->
+            r.onLensShown(t0 + i * 20_000L)
+            r.onDarkLost(t0 + i * 20_000L + 5_000)
+        }
+        assertFalse(r.hidden)
+        assertFalse(r.contested(t0 + 46_000))
+        // La mappa serve alla manovra dopo: nessuna attesa da 2 o 8 s
+        assertEquals(NavRecoveryAction.Reopen, r.next(input(t0 + 46_000, key = "passo:4")))
+        assertFalse(r.reopenRequested)
+        // I blocchi valgono ancora
+        assertEquals(NavRecoveryAction.Blocked(LensBlock.PHONE_CALL), r.next(input(t0 + 47_000, call = true)))
+    }
+
+    @Test fun darkLost_duringAForcedReopen_reopensAtOnce() {
+        // "Hey Meta, avvia Jarvis" nel nero: Meta AI chiude la sessione, la mappa torna lo stesso
+        val r = DefaultNavLensRecovery()
+        r.onResumeRequested(t0, force = true)
+        r.onDarkLost(t0 + 500)
+        assertEquals(NavRecoveryAction.Reopen, r.next(input(t0 + 1_000, heyMeta = true)))
+        assertTrue(r.reopenRequested)
+    }
 }

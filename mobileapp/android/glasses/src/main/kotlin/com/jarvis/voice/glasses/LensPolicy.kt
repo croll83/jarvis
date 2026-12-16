@@ -67,6 +67,43 @@ object LensPolicy {
         else -> offAction(busy || navActive, keepSession)
     }
 
+    /** Sulla lente va solo la card nera della navigazione (fra due manovre, dopo l'arrivo). */
+    enum class DarkAction {
+        /** La sessione resta com'è: nera (READY) o in un passaggio che finisce da solo. */
+        KEEP,
+        /** La lente è già spenta: mai aprire una sessione per il nero, semmai [whenOff]. */
+        OFF,
+    }
+
+    /**
+     * Card nera con la sessione in [status]. Una sessione finita durante il nero non si riapre: la
+     * lente è già come deve essere, la riapre la mappa alla prossima manovra. Con la sola lente persa
+     * (LENS_OFF) o un errore la sessione si lascia ([OFF], poi [whenOff]). Una pausa di sistema si
+     * aspetta al più [DARK_PAUSED_MAX_MS] ([pausedMs] = da quanto dura): una sessione rimasta in
+     * pausa terrebbe la mappa fuori dalla manovra dopo.
+     */
+    fun whenDark(status: GlassesSession.Status, pausedMs: Long = 0L): DarkAction = when (status) {
+        GlassesSession.Status.READY, GlassesSession.Status.OPENING, GlassesSession.Status.WAITING_DEVICE,
+        GlassesSession.Status.RECONNECTING -> DarkAction.KEEP
+        GlassesSession.Status.PAUSED -> if (pausedMs < DARK_PAUSED_MAX_MS) DarkAction.KEEP else DarkAction.OFF
+        GlassesSession.Status.CLOSED, GlassesSession.Status.LENS_OFF, GlassesSession.Status.FAILED -> DarkAction.OFF
+    }
+
+    /**
+     * Card da mostrare (mappa, contenuto, conferma) con la sessione in pausa da [pausedMs], iniziata
+     * con la lente nera ([pausedInDark]): true = riaprire (`GlassesSession.open` prima prova `resume()`).
+     * Senza, la pausa ereditata dal nero terrebbe la mappa fuori dalla manovra; prima del nero a
+     * qualunque distanza non poteva succedere, perché fra le manovre la sessione era chiusa. Le altre
+     * pause si aspettano come sempre.
+     */
+    fun resumePaused(status: GlassesSession.Status, pausedInDark: Boolean, pausedMs: Long): Boolean =
+        status == GlassesSession.Status.PAUSED && pausedInDark && pausedMs >= DARK_PAUSED_RESUME_MS
+
+    /** Sessione in pausa con la lente nera: oltre tanto si chiude. */
+    const val DARK_PAUSED_MAX_MS = 15_000L
+    /** Pausa iniziata col nero e qualcosa da mostrare: tanto per leggere una notifica, poi si riprende la lente. */
+    const val DARK_PAUSED_RESUME_MS = 5_000L
+
     private fun offAction(busy: Boolean, keepSession: Boolean): OffAction =
         if (busy && keepSession) OffAction.RELEASE_DISPLAY else OffAction.CLOSE
 }

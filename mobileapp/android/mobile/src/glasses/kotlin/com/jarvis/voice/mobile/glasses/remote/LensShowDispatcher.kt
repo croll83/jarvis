@@ -6,6 +6,8 @@ import com.jarvis.voice.mobile.glasses.nav.NavLensField
 import com.jarvis.voice.mobile.glasses.nav.NavOp
 import com.jarvis.voice.mobile.glasses.nav.NavOutcome
 import com.jarvis.voice.mobile.glasses.nav.NavRequest
+import com.jarvis.voice.mobile.glasses.nav.NavStage
+import com.jarvis.voice.mobile.glasses.nav.NavStatus
 import com.jarvis.voice.mobile.glasses.nav.NavVoiceFlow
 import org.json.JSONObject
 
@@ -112,7 +114,13 @@ class LensShowDispatcher(
             listTtlMs = content.ttlS * 1_000L,
         )
         val out = env.nav(req, show)
-        val block = out.toJson()
+        // "Già in calcolo" (prova su strada del 16/12): glasses-remote e orchestrator scartano un blocco
+        // con uno `status` che non conoscono; `ok` con fase `routing` vuol dire lo stesso per Hermes
+        val computing = out.status == NavStatus.COMPUTING
+        val block = (if (computing) out.copy(status = NavStatus.OK) else out).toJson()
+        if (computing || (out.ok && out.stage == NavStage.STARTED)) {
+            return ShowAck(id, true, latMs = clock() - receivedAt, result = ShowAck.RESULT_DONE, nav = block)
+        }
         if (!out.ok) return ShowAck(id, false, reason = ShowAck.NAV_FAILED, nav = block)
         if (!lens) return ShowAck(id, true, latMs = clock() - receivedAt, result = ShowAck.RESULT_DONE, nav = block)
         out.lensReason?.let { return ShowAck(id, false, reason = it, nav = block) }

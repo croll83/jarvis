@@ -14,7 +14,7 @@ package com.jarvis.voice.glasses
  * | 3 manovra | - | `NAV` pieno |
  * | 4 contenuto | il contenuto per al più [CONTENT_MAX_MS] (liste con scelta: finché si sceglie) | in coda |
  * | 5 live o turno | `NAV_STRIP` con il testo della live | `NAV` pieno |
- * | 6 navigazione | `NAV` pieno con "mappa sempre" o [NavLensInput.peek], niente con "solo manovre" ([NavLensInput.dark] fra manovre vicine, [ManeuverWindow.State.keepLens]; mappa con [ManeuverWindow.State.reopening]) | `NAV` pieno |
+ * | 6 navigazione | `NAV` pieno con "mappa sempre" o [NavLensInput.peek], niente con "solo manovre" ([NavLensInput.dark] fra manovre vicine, [ManeuverWindow.State.keepLens], o sempre con [NavLensInput.keepDark]; mappa con [ManeuverWindow.State.reopening]) | `NAV` pieno |
  *
  * Sopra tutti, livello 0: [LensArbiterInput.urgent] (domanda locale di chi indossa, "Fermo la
  * navigazione?"), anche dentro la FM.
@@ -141,10 +141,13 @@ class LayeredLensArbiter(private val window: ManeuverWindow = ManeuverWindow()) 
         // vede niente), la mappa solo poco prima della FM (riapertura in anticipo), vedi
         // ManeuverWindow.State.keepLens e reopening. Prima la mappa restava anche fra le manovre:
         // in città "solo vicino alle manovre" era identico a "mappa sempre" (review della 0.7.3)
-        if (full != null) {
-            if (nav.mode == LensNavMode.ALWAYS || nav.peek || w.reopening) return decision(full, LensLayer.NAV)
-            if (w.keepLens) return decision(nav.dark ?: full, LensLayer.NAV)
+        if (full != null && (nav.mode == LensNavMode.ALWAYS || nav.peek || w.reopening)) return decision(full, LensLayer.NAV)
+        // keepDark: nera a qualunque distanza, così gli occhiali non mostrano la home di Meta (prova
+        // su strada del 16/12). Non dipende dal fotogramma: nel tratto nero la mappa non si disegna
+        if (nav.mode == LensNavMode.MANEUVERS_ONLY && nav.keepDark && nav.dark != null && !nav.hiddenUntilWindow) {
+            return decision(nav.dark, LensLayer.NAV)
         }
+        if (full != null && w.keepLens) return decision(nav.dark ?: full, LensLayer.NAV)
         return decision(null, LensLayer.NONE)
     }
 
