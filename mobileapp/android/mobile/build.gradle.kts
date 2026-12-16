@@ -25,9 +25,10 @@ val localProps = Properties().apply {
 // Valori del progetto Firebase (vedi il flavor "glasses"), stessi nomi in local.properties.
 val FCM_KEYS = listOf("fcm_project_id", "fcm_application_id", "fcm_api_key", "fcm_sender_id")
 
-// Immagini delle schermate (ScreenshotTest, flavor "glasses"): solo a richiesta, con la cartella di
-// uscita. Senza, i test di sempre non caricano Robolectric né le risorse dell'app.
-//   ./gradlew :mobile:testGlassesDebugUnitTest --tests '*ScreenshotTest' -Pscreenshots=/cartella
+// Immagini delle schermate (ScreenshotTest) e test con Robolectric (*RobolectricTest), flavor
+// "glasses": solo a richiesta, con la cartella di uscita. Senza, i test di sempre non caricano
+// Robolectric né le risorse dell'app.
+//   ./gradlew :mobile:testGlassesDebugUnitTest --tests '*ScreenshotTest' --tests '*RobolectricTest' -Pscreenshots=/cartella
 val screenshotsDir = providers.gradleProperty("screenshots").orNull
 
 android {
@@ -114,7 +115,7 @@ android {
         unitTests.isIncludeAndroidResources = screenshotsDir != null
         unitTests.all { t ->
             if (screenshotsDir == null) {
-                t.exclude("**/*ScreenshotTest*")
+                t.exclude("**/*ScreenshotTest*", "**/*RobolectricTest*")
             } else {
                 t.systemProperty("jarvis.screenshots", screenshotsDir)
                 t.maxHeapSize = "1g"

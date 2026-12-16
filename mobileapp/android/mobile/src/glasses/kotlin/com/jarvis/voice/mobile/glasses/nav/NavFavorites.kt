@@ -207,6 +207,13 @@ class NavFavoritesStore(
         if (commit(list)) SaveResult.Saved(fav) else SaveResult.Failed
     }
 
+    /** "Cambia posto": nome, icona e sinonimi restano, cambia dove porta. null se non c'è o non si scrive. */
+    fun movePlace(id: String, point: GeoPoint, address: String, placeId: String?): NavFavorite? = synchronized(lock) {
+        val old = items.firstOrNull { it.id == id } ?: return null
+        val fav = old.copy(point = point, address = address, placeId = placeId?.takeIf { it.isNotBlank() })
+        if (commit(items.map { if (it.id == id) fav else it })) fav else null
+    }
+
     /** Toglie il preferito [id]; null se non c'è (o non si riesce a scrivere). */
     fun remove(id: String): Removed? = synchronized(lock) {
         val i = items.indexOfFirst { it.id == id }

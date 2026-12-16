@@ -189,4 +189,18 @@ class NavFavoritesStoreTest {
         assertEquals("c", com.jarvis.voice.mobile.glasses.nav.ui.simOrigin(list, "tolto")?.id)
         assertNull(com.jarvis.voice.mobile.glasses.nav.ui.simOrigin(emptyList(), "a"))
     }
+
+    @Test
+    fun `cambia posto tiene nome, icona, sinonimi e ordine`() {
+        val storage = FakeNavStorage()
+        val store = NavFavoritesStore(storage)
+        store.add(NavFavorite("Palestra", GeoPoint(45.0, 9.0), listOf("gym"), type = NavFavoriteType.SPORT, address = "Via Uno", placeId = "P1"))
+        store.add(NavFavorite("Scuola", GeoPoint(45.1, 9.1)))
+        val id = store.items.first().id
+        val moved = store.movePlace(id, GeoPoint(45.2, 9.2), "Via Due", null)!!
+        assertEquals(moved, store.items.first())
+        assertEquals(NavFavorite("Palestra", GeoPoint(45.2, 9.2), listOf("gym"), id, NavFavoriteType.SPORT, "Via Due", null), moved)
+        assertEquals(store.items, NavFavoritesStore(storage).items)
+        assertNull(store.movePlace("altro", GeoPoint(0.0, 0.0), "", null))
+    }
 }

@@ -83,7 +83,7 @@ internal fun turnWhen(ts: Long, now: Long = System.currentTimeMillis(), zone: Zo
 internal fun HistoryScreen(nav: AppNavigator) {
     Box(Modifier.fillMaxSize().safeDrawingPadding(), contentAlignment = Alignment.TopCenter) {
         Column(Modifier.widthIn(max = 640.dp).fillMaxSize()) {
-            ScreenHeader("Conversazione", onBack = { nav.back() }, Modifier.padding(horizontal = 8.dp))
+            ScreenHeader("Storico", onBack = { nav.back() }, Modifier.padding(horizontal = 8.dp))
             HistoryPane(Modifier.fillMaxSize().padding(horizontal = 20.dp), title = false)
         }
     }
@@ -107,7 +107,7 @@ internal fun HistoryPane(modifier: Modifier = Modifier, title: Boolean = true) {
     Column(modifier) {
         if (title) {
             Text(
-                "Conversazione", color = JarvisColors.textPrimary,
+                "Storico", color = JarvisColors.textPrimary,
                 fontWeight = FontWeight.Bold, fontSize = 20.sp,
                 modifier = Modifier.semantics { heading() },
             )

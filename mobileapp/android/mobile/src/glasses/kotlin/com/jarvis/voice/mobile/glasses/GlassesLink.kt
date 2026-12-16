@@ -2078,7 +2078,9 @@ object GlassesLink {
         val old = navPickCard
         if (card != null && old?.tag != card.tag) navPickSince = SystemClock.elapsedRealtime()
         navPickCard = card
-        if (card == null) navPickOnLensTag = null
+        // Stesso tag e altra domanda ("Navigazione verso X" diventata "Cambio destinazione?"): il sì vale
+        // di nuovo solo dopo che è comparsa, non per un pinch in ritardo
+        if (card == null || (old != null && old.tag == card.tag && NavPickCards.isGoTag(card.tag) && old.title != card.title)) navPickOnLensTag = null
         refreshLensContentActive()
         lensKick.trySend(Unit)
     }

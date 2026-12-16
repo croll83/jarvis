@@ -42,6 +42,7 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -57,6 +58,9 @@ import kotlinx.coroutines.delay
 
 /** Da questa scala dei caratteri le righe affiancate vanno una sotto l'altra. */
 internal const val BIG_FONT = 1.5f
+
+/** Da questa i tre mezzi affiancati non tengono più "~1 h 6 min" su una riga. */
+internal const val WIDE_CARDS_FONT = 1.3f
 
 internal fun Context.activity(): ComponentActivity? {
     var c: Context? = this
@@ -146,11 +150,14 @@ internal fun PlaceRow(
     address: String,
     distance: String,
     modifier: Modifier = Modifier,
+    /** Posto aperto nella scheda accanto. */
+    selected: Boolean = false,
     onClick: (() -> Unit)? = null,
     trailing: @Composable RowScope.() -> Unit = {},
 ) {
     Row(
         modifier.fillMaxWidth().heightIn(min = 60.dp).clip(RoundedCornerShape(12.dp))
+            .then(if (selected) Modifier.background(JarvisColors.cyan.copy(alpha = 0.14f)).semantics { this.selected = true } else Modifier)
             .then(if (onClick != null) Modifier.clickable(role = Role.Button, onClick = onClick) else Modifier)
             .padding(vertical = 8.dp, horizontal = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -170,7 +177,13 @@ internal fun PlaceRow(
 
 /** Riga con una spiegazione e, se serve, un pulsante. Letta da TalkBack quando compare. */
 @Composable
-internal fun NoticeRow(text: String, action: String? = null, color: Color = JarvisColors.textPrimary, onAction: () -> Unit = {}) {
+internal fun NoticeRow(
+    text: String,
+    action: String? = null,
+    color: Color = JarvisColors.textPrimary,
+    @DrawableRes icon: Int? = null,
+    onAction: () -> Unit = {},
+) {
     val box = Modifier.fillMaxWidth().padding(vertical = 6.dp).clip(RoundedCornerShape(14.dp)).background(JarvisColors.panel)
         .heightIn(min = 52.dp).padding(start = 14.dp, end = 6.dp).semantics { liveRegion = LiveRegionMode.Polite }
     // Caratteri molto grandi: il pulsante va sotto, così il testo non resta in una colonnina
@@ -181,6 +194,7 @@ internal fun NoticeRow(text: String, action: String? = null, color: Color = Jarv
         }
     } else {
         Row(box, verticalAlignment = Alignment.CenterVertically) {
+            if (icon != null) Icon(painterResource(icon), contentDescription = null, tint = color, modifier = Modifier.padding(end = 10.dp).size(22.dp))
             Text(text, color = color, fontSize = 14.sp, modifier = Modifier.weight(1f).padding(vertical = 10.dp))
             if (action != null) TextButton(onClick = onAction) { Text(action) }
         }

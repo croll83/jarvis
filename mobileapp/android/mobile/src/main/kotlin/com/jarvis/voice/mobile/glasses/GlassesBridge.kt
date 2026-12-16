@@ -130,7 +130,7 @@ interface GlassesBridge {
      */
     fun startsFromOutside(intent: Intent): Boolean = false
 
-    /** Home, sotto la barra in alto: ricerca e navigazione in corso. Standard: niente. */
+    /** Home, sotto la barra in alto, a tutta larghezza (i margini li mette lei): ricerca e navigazione in corso. Standard: niente. */
     @Composable
     fun HomeTop(modifier: Modifier, nav: AppNavigator)
 
@@ -144,6 +144,12 @@ interface GlassesBridge {
 
     /** La build conosce questa rotta (schermate fuori dal guscio). Standard: false. */
     fun ownsRoute(route: String): Boolean
+
+    /**
+     * Schermata che tiene lo stato di [route] (scorrimento, gruppi aperti). A schermo largo ([wide]) due
+     * rotte disegnate insieme ne hanno una sola, così passare dall'una all'altra non la ricostruisce.
+     */
+    fun screenKey(route: String, wide: Boolean): String = route
 
     /** Schermata di una rotta propria, a tutta finestra. */
     @Composable

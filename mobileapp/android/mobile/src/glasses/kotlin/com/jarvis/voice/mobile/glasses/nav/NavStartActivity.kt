@@ -32,7 +32,7 @@ class NavStartActivity : Activity() {
             NavLog.i(NavVoiceFlow.TAG, "avvio dalla notifica: destinazione scaduta, niente da avviare")
         } else {
             NavLog.i(NavVoiceFlow.TAG, "avvio dalla notifica dal primo piano: mezzo=${NavModeRule.wire(p.second)}")
-            runCatching { Nav.engine(this).start(p.first, p.second) }
+            runCatching { Nav.startFromPhone(this, p.first, p.second) }
                 .onFailure { NavLog.i(NavVoiceFlow.TAG, "avvio dalla notifica non riuscito: ${it.javaClass.simpleName}") }
         }
         finish()
@@ -40,10 +40,9 @@ class NavStartActivity : Activity() {
 
     private fun resume() {
         NavNotification.cancelInterrupted(this)
-        val engine = Nav.engine(this)
-        engine.interrupted()?.let { r ->
+        Nav.engine(this).interrupted()?.let { r ->
             NavLog.i("JarvisNavEngine", "ripresa della navigazione interrotta (modo ${NavModeRule.wire(r.mode)})")
-            runCatching { engine.start(r.destination, r.mode) }
+            runCatching { Nav.startFromPhone(this, r.destination, r.mode) }
                 .onFailure { NavLog.i("JarvisNavEngine", "ripresa non riuscita: ${it.javaClass.simpleName}") }
         }
         startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
@@ -68,6 +67,11 @@ class NavStartActivity : Activity() {
             val p = pending ?: return null
             pending = null
             return if (SystemClock.elapsedRealtime() < p.until) p.destination to p.mode else null
+        }
+
+        /** Dimentica la destinazione: è partita un'altra navigazione. */
+        fun forget() {
+            pending = null
         }
 
         fun intent(context: Context): Intent =

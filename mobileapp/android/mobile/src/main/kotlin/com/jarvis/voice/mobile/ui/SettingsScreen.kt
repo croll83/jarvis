@@ -126,7 +126,7 @@ internal fun SettingsScreen(config: JarvisConfig, nav: AppNavigator) {
             )
             SwitchRow(
                 title = "Voce più nitida",
-                subtitle = "Usa il 50% in più del Bluetooth verso l'orologio: se l'audio si spezza, spegnila.",
+                subtitle = "La voce di Jarvis sull'orologio è più chiara. Se l'audio si spezza, spegnila.",
                 checked = v.watch24k,
                 onChange = { on -> draft.edit { it.copy(watch24k = on) } },
             )

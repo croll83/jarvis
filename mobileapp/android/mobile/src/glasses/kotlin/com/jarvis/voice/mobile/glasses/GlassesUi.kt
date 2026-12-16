@@ -149,7 +149,8 @@ fun NavTile(
         Icon(painterResource(R.drawable.ic_gl_chevron), contentDescription = null, tint = JarvisColors.textMuted)
     }
     val texts: @Composable () -> Unit = {
-        Text(title, color = JarvisColors.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+        // Affiancati, "Impostazioni navigazione" sta su una riga come gli altri due
+        Text(title, color = JarvisColors.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = if (stacked) 14.sp else 15.sp, letterSpacing = 0.sp)
         if (status.isNotEmpty()) Text(status, color = JarvisColors.textMuted, fontSize = 13.sp)
     }
     if (stacked) {

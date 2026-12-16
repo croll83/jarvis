@@ -550,4 +550,51 @@ class NavVoiceTest {
         val logs = env.logs.joinToString("\n")
         for (s in listOf("farmacia", "Farmacia", "Via Roma", "ChIJ", "casa", "Casa")) assertFalse("$s nel log: $logs", logs.contains(s))
     }
+
+    // ── partenze dal telefono (0.9.0) ────────────────────────────────────────
+
+    private fun confirmOnLens() {
+        env.result = NavSearchResult.Found(listOf(place(1, "Duomo di Milano", 1_200)))
+        assertEquals("confirm", search("Duomo", """{"query":"Duomo"}""").result!!.getString("stage"))
+    }
+
+    @Test fun avvioDalTelefono_chiudeLaSceltaAperta() {
+        confirmOnLens()
+        nv.onPhoneStart()
+        env.id++
+        env.state = guiding("Stazione", NavTravelMode.DRIVING)
+        assertNull(env.card)
+        assertFalse(nv.confirmOpen())
+        assertEquals(HubClient.NAV_EVENT_CANCELLED, env.events.single().event)
+        // Il pinch arrivato dopo non cambia destinazione
+        assertFalse(nv.onSelect("neural_band"))
+        assertTrue(env.starts.isEmpty())
+        // Senza scelte aperte non fa niente
+        nv.onPhoneStart()
+        assertEquals(1, env.events.size)
+    }
+
+    @Test fun confermaConUnaNavigazionePartitaIntanto_chiedeIlCambio() {
+        confirmOnLens()
+        env.state = guiding("Stazione", NavTravelMode.DRIVING)
+        assertTrue(nv.onSelect("neural_band"))
+        assertTrue(env.starts.isEmpty())
+        assertEquals("Cambio destinazione?", env.card!!.title)
+        assertTrue(env.card!!.body.contains("Stazione"))
+        // Il secondo sì cambia davvero
+        assertTrue(nv.onSelect("neural_band"))
+        assertEquals("Duomo di Milano", env.starts.single().first.label)
+    }
+
+    @Test fun vaiAVoce_conUnaNavigazionePartitaIntanto_chiedeIlCambio() {
+        confirmOnLens()
+        env.state = guiding("Stazione", NavTravelMode.DRIVING)
+        val out = tool("nav_start")
+        assertTrue(out.ok)
+        assertEquals("replace", out.result!!.getString("stage"))
+        assertEquals("Stazione", out.result!!.getJSONObject("current").getString("destination"))
+        assertTrue(env.starts.isEmpty())
+        assertEquals("started", tool("nav_start").result!!.getString("stage"))
+        assertEquals(1, env.starts.size)
+    }
 }

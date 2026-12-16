@@ -65,7 +65,7 @@ class GlassesPrefs(context: Context) {
      * vivavoce del telefono forzato (Route.PHONE_SPEAKER).
      */
     var hfpRoute: Boolean
-        get() = prefs.getBoolean(KEY_HFP_ROUTE, true)
+        get() = DevOptions.or(true) { prefs.getBoolean(KEY_HFP_ROUTE, true) }
         set(v) = prefs.edit().putBoolean(KEY_HFP_ROUTE, v).apply()
 
     /**

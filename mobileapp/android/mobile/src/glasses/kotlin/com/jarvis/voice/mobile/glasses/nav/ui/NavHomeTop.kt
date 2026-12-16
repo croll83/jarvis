@@ -40,6 +40,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.jarvis.voice.glasses.GlassesSession
 import com.jarvis.voice.glasses.LensNavMode
 import com.jarvis.voice.mobile.R
 import com.jarvis.voice.mobile.glasses.GlassesLink
@@ -54,6 +55,9 @@ import com.jarvis.voice.mobile.glasses.nav.NavText
 import com.jarvis.voice.mobile.glasses.rememberResumeTick
 import com.jarvis.voice.mobile.ui.AppNavigator
 import com.jarvis.voice.mobile.ui.JarvisColors
+
+/** Margine laterale: lo mette chi disegna, così i preferiti scorrono fino al bordo dello schermo. */
+private val SIDE = 20.dp
 
 /** Preferiti mostrati nella home. */
 private const val HOME_FAVORITES = 6
@@ -76,7 +80,7 @@ internal fun NavHomeTop(modifier: Modifier, nav: AppNavigator) {
 
     Column(modifier.fillMaxWidth()) {
         Row(
-            Modifier.fillMaxWidth().heightIn(min = 56.dp).clip(RoundedCornerShape(28.dp)).background(JarvisColors.panel)
+            Modifier.padding(horizontal = SIDE).fillMaxWidth().heightIn(min = 56.dp).clip(RoundedCornerShape(28.dp)).background(JarvisColors.panel)
                 .border(1.dp, JarvisColors.panelBorder, RoundedCornerShape(28.dp))
                 .clickable(role = Role.Button, onClickLabel = "Cerca un posto") {
                     model.resetSearch()
@@ -92,10 +96,7 @@ internal fun NavHomeTop(modifier: Modifier, nav: AppNavigator) {
         Spacer(Modifier.height(8.dp))
         when {
             interrupted != null -> Banner("La navigazione si è interrotta", "Puoi riprenderla da dove sei adesso.", "") {
-                Button(onClick = {
-                    NavNotification.cancelInterrupted(ctx)
-                    engine.start(interrupted.destination, interrupted.mode)
-                }) { Text("Riprendi") }
+                Button(onClick = { Nav.startFromPhone(ctx, interrupted.destination, interrupted.mode) }) { Text("Riprendi") }
                 OutlinedButton(onClick = {
                     engine.dismissInterrupted()
                     NavNotification.cancelInterrupted(ctx)
@@ -115,7 +116,7 @@ internal fun NavHomeTop(modifier: Modifier, nav: AppNavigator) {
 @Composable
 private fun Favorites(list: List<NavFavorite>, onOpen: (NavFavorite) -> Unit) {
     if (list.isEmpty()) return
-    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = SIDE), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         list.forEach { f ->
             Row(
                 Modifier.heightIn(min = 48.dp).widthIn(max = 220.dp).clip(RoundedCornerShape(24.dp)).background(JarvisColors.panel)
@@ -167,7 +168,7 @@ private fun StopButton(onStop: () -> Unit) {
     Button(onClick = onStop, colors = ButtonDefaults.buttonColors(containerColor = JarvisColors.red, contentColor = Color.White)) { Text("Ferma") }
 }
 
-/** Dove si vede la mappa adesso. */
+/** Dove si vede la mappa adesso, dallo stato vero della lente. */
 @Composable
 private fun lensLine(): String {
     val ctx = LocalContext.current
@@ -175,13 +176,25 @@ private fun lensLine(): String {
     val attached by GlassesLink.attached.collectAsState()
     val voiceOnly by GlassesLink.navVoiceOnly.collectAsState()
     val note by GlassesLink.navLensNote.collectAsState()
-    return when {
-        !attached || !glassesConnected() -> "Occhiali non collegati"
-        voiceOnly -> "Solo voce: mappa tolta dalla lente"
-        note != null -> note.orEmpty()
-        prefs.lensMode == LensNavMode.MANEUVERS_ONLY -> "Mappa sulla lente vicino alle svolte"
-        else -> "Mappa sulla lente"
-    }
+    val lens by GlassesLink.session.status.collectAsState()
+    return navLensText(attached && glassesConnected(), voiceOnly, note, lens, prefs.lensMode)
+}
+
+/** Riga della lente nel riquadro della navigazione. Pura. */
+internal fun navLensText(
+    connected: Boolean, voiceOnly: Boolean, note: String?, lens: GlassesSession.Status, mode: LensNavMode,
+): String = when {
+    !connected -> "Occhiali non collegati"
+    voiceOnly -> "Solo voce: mappa tolta dalla lente"
+    note != null -> note
+    lens == GlassesSession.Status.FAILED -> "Lente non disponibile"
+    lens == GlassesSession.Status.PAUSED -> "Lente in pausa"
+    // Fra una svolta e l'altra la lente è spenta apposta
+    mode == LensNavMode.MANEUVERS_ONLY -> "Mappa sulla lente vicino alle svolte"
+    lens == GlassesSession.Status.READY -> "Mappa sulla lente"
+    lens == GlassesSession.Status.OPENING || lens == GlassesSession.Status.RECONNECTING -> "Apro la mappa sulla lente..."
+    lens == GlassesSession.Status.WAITING_DEVICE -> "Aspetto gli occhiali"
+    else -> "Lente spenta in questo momento"
 }
 
 @Composable
@@ -205,7 +218,7 @@ private fun Banner(
     buttons: @Composable () -> Unit,
 ) {
     Column(
-        Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(JarvisColors.panel)
+        Modifier.padding(horizontal = SIDE).fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(JarvisColors.panel)
             .border(1.dp, color.copy(alpha = 0.5f), RoundedCornerShape(18.dp)).padding(14.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {

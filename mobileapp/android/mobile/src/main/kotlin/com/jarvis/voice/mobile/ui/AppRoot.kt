@@ -65,11 +65,14 @@ internal fun AppRoot(homeRequests: Int) {
     // Tornando indietro una schermata si ritrova com'era (scorrimento, gruppi aperti); chiusa, si dimentica
     val screens = rememberSaveableStateHolder()
 
+    // Una rotta può tenere lo stato sotto due chiavi, secondo la larghezza
+    fun stateKeys(routes: List<String>) = routes.flatMapTo(HashSet()) { listOf(it, bridge.screenKey(it, wide = true)) }
+
     val nav = remember {
         object : AppNavigator {
             private fun move(to: ScreenStack) {
                 val next = to.knownOrHome(bridge::ownsRoute)
-                val closed = stack.routes - next.routes.toSet()
+                val closed = stateKeys(stack.routes) - stateKeys(next.routes)
                 stack = next
                 closed.forEach { screens.removeState(it) }
             }
@@ -128,7 +131,7 @@ internal fun AppRoot(homeRequests: Int) {
             val top = if (wide && saved.top == AppRoutes.HISTORY) AppRoutes.HOME else saved.top
             if (top != stack.top) LaunchedEffect(top) { nav.home() }
 
-            screens.SaveableStateProvider(top) {
+            screens.SaveableStateProvider(bridge.screenKey(top, wide)) {
                 when (top) {
                     AppRoutes.HOME -> ResponsiveHome(wide, nav, micDenied, openAppSettings)
                     AppRoutes.HISTORY -> HistoryScreen(nav)

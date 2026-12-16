@@ -23,6 +23,13 @@ data class NavTarget(
         else -> null
     }
 
+    /** Lo stesso posto, anche se aperto da un'altra parte o col nome di un preferito. */
+    fun samePlace(o: NavTarget?): Boolean = when {
+        o == null -> false
+        placeId != null || o.placeId != null -> placeId == o.placeId
+        else -> point != null && point == o.point
+    }
+
     companion object {
         /** Nome di un punto scritto a coordinate. */
         const val POINT_NAME = "Punto indicato"
