@@ -3,6 +3,7 @@ package com.jarvis.voice.mobile.glasses.remote
 import com.jarvis.voice.glasses.LensCard
 import com.jarvis.voice.glasses.LensContent
 import com.jarvis.voice.mobile.glasses.nav.GeoPoint
+import com.jarvis.voice.mobile.glasses.nav.NavComputing
 import com.jarvis.voice.mobile.glasses.nav.NavDestination
 import com.jarvis.voice.mobile.glasses.nav.NavEvent
 import com.jarvis.voice.mobile.glasses.nav.NavFavorite
@@ -148,6 +149,7 @@ class LensShowDispatcherTest {
         }
         override fun engineState() = engine
         override fun navId() = engineId
+        override fun computing(): NavComputing? = null
         override fun startEngine(destination: NavDestination, mode: NavTravelMode) {
             engineId++
             engineStays?.let { engine = it(destination.label, mode); return }

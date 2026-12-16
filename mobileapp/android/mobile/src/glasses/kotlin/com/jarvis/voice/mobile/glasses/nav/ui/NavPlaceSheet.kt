@@ -333,6 +333,11 @@ private fun StartFlow(model: NavSearchModel, nav: AppNavigator) {
         if (activity.isDestroyed || activity.isFinishing) return model.clearStart()
         // Intanto Marco ha aperto un altro posto: quello di prima non parte più
         if (!r.target.samePlace(model.target)) return model.clearStart()
+        // Già in calcolo verso qui: la home mostra quella, non si rifà il percorso
+        if (NavStart.alreadyComputing(r.target, r.mode, engine.computing())) {
+            model.clearStart()
+            return nav.home()
+        }
         when (val n = need(r)) {
             null -> {
                 val d = r.target.destination()

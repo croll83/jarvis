@@ -47,6 +47,22 @@ class NavTargetTest {
     }
 
     @Test
+    fun avviaDuePerLoStessoPosto() {
+        val auto = NavTravelMode.DRIVING
+        fun again(t: NavTarget, d: NavDestination?, m: NavTravelMode = auto) = NavStart.alreadyComputing(t, auto, d?.let { NavComputing(it, m) })
+        val google = NavTarget("Duomo", point = duomo, placeId = "ChIJ1")
+        assertTrue(again(google, NavDestination.Place("ChIJ1", "Duomo di Milano")))
+        assertFalse(again(google, NavDestination.Place("ChIJ2", "Duomo")))
+        // un preferito a coordinate e lo stesso posto trovato da Google
+        assertTrue(again(google, NavDestination.Coordinates(duomo, "Il mio Duomo")))
+        assertFalse(again(google, NavDestination.Coordinates(GeoPoint(45.4655, 9.1916), "Altro")))
+        // altro mezzo, o niente in calcolo: i controlli di sempre
+        assertFalse(again(google, NavDestination.Place("ChIJ1", "Duomo"), NavTravelMode.WALKING))
+        assertFalse(again(google, null))
+        assertEquals("NavComputing(destination=Place(***), mode=DRIVING)", NavComputing(NavDestination.Place("ChIJ1", "Duomo"), auto).toString())
+    }
+
+    @Test
     fun mezzoDiPartenza() {
         assertEquals(NavTravelMode.WALKING, NavStart.mode(null, 499))
         assertEquals(NavTravelMode.DRIVING, NavStart.mode(null, 500))

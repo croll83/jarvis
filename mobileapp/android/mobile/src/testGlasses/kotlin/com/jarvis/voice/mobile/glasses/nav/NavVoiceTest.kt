@@ -61,6 +61,8 @@ class NavVoiceTest {
         }
         override fun engineState() = state
         override fun navId() = id
+        var computing: NavComputing? = null
+        override fun computing() = computing.takeIf { state is NavState.Routing }
         /** Lettura insieme di stato e numero (null = quella di default). */
         var snapshot: (() -> Pair<NavState, Long>)? = null
         override fun engineSnapshot() = snapshot?.invoke() ?: (state to id)
@@ -633,6 +635,12 @@ class NavVoiceTest {
         // senza un preferito Lavoro anche "lavoro" va a Google
         ask("lavoro")
         assertEquals(2, env.searches.size)
+        ask("casa di riposo")
+        assertTrue(env.searches.last().startsWith("casa di riposo|"))
+        // "casa" senza un preferito Casa: Google, non un altro preferito che contiene la parola
+        env.favorites = listOf(NavFavorite("Casa di Luca", north(2_000), type = NavFavoriteType.FAMILY))
+        ask("casa")
+        assertTrue(env.searches.last().startsWith("casa|"))
     }
 
     // ── partenze dal telefono (0.9.0) ────────────────────────────────────────
@@ -802,6 +810,60 @@ class NavVoiceTest {
             assertEquals(before + 1, env.starts.size)
             assertEquals("none", tool("nav_stop").result!!.getString("stage"))
         }
+    }
+
+    /** Avvia dalla scheda del posto: il motore calcola, la voce non sa di nessuna scelta. */
+    private fun avviaDalTelefono(d: NavDestination, mode: NavTravelMode = NavTravelMode.DRIVING) {
+        nv.onPhoneStart()
+        env.id++
+        env.state = NavState.Routing(d.label, mode)
+        env.computing = NavComputing(d, mode)
+    }
+
+    @Test fun avvioDalTelefonoInCalcolo_laVoceNonLoRifa() {
+        env.result = NavSearchResult.Found(listOf(place(1, "Duomo di Milano", 1_200)))
+        avviaDalTelefono(NavDestination.Place("ChIJ1", "Duomo di Milano"))
+        val out = search("Duomo", """{"query":"Duomo"}""")
+        assertInCalcolo(out, "search")
+        assertFalse(out.result!!.has("pick"))
+        assertNull(env.card)
+        // dalla lista: pinch sulla voce, pinch sulla conferma
+        env.result = NavSearchResult.Found(listOf(place(2, "Duomo di Monza", 15_000), place(1, "Duomo di Milano", 1_200)))
+        search("chiesa", """{"query":"chiesa"}""")
+        tool("nav_choose", """{"n":2}""")
+        assertTrue(nv.onSelect(HubClient.VIA_NEURAL_BAND))
+        assertEquals(NavVoiceFlow.NOTICE_COMPUTING, env.notices.last())
+        assertNull(env.card)
+        // un altro posto, o un altro mezzo, si chiede come sempre
+        assertEquals("replace", search("Duomo", """{"query":"duomo","mode":"cycling"}""").result!!.let { tool("nav_choose", """{"n":2}""").result!!.getString("stage") })
+        search("chiesa", """{"query":"chiesa"}""")
+        assertEquals("replace", tool("nav_choose", """{"n":1}""").result!!.getString("stage"))
+        assertTrue(env.starts.isEmpty())
+        assertFalse(env.logs.any { it.contains("Duomo") })
+    }
+
+    @Test fun preferitoAvviatoDalTelefono_casaAVoceNonLoRifa() {
+        for (placeId in listOf(null, "ChIJcasa")) {
+            val casa = NavFavorite("Casa", north(5_000), type = NavFavoriteType.HOME, placeId = placeId)
+            env.favorites = listOf(casa)
+            avviaDalTelefono(casa.destination())
+            assertEquals("computing", search("casa", """{"query":"casa"}""").result!!.getString("status"))
+        }
+        // guida partita: torna la domanda
+        env.state = guiding("Casa", NavTravelMode.DRIVING)
+        assertEquals("replace", search("casa", """{"query":"casa"}""").result!!.getString("stage"))
+        assertTrue(env.starts.isEmpty())
+    }
+
+    @Test fun cambioDestinazioneDalPinch_scadeDaSolo() {
+        confirmOnLens()
+        env.advance(1_000)
+        env.state = guiding("Stazione", NavTravelMode.DRIVING)
+        assertTrue(nv.onSelect(HubClient.VIA_NEURAL_BAND))
+        assertNotNull(env.card)
+        env.advance(NavVoiceFlow.PICK_REPLACE_TTL_MS + 500)
+        assertNull(env.card)
+        assertEquals(HubClient.NAV_EVENT_EXPIRED, env.events.last().event)
     }
 
     @Test fun preferitoInCalcolo_stessoPostoPerCoordinate() {

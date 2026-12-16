@@ -3,6 +3,9 @@ package com.jarvis.voice.mobile.glasses.nav
 import android.app.Activity
 import kotlinx.coroutines.flow.StateFlow
 
+/** Percorso in calcolo ([NavEngine.computing]). toString senza nomi né coordinate. */
+data class NavComputing(val destination: NavDestination, val mode: NavTravelMode)
+
 /**
  * Motore di navigazione (DESIGN-navigazione.md, 1.2). INTERFACCIA FISSATA. Navigation SDK senza
  * mappa a schermo, nel processo dell'app accanto al controller degli occhiali, NON dentro la
@@ -17,6 +20,13 @@ import kotlinx.coroutines.flow.StateFlow
  * legge.
  */
 interface NavEngine {
+
+    /**
+     * Navigazione vera col percorso ancora in calcolo, da dovunque sia partita (telefono, voce,
+     * ripresa): chi vuole partire per lo stesso posto non la rifà ([NavStart.alreadyComputing]).
+     * null = nessuna, o già in guida, o simulata.
+     */
+    fun computing(): NavComputing? = null
 
     /** Stato della navigazione, sempre valorizzato ([NavState.Idle] a riposo). */
     val state: StateFlow<NavState>

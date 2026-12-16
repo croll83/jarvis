@@ -61,6 +61,8 @@ class NavVoiceFlow(
         fun search(query: String, near: GeoPoint, nearby: Boolean, openNow: Boolean, timeoutMs: Long): NavSearchResult
         fun engineState(): NavState
         fun navId(): Long
+        /** Percorso in calcolo, anche se partito dal telefono ([NavEngine.computing]). */
+        fun computing(): NavComputing?
         /**
          * Stato e numero della navigazione letti insieme. Il motore cambia il numero prima dello
          * stato (`NavEngineCore.begin`): da un altro thread si può leggere il numero nuovo con lo
@@ -520,6 +522,7 @@ class NavVoiceFlow(
     private fun startFromLens(p: Pick, via: String): Boolean {
         val c: Cand
         val w: StartWatch?
+        val ask: Boolean
         // Letti fuori dal lock: passano dal thread principale
         val st = env.engineState()
         val beforeId = env.navId()
@@ -529,10 +532,15 @@ class NavVoiceFlow(
             c = p.cands[p.chosen]
             // Prima "stesso posto già in calcolo", poi "Cambio destinazione?"
             val again = running != null && sameStart(running.first, c, askedMode(p, p.mode))
-            if (!again && askReplaceLocked(p, st)) return true
-            closeLocked(p, null, null, sendEvent = false)
+            ask = !again && askReplaceLocked(p, st)
+            if (!ask) closeLocked(p, null, null, sendEvent = false)
             // Insieme alla chiusura della scelta: un nav_start che arriva adesso trova l'avvio, non `no_pick`
-            w = if (again) null else watchLocked(p, c, p.mode, beforeId)
+            w = if (ask || again) null else watchLocked(p, c, p.mode, beforeId)
+        }
+        if (ask) {
+            // Il tempo della domanda è più corto di quello della conferma: la scadenza di prima arriverebbe tardi
+            scheduleExpiry(p)
+            return true
         }
         if (w == null) {
             val computing = running?.second == StartPhase.COMPUTING
@@ -560,10 +568,24 @@ class NavVoiceFlow(
         ).also { lastStart = it }
 
     /**
-     * Ultimo avvio se conta ancora per "lo stesso posto": in calcolo (quanto dura dura), oppure in
-     * guida da meno di [RECENT_START_MS] dall'avvio. Mai sotto [lock]: legge il motore.
+     * Avvio che conta ancora per "lo stesso posto": l'ultimo da una scelta, in calcolo (quanto dura
+     * dura) o in guida da meno di [RECENT_START_MS]; altrimenti quello in calcolo dal telefono. Mai sotto [lock]: legge il motore.
      */
-    private fun runningStart(): Pair<StartWatch, StartPhase>? {
+    private fun runningStart(): Pair<StartWatch, StartPhase>? = voiceStart() ?: phoneStart()
+
+    /** Percorso in calcolo partito dal telefono (Avvia, Riprendi, notifica), con i soli dati del motore. */
+    private fun phoneStart(): Pair<StartWatch, StartPhase>? {
+        if (env.engineState() !is NavState.Routing) return null
+        val c = env.computing() ?: return null
+        val item = NavResultItem(1, NavResultItem.clean(c.destination.label, NavResultItem.MAX_NAME), "", null, c.mode, null, null)
+        return StartWatch(
+            FROM_PHONE, item.n, c.destination, c.mode, live = false, beforeId = 0L, at = env.now(),
+            item = item, why = NavModeRule.Why.UNKNOWN, point = c.destination.pointOrNull(),
+            clear = false, query = "", picksOpened = -1L,
+        ) to StartPhase.COMPUTING
+    }
+
+    private fun voiceStart(): Pair<StartWatch, StartPhase>? {
         val w = synchronized(lock) { lastStart } ?: return null
         val phase = phaseOf(w)
         return when {
@@ -587,19 +609,9 @@ class NavVoiceFlow(
         }
     }
 
-    /**
-     * Stesso posto e stesso mezzo ([mode] null = non detto) dell'avvio [w]: stesso place id, oppure, se
-     * uno dei due è un preferito a coordinate, entro [SAME_PLACE_M] metri.
-     */
-    private fun sameStart(w: StartWatch, c: Cand, mode: NavTravelMode?): Boolean {
-        if (mode != null && mode != w.mode) return false
-        val a = w.dest
-        val b = c.dest
-        if (a is NavDestination.Place && b is NavDestination.Place) return a.placeId == b.placeId
-        val pa = w.point ?: return false
-        val pb = c.point ?: return false
-        return NavModeRule.distanceM(pa, pb) <= SAME_PLACE_M
-    }
+    /** Stesso posto ([sameDestination]) e stesso mezzo ([mode] null = non detto) dell'avvio [w]. */
+    private fun sameStart(w: StartWatch, c: Cand, mode: NavTravelMode?): Boolean =
+        (mode == null || mode == w.mode) && sameDestination(w.dest, w.point, c.dest, c.point)
 
     /**
      * `nav_start` o `nav_choose` senza una scelta aperta subito dopo un avvio riuscito (di solito il
@@ -632,11 +644,12 @@ class NavVoiceFlow(
     /** Esito per una richiesta che rifarebbe l'avvio [w]: in calcolo, o già in guida. Il motore non si tocca. */
     private fun alreadyStarted(op: NavOp, w: StartWatch, phase: StartPhase): NavOutcome {
         val computing = phase == StartPhase.COMPUTING
-        env.log("${op.wire}: stesso posto dell'avvio di ${(env.now() - w.at) / 1000} s fa, " +
+        val fromPhone = w.pick == FROM_PHONE
+        env.log("${op.wire}: stesso posto dell'avvio ${if (fromPhone) "dal telefono" else "di ${(env.now() - w.at) / 1000} s fa"}, " +
             (if (computing) "percorso ancora in calcolo" else "guida già partita") + ": non lo rifaccio")
         return NavOutcome(
             op, if (computing) NavStatus.COMPUTING else NavStatus.OK, if (computing) NavStage.ROUTING else NavStage.STARTED,
-            NavLensField.NONE, pick = w.pick, modeWhy = w.why, results = listOf(w.item), chosen = w.n, mode = w.mode,
+            NavLensField.NONE, pick = w.pick.takeUnless { fromPhone }, modeWhy = w.why, results = listOf(w.item), chosen = w.n, mode = w.mode,
             state = if (computing) NavStateInfo(NavStateInfo.ROUTING, w.item.name, w.mode) else null,
         )
     }
@@ -962,8 +975,8 @@ class NavVoiceFlow(
         const val RECENT_START_MS = 60_000L
         /** Tempo del motore per prendere un avvio appena chiesto (thread principale). */
         private const val ENGINE_TAKE_MS = 5_000L
-        /** Un preferito e un risultato di Google entro tanto sono lo stesso posto. */
-        private const val SAME_PLACE_M = 30
+        /** [StartWatch.pick] di un avvio dal telefono: non nasce da una scelta. */
+        private const val FROM_PHONE = ""
 
         const val NOTICE_STARTED = "Si parte"
         const val NOTICE_COMPUTING = "Percorso già in calcolo"
@@ -1046,15 +1059,19 @@ internal class NavVoiceAndroidEnv(private val app: android.content.Context) : Na
     override fun engineState(): NavState = engine()?.state?.value ?: NavState.Idle
     override fun navId(): Long = engine()?.navId?.value ?: 0L
 
-    override fun engineSnapshot(): Pair<NavState, Long> {
-        val read = { engineState() to navId() }
+    // Thread principale occupato: nessuna decisione in questo giro (navId 0), si riprova al prossimo
+    override fun engineSnapshot(): Pair<NavState, Long> = onMain { engineState() to navId() } ?: (NavState.Idle to 0L)
+
+    override fun computing(): NavComputing? = onMain { engine()?.computing() }
+
+    /** [read] sul thread principale, al più un secondo; null = non riuscito. */
+    private fun <T> onMain(read: () -> T): T? {
         if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) return read()
         val latch = java.util.concurrent.CountDownLatch(1)
-        var snap: Pair<NavState, Long>? = null
-        main.post { snap = runCatching(read).getOrNull(); latch.countDown() }
+        var value: T? = null
+        main.post { value = runCatching(read).getOrNull(); latch.countDown() }
         latch.await(1, java.util.concurrent.TimeUnit.SECONDS)
-        // Thread principale occupato: nessuna decisione in questo giro (navId 0), si riprova al prossimo
-        return snap ?: (NavState.Idle to 0L)
+        return value
     }
 
     override fun startEngine(destination: NavDestination, mode: NavTravelMode) {
