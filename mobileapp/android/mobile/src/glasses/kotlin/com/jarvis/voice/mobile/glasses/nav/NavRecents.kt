@@ -37,6 +37,13 @@ class NavRecents(private val storage: NavStorage, private val now: () -> Long = 
     @Synchronized
     fun clear() = save(emptyList())
 
+    /** Rimette [items] tolti con [clear]; quelli aperti nel frattempo restano in cima. */
+    @Synchronized
+    fun restore(items: List<NavRecent>) {
+        val now = _items.value
+        save((now + items.filterNot { r -> now.any { same(it, r) } }).take(MAX))
+    }
+
     private fun save(list: List<NavRecent>) {
         storage.put(KEY, if (list.isEmpty()) null else write(list))
         _items.value = list

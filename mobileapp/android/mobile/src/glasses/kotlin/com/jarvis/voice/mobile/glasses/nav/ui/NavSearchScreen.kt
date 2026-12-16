@@ -17,7 +17,9 @@ import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -27,6 +29,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -44,13 +47,14 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.jarvis.voice.mobile.R
 import com.jarvis.voice.mobile.glasses.PhoneGeo
 import com.jarvis.voice.mobile.glasses.nav.GeoPoint
-import com.jarvis.voice.mobile.glasses.nav.Nav
 import com.jarvis.voice.mobile.glasses.nav.NavLocalSearch
 import com.jarvis.voice.mobile.glasses.nav.NavModeRule
+import com.jarvis.voice.mobile.glasses.nav.NavSearchState
 import com.jarvis.voice.mobile.glasses.nav.NavSearchStatus
 import com.jarvis.voice.mobile.glasses.nav.NavTarget
 import com.jarvis.voice.mobile.glasses.rememberResumeTick
@@ -81,10 +85,15 @@ internal fun NavSearchAndPlace(placeRoute: Boolean, nav: AppNavigator) {
         model.open(t, fromSearch = true)
         nav.open(NavUi.PLACE)
     }
+    // Fuori dalle due disposizioni: aprendo o chiudendo il Fold l'elenco resta dov'era
+    val scroll = rememberLazyListState()
     BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding(), contentAlignment = Alignment.TopCenter) {
         if (maxWidth >= WIDE_LAYOUT) {
             Row(Modifier.fillMaxSize()) {
-                NavSearchPane(nav, model, adding = false, keyboard = !placeRoute, Modifier.weight(0.45f).fillMaxHeight(), ::pick)
+                NavSearchPane(
+                    nav, model, adding = false, keyboard = !placeRoute, Modifier.weight(0.45f).fillMaxHeight(), scroll,
+                    open = target.takeIf { placeRoute }, onPick = ::pick,
+                )
                 Box(Modifier.width(1.dp).fillMaxHeight().background(JarvisColors.panelBorder))
                 Box(Modifier.weight(0.55f).fillMaxHeight(), contentAlignment = Alignment.TopCenter) {
                     if (placeRoute && target != null) NavPlaceSheet(target, nav, model, showBack = false)
@@ -94,29 +103,31 @@ internal fun NavSearchAndPlace(placeRoute: Boolean, nav: AppNavigator) {
         } else if (placeRoute && target != null) {
             NavPlaceSheet(target, nav, model, showBack = true)
         } else {
-            NavSearchPane(nav, model, adding = false, keyboard = true, Modifier.fillMaxSize(), ::pick)
+            NavSearchPane(nav, model, adding = false, keyboard = true, Modifier.fillMaxSize(), scroll, onPick = ::pick)
         }
     }
     FavoriteEditor(model, nav)
 }
 
-/** La stessa ricerca, per scegliere un posto da mettere nei preferiti. */
+/** La stessa ricerca, per scegliere un posto da mettere nei preferiti o il posto nuovo di un preferito. */
 @Composable
 internal fun NavSearchAddScreen(nav: AppNavigator) {
     val model = navModel()
     val tick = rememberResumeTick()
     LaunchedEffect(tick) { model.refreshPosition(sheetOpen = false) }
     var missing by remember { mutableStateOf(false) }
+    val changing = model.changing
     Box(Modifier.fillMaxSize().safeDrawingPadding(), contentAlignment = Alignment.TopCenter) {
-        Column(Modifier.widthIn(max = 640.dp).fillMaxSize()) {
-            if (missing) {
-                Box(Modifier.padding(horizontal = 20.dp)) {
-                    NoticeRow("Di questo posto Google non dà la posizione: scegline un altro.", "Ok") { missing = false }
-                }
-            }
-            NavSearchPane(nav, model, adding = true, keyboard = true, Modifier.fillMaxSize()) { t ->
-                missing = !model.draftFrom(t, closesSearch = true)
-            }
+        NavSearchPane(
+            nav, model, adding = true, keyboard = true, Modifier.widthIn(max = 640.dp).fillMaxSize(), rememberLazyListState(),
+            header = {
+                if (changing != null) Note("Scegli il nuovo posto di \"${changing.name}\". Nome e icona restano.")
+                if (missing) NoticeRow("Di questo posto Google non dà la posizione: scegline un altro.", "Ok") { missing = false }
+            },
+        ) { t ->
+            if (changing == null) missing = !model.draftFrom(t, closesSearch = true)
+            else if (model.changePlace(t)) nav.back()
+            else missing = true
         }
     }
     FavoriteEditor(model, nav)
@@ -129,21 +140,29 @@ private fun NavSearchPane(
     adding: Boolean,
     keyboard: Boolean,
     modifier: Modifier,
+    scroll: LazyListState,
+    /** Posto aperto nella scheda accanto: la sua riga è evidenziata. */
+    open: NavTarget? = null,
+    header: @Composable () -> Unit = {},
     onPick: (NavTarget) -> Unit,
 ) {
-    val ctx = LocalContext.current
+    val activity = LocalContext.current.activity()
     val focus = LocalFocusManager.current
     val state = model.search
     val favorites by model.favorites.state.collectAsState()
-    val recentsStore = remember { Nav.recents(ctx) }
-    val recents by recentsStore.items.collectAsState()
+    val recents = model.recents
     val typed = state.text.isNotBlank()
+    // Google non risponde: sotto il messaggio c'è tutto quello che funziona lo stesso
+    val blocked = typed && state.status.blocked
+    val filter = if (blocked) "" else state.text
     // Nei preferiti da aggiungere, quelli che ci sono già non servono
-    val local = remember(state.text, favorites, recents, adding) {
-        val f = NavLocalSearch.find(state.text, favorites.items, recents)
+    val local = remember(filter, favorites, recents, adding) {
+        val f = NavLocalSearch.find(filter, favorites.items, recents)
         if (adding) f.copy(favorites = emptyList()) else f
     }
     val results = remember(state.places, local) { NavLocalSearch.rest(state.places, local) }
+    // Uscendo, la ricerca non ancora partita non parte più; piegando il telefono invece continua
+    DisposableEffect(Unit) { onDispose { if (activity?.isChangingConfigurations != true) model.dropPendingSearch() } }
 
     fun choose(t: NavTarget) {
         focus.clearFocus()
@@ -152,7 +171,7 @@ private fun NavSearchPane(
     fun distance(p: GeoPoint?) = model.distanceTo(p)?.let(NavModeRule::formatDistance).orEmpty()
 
     Column(modifier) {
-        Row(Modifier.fillMaxWidth().padding(start = 4.dp, end = 16.dp, top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.fillMaxWidth().padding(start = 8.dp, end = 20.dp, top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = { nav.back() }) {
                 Icon(painterResource(R.drawable.ic_arrow_back), contentDescription = "Indietro", tint = JarvisColors.textPrimary)
             }
@@ -161,28 +180,40 @@ private fun NavSearchPane(
         Box(Modifier.fillMaxWidth().height(4.dp).padding(horizontal = 20.dp)) {
             if (state.status == NavSearchStatus.Loading) LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp))
         }
-        LazyColumn(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
-            item(key = "posizione") { PositionNotice(model) }
+        LazyColumn(Modifier.fillMaxSize().padding(horizontal = 20.dp), state = scroll) {
+            item(key = "posizione") {
+                Column {
+                    header()
+                    PositionNotice(model)
+                }
+            }
+            if (blocked) item(key = "stato") { StatusRow(state, model, ::choose) }
             if (local.favorites.isNotEmpty()) {
-                if (!typed) item(key = "t-preferiti") { ListTitle("Preferiti") }
+                if (filter.isBlank()) item(key = "t-preferiti") { ListTitle("Preferiti") }
                 items(local.favorites, key = { "f" + it.id }) { f ->
-                    PlaceRow(f.type.icon(), f.type.color(), f.name, f.address, distance(f.point), onClick = { choose(NavTarget.of(f)) })
+                    PlaceRow(f.type.icon(), f.type.color(), f.name, f.address, distance(f.point), selected = NavTarget.of(f).samePlace(open), onClick = { choose(NavTarget.of(f)) })
                 }
             }
             if (local.recents.isNotEmpty()) {
-                if (!typed) item(key = "t-recenti") { ListTitle("Recenti", "Cancella") { recentsStore.clear() } }
+                if (filter.isBlank()) item(key = "t-recenti") { ListTitle("Recenti", "Cancella") { model.clearRecents() } }
                 items(local.recents) { r ->
-                    PlaceRow(R.drawable.ic_nav_recent, JarvisColors.textMuted, r.name, r.address, distance(r.point), onClick = { choose(NavTarget.of(r)) })
+                    PlaceRow(
+                        R.drawable.ic_nav_recent, JarvisColors.textMuted, r.name, r.address, distance(r.point),
+                        selected = NavTarget.of(r).samePlace(open), onClick = { choose(NavTarget.of(r)) },
+                    )
                 }
             }
+            item(key = "recenti-cancellati") { TimedNoticeRow(model.recentsNotice) { model.recentsNotice = null } }
             if (!typed && local.favorites.isEmpty() && local.recents.isEmpty()) {
                 item(key = "vuoto") { Note("Scrivi un posto, una via o un negozio", Modifier.padding(top = 12.dp)) }
             }
-            item(key = "stato") { StatusRow(state.status, model, onPoint = ::choose) }
+            if (!blocked) item(key = "stato") { StatusRow(state, model, ::choose) }
             items(results, key = { "g" + it.placeId }) { p ->
                 PlaceRow(
                     R.drawable.ic_nav_place, JarvisColors.cyan, p.name, p.address, distance(p.point),
-                    Modifier.alpha(if (state.status == NavSearchStatus.Loading) 0.5f else 1f),
+                    // Quelli della ricerca di prima, mentre sta per arrivare la nuova
+                    Modifier.alpha(if (state.status == NavSearchStatus.Results) 1f else 0.5f),
+                    selected = NavTarget.of(p).samePlace(open),
                     onClick = { choose(NavTarget.of(p)) },
                 )
             }
@@ -207,9 +238,10 @@ private fun SearchField(model: NavSearchModel, keyboard: Boolean, modifier: Modi
     OutlinedTextField(
         value = model.search.text,
         onValueChange = model::onText,
-        placeholder = { Text("Cerca un posto o un indirizzo") },
+        placeholder = { Text("Posto o indirizzo", maxLines = 1, overflow = TextOverflow.Ellipsis) },
         singleLine = true,
         shape = RoundedCornerShape(28.dp),
+        leadingIcon = { Icon(painterResource(R.drawable.ic_nav_search), contentDescription = null, tint = JarvisColors.cyan) },
         trailingIcon = {
             if (model.search.text.isNotEmpty()) {
                 IconButton(onClick = {
@@ -231,8 +263,9 @@ private fun SearchField(model: NavSearchModel, keyboard: Boolean, modifier: Modi
 
 /** Cosa dice la ricerca: un caso per riga della tabella 5.4. */
 @Composable
-private fun StatusRow(status: NavSearchStatus, model: NavSearchModel, onPoint: (NavTarget) -> Unit) {
-    when (status) {
+private fun StatusRow(state: NavSearchState, model: NavSearchModel, onPoint: (NavTarget) -> Unit) {
+    val focus = LocalFocusManager.current
+    when (val status = state.status) {
         NavSearchStatus.Empty, NavSearchStatus.Waiting, NavSearchStatus.Loading, NavSearchStatus.Results -> {}
         NavSearchStatus.NoResults -> NoticeRow("Nessun posto trovato. Prova ad aggiungere la città.")
         NavSearchStatus.Offline ->
@@ -241,7 +274,12 @@ private fun StatusRow(status: NavSearchStatus, model: NavSearchModel, onPoint: (
             "Le ricerche di oggi sono finite. Preferiti e recenti funzionano sempre; la ricerca torna alle ${clock(status.resetAtMs)}.",
         )
         NavSearchStatus.MinuteLimit -> NoticeRow("Troppe ricerche di fila. Riprova fra un minuto.")
-        NavSearchStatus.AutoCapped -> NoticeRow("Premi Cerca sulla tastiera per cercare.")
+        // Da sola non parte: si tocca qui, o il tasto Cerca della tastiera
+        NavSearchStatus.Manual, NavSearchStatus.AutoCapped ->
+            PlaceRow(R.drawable.ic_nav_search, JarvisColors.cyan, "Cerca \"${state.text.trim()}\"", "", "", onClick = {
+                focus.clearFocus()
+                model.onSearchKey()
+            })
         NavSearchStatus.Unavailable -> NoticeRow("La ricerca non è disponibile in questa versione dell'app.")
         is NavSearchStatus.Point -> {
             val t = NavTarget.of(status.point)

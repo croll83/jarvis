@@ -293,6 +293,8 @@ object DatGlassesBridge : GlassesBridge {
 
     override fun ownsRoute(route: String): Boolean = route.startsWith(NavUi.PREFIX)
 
+    override fun screenKey(route: String, wide: Boolean): String = NavUi.screenKey(route, wide)
+
     @Composable
     override fun ModuleScreen(route: String, nav: AppNavigator) = NavUi.Screen(route, nav)
 
@@ -350,13 +352,19 @@ object DatGlassesBridge : GlassesBridge {
                     ) { GlassesLabel("Live", "Live dagli occhiali") }
                 }
             }
-            Spacer(Modifier.height(6.dp))
-            Text(
-                text = audioWarning ?: healthWarning ?: lensLine(lens, lensError, attached, armed, micMuted),
-                color = if (audioWarning != null || healthWarning != null || lens == GlassesSession.Status.FAILED) JarvisColors.red else JarvisColors.textMuted,
-                fontSize = 13.sp,
-                textAlign = TextAlign.Center,
-            )
+            // Con la navigazione in corso della lente parla il riquadro in alto: qui solo quello che non va
+            val navState by remember { Nav.engine(context).state }.collectAsState()
+            val warning = audioWarning ?: healthWarning ?: lensError.takeIf { lens == GlassesSession.Status.FAILED }
+            val line = warning ?: serviceLine(attached, armed, micMuted) ?: if (NavGuidance.isActive(navState)) null else lensLine(lens)
+            if (line != null) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = line,
+                    color = if (warning != null) JarvisColors.red else JarvisColors.textMuted,
+                    fontSize = 13.sp,
+                    textAlign = TextAlign.Center,
+                )
+            }
         }
     }
 
@@ -420,18 +428,23 @@ object DatGlassesBridge : GlassesBridge {
         GlassesLink.startWhenAttached(mode)
     }
 
-    private fun lensLine(lens: GlassesSession.Status, error: String?, attached: Boolean, armed: Boolean, micMuted: Boolean): String = when {
+    /** Cosa manca perché Parla e Live funzionino, null = niente. */
+    private fun serviceLine(attached: Boolean, armed: Boolean, micMuted: Boolean): String? = when {
         !attached -> "Occhiali in attesa del microfono (concedi il permesso)"
         !armed -> "Servizio senza microfono: riapro il microfono..."
         micMuted -> "Microfono della live spento dagli occhiali: tocca il touchpad per riaccenderlo"
-        lens == GlassesSession.Status.READY -> "Lente accesa"
-        lens == GlassesSession.Status.LENS_OFF -> "Lente spenta: si riaccende alla prossima novità"
-        lens == GlassesSession.Status.WAITING_DEVICE -> "Aspetto che gli occhiali si colleghino..."
-        lens == GlassesSession.Status.OPENING -> "Apro la lente..."
-        lens == GlassesSession.Status.PAUSED -> "Lente in pausa: tocca il touchpad per riprendere"
-        lens == GlassesSession.Status.RECONNECTING -> "Riaggancio gli occhiali..."
-        lens == GlassesSession.Status.FAILED -> error ?: "Lente non disponibile"
-        else -> "Lente spenta: si accende quando c'è qualcosa da mostrare"
+        else -> null
+    }
+
+    private fun lensLine(lens: GlassesSession.Status): String = when (lens) {
+        GlassesSession.Status.READY -> "Lente accesa"
+        GlassesSession.Status.LENS_OFF -> "Lente spenta: si riaccende alla prossima novità"
+        GlassesSession.Status.WAITING_DEVICE -> "Aspetto che gli occhiali si colleghino..."
+        GlassesSession.Status.OPENING -> "Apro la lente..."
+        GlassesSession.Status.PAUSED -> "Lente in pausa: tocca il touchpad per riprendere"
+        GlassesSession.Status.RECONNECTING -> "Riaggancio gli occhiali..."
+        GlassesSession.Status.FAILED -> "Lente non disponibile"
+        GlassesSession.Status.CLOSED -> "Lente spenta: si accende quando c'è qualcosa da mostrare"
     }
 }
 

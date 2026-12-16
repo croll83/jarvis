@@ -4,21 +4,34 @@ package com.jarvis.voice.mobile.glasses.nav
 sealed interface NavSearchStatus {
     /** Niente di scritto: preferiti e recenti. */
     data object Empty : NavSearchStatus
-    /** Testo scritto, ricerca non ancora partita (pausa, testo corto, si sta cancellando). */
+    /** Testo scritto: un carattere solo, oppure la ricerca parte fra poco ([NavSearchPolicy.PAUSE_MS]). */
     data object Waiting : NavSearchStatus
+    /** Da sola non parte (testo corto, si sta cancellando, pausa interrotta): riga "Cerca ..." da toccare. */
+    data object Manual : NavSearchStatus
     data object Loading : NavSearchStatus
     data object Results : NavSearchStatus
     data object NoResults : NavSearchStatus
-    data object Offline : NavSearchStatus
+    data object Offline : NavSearchStatus {
+        override val blocked get() = true
+    }
     /** Quota del giorno finita: torna a [resetAtMs] (epoch). */
-    data class DayLimit(val resetAtMs: Long) : NavSearchStatus
-    data object MinuteLimit : NavSearchStatus
+    data class DayLimit(val resetAtMs: Long) : NavSearchStatus {
+        override val blocked get() = true
+    }
+    data object MinuteLimit : NavSearchStatus {
+        override val blocked get() = true
+    }
     /** Ricerche automatiche di oggi finite: col tasto Cerca funziona. */
     data object AutoCapped : NavSearchStatus
     /** Chiave assente o rifiutata. */
-    data object Unavailable : NavSearchStatus
+    data object Unavailable : NavSearchStatus {
+        override val blocked get() = true
+    }
     /** Coordinate scritte nella casella: si va lì senza cercare. */
     data class Point(val point: GeoPoint) : NavSearchStatus
+
+    /** Google adesso non risponde: sotto il messaggio si mostrano tutti i preferiti e i recenti. */
+    val blocked: Boolean get() = false
 }
 
 /**
@@ -38,7 +51,10 @@ data class NavSearchGate(val autoAllowed: Boolean, val blockedUntilMs: Long? = n
 data class NavSearchState(
     val text: String = "",
     val status: NavSearchStatus = NavSearchStatus.Empty,
-    /** Risultati a schermo; con [NavSearchStatus.Loading] sono quelli di prima, attenuati. */
+    /**
+     * Risultati a schermo; con [NavSearchStatus.Waiting] e [NavSearchStatus.Loading] sono quelli di
+     * prima, attenuati. Mai quelli di un altro testo senza una ricerca in arrivo.
+     */
     val places: List<NavPlace> = emptyList(),
     /** [NavSearchPolicy.key] dell'ultima ricerca partita o presa dalla cache. */
     val lastSearched: String = "",
@@ -67,10 +83,11 @@ data class NavSearchState(
         if (k.length >= NavSearchPolicy.MIN_MANUAL_CHARS) cached(new)?.let { return Step(copy(text = new, seq = next).found(it, k)) }
         // Stesso testo per la ricerca (uno spazio, una maiuscola): quello che c'è resta com'è, anche
         // se sta ancora caricando
-        if (k == lastSearched) return Step(copy(text = new))
+        if (k.isNotEmpty() && k == lastSearched) return Step(copy(text = new))
         val typed = copy(text = new, status = NavSearchStatus.Waiting, seq = next, lastSearched = "")
         return when (NavSearchPolicy.auto(text, new, lastSearched, gate.autoAllowed)) {
-            NavSearchPolicy.Auto.NO -> Step(if (k.length < NavSearchPolicy.MIN_MANUAL_CHARS) typed.copy(places = emptyList()) else typed)
+            NavSearchPolicy.Auto.NO ->
+                Step(typed.copy(places = emptyList(), status = if (NavSearchPolicy.manual(new)) NavSearchStatus.Manual else NavSearchStatus.Waiting))
             NavSearchPolicy.Auto.AFTER_PAUSE -> Step(typed, Action.Wait(next))
             NavSearchPolicy.Auto.CAPPED -> Step(typed.copy(status = gate.closed, places = emptyList()))
         }
@@ -79,9 +96,22 @@ data class NavSearchState(
     /** Passata la pausa dopo [waited]; se intanto il testo è cambiato non fa niente. */
     fun onPause(waited: Int, gate: NavSearchGate): Step = when {
         waited != seq || status != NavSearchStatus.Waiting -> Step(this)
+        NavSearchPolicy.key(text).length < NavSearchPolicy.MIN_AUTO_CHARS -> Step(this)
         !gate.autoAllowed -> Step(copy(status = gate.closed, places = emptyList()))
         else -> search(auto = true)
     }
+
+    /**
+     * Marco ha già scelto o è uscito e la richiesta non è ancora partita: non parte più. Chi torna
+     * trova la riga "Cerca ...". Da chiamare solo con [NavSearchStatus.Waiting] o una
+     * [NavSearchStatus.Loading] non ancora mandata a Google.
+     */
+    fun cancelled(): NavSearchState =
+        if (status != NavSearchStatus.Waiting && status != NavSearchStatus.Loading) this
+        else copy(
+            status = if (NavSearchPolicy.manual(text)) NavSearchStatus.Manual else NavSearchStatus.Waiting,
+            places = emptyList(), lastSearched = "", seq = seq + 1,
+        )
 
     /** Tasto Cerca della tastiera, o Riprova. */
     fun onSearchKey(cached: (String) -> List<NavPlace>?): Step {

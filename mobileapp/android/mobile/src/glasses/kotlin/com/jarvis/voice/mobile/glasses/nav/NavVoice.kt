@@ -166,7 +166,7 @@ class NavVoiceFlow(
         val out = when (req.op) {
             NavOp.SEARCH -> search(req, show, t0 + budgetMs)
             NavOp.CHOOSE -> choose(req, show, t0 + budgetMs)
-            NavOp.START -> start(req, t0 + budgetMs)
+            NavOp.START -> start(req, show, t0 + budgetMs)
             NavOp.STOP -> stop()
             NavOp.STATUS -> status()
         }
@@ -282,10 +282,12 @@ class NavVoiceFlow(
         return outcome(NavOp.CHOOSE, p, lens, if (p.headless) show.gate() ?: REASON_LENS_FAILED else null, show, all = p.stage == Stage.LIST)
     }
 
-    private fun start(req: NavRequest, deadline: Long): NavOutcome {
+    private fun start(req: NavRequest, show: Show, deadline: Long): NavOutcome {
         val p: Pick
         val c: Cand
         val mode: NavTravelMode
+        val st = env.engineState()
+        val ask: Boolean
         synchronized(lock) {
             p = openLocked(req.pick) ?: return NavOutcome.fail(NavOp.START, NavStatus.NO_PICK)
             val n = req.n
@@ -299,7 +301,13 @@ class NavVoiceFlow(
             }
             c = p.cands[p.chosen]
             mode = p.mode
-            closeLocked(p, null, null, sendEvent = false)
+            ask = askReplaceLocked(p, st)
+            if (!ask) closeLocked(p, null, null, sendEvent = false)
+        }
+        if (ask) {
+            scheduleExpiry(p)
+            val lens = awaitLens(p, show, deadline)
+            return outcome(NavOp.START, p, lens, if (p.headless) show.gate() ?: REASON_LENS_FAILED else null, show, all = false)
         }
         val w = launch(p, c, mode, "voice")
         w.voiceWaiting = true
@@ -421,6 +429,35 @@ class NavVoiceFlow(
         return true
     }
 
+    /**
+     * Marco sta facendo partire una navigazione dal telefono: la scelta aperta (anche senza lente) si
+     * chiude, altrimenti un pinch arrivato dopo la sostituirebbe senza chiedere. Thread qualsiasi.
+     */
+    fun onPhoneStart() {
+        val ev: NavEvent?
+        synchronized(lock) {
+            val p = openLocked(null) ?: return
+            ev = NavEvent(HubClient.NAV_EVENT_CANCELLED, p.id, via = HubClient.VIA_REMOTE).takeIf { p.live }
+            closeLocked(p, "fase=${phase(p)} via=avvio dal telefono", null, sendEvent = false)
+        }
+        ev?.let(env::onEvent)
+    }
+
+    /**
+     * Conferma nata senza navigazione ([Pick.replacing] si decide alla ricerca) e intanto ne è partita
+     * una ([st], letto fuori dal [lock]): diventa "Cambio destinazione?" e chi ha detto sì lo ripete. false = si può partire.
+     */
+    private fun askReplaceLocked(p: Pick, st: NavState): Boolean {
+        if (p.replacing || !navigating(st)) return false
+        p.replacing = true
+        p.currentLabel = labelOf(st)
+        p.currentMode = modeOf(st)
+        p.until = env.now() + confirmTtl(p)
+        env.log("avvio: intanto è partita un'altra navigazione, chiedo se cambiare destinazione")
+        publishLocked(p)
+        return true
+    }
+
     private fun chooseFromLens(p: Pick, index: Int, via: String): Boolean {
         val ev: NavEvent
         synchronized(lock) {
@@ -438,8 +475,10 @@ class NavVoiceFlow(
     private fun startFromLens(p: Pick, via: String): Boolean {
         val c: Cand
         val mode: NavTravelMode
+        val st = env.engineState()
         synchronized(lock) {
             if (pick !== p || p.stage != Stage.CONFIRM) return false
+            if (askReplaceLocked(p, st)) return true
             c = p.cands[p.chosen]
             mode = p.mode
             closeLocked(p, null, null, sendEvent = false)
@@ -844,7 +883,10 @@ internal class NavVoiceAndroidEnv(private val app: android.content.Context) : Na
 
     override fun startEngine(destination: NavDestination, mode: NavTravelMode) {
         main.post {
-            runCatching { Nav.engine(app).start(destination, mode) }
+            runCatching {
+                Nav.dropPendingNotices(app)
+                Nav.engine(app).start(destination, mode)
+            }
                 .onFailure { NavLog.i(NavVoiceFlow.TAG, "avvio non riuscito: ${it.javaClass.simpleName}") }
         }
     }

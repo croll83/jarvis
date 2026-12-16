@@ -63,14 +63,23 @@ object NavModeRule {
     fun etaMin(distanceM: Int?, mode: NavTravelMode): Int? {
         val d = distanceM ?: return null
         if (d < 0) return null
-        val (factor, kmh) = when (mode) {
-            NavTravelMode.WALKING -> WALK_FACTOR to WALK_KMH
-            NavTravelMode.CYCLING -> BIKE_FACTOR to BIKE_KMH
-            NavTravelMode.DRIVING -> CAR_FACTOR to carKmh(d)
+        val kmh = when (mode) {
+            NavTravelMode.WALKING -> WALK_KMH
+            NavTravelMode.CYCLING -> BIKE_KMH
+            NavTravelMode.DRIVING -> carKmh(d)
         }
         val metersPerMin = kmh * 1_000.0 / 60.0
         // Il piccolo margine evita che 6,0000001 diventi 7 per l'aritmetica in virgola mobile
-        return maxOf(1, ceil(d * factor / metersPerMin - 1e-9).toInt())
+        return maxOf(1, ceil(d * factor(mode) / metersPerMin - 1e-9).toInt())
+    }
+
+    /** Metri di strada stimati per [distanceM] in linea d'aria: lo stesso fattore dei minuti. */
+    fun roadM(distanceM: Int, mode: NavTravelMode): Int = (distanceM * factor(mode)).roundToInt()
+
+    private fun factor(mode: NavTravelMode): Double = when (mode) {
+        NavTravelMode.WALKING -> WALK_FACTOR
+        NavTravelMode.CYCLING -> BIKE_FACTOR
+        NavTravelMode.DRIVING -> CAR_FACTOR
     }
 
     // ── distanze (3.4.3) ───────────────────────────────────────────────────

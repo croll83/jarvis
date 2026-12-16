@@ -28,6 +28,9 @@ object NavUi {
     /** Impostazioni navigazione. */
     const val SETTINGS = "nav/settings"
 
+    /** A schermo largo ricerca e scheda sono una schermata sola: l'elenco resta dov'è toccando un posto. */
+    fun screenKey(route: String, wide: Boolean): String = if (wide && route == PLACE) SEARCH else route
+
     /** Home, sotto la barra in alto: casella di ricerca e preferiti, oppure la navigazione in corso. */
     @Composable
     fun HomeTop(modifier: Modifier, nav: AppNavigator) = NavHomeTop(modifier, nav)

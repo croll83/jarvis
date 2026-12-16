@@ -11,10 +11,13 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
@@ -39,6 +42,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -139,7 +143,7 @@ internal data class Readiness(
     }
 }
 
-/** "Pronta", oppure la prima cosa che manca col suo pulsante. */
+/** "Navigazione pronta", oppure la prima cosa che manca col suo pulsante. */
 @Composable
 private fun ReadyRow(r: Readiness, onChanged: () -> Unit) {
     val opening = navModel().openingTerms
@@ -148,9 +152,9 @@ private fun ReadyRow(r: Readiness, onChanged: () -> Unit) {
     when {
         !r.hasKey -> NoticeRow(NavKeys.MISSING_KEY_MESSAGE, color = JarvisColors.red)
         opening -> NoticeRow("Apro i termini di Google...")
-        !r.terms -> NoticeRow("Mancano i termini di Google", "Leggi e accetta", JarvisColors.gold, terms)
-        r.location != PhoneGeo.Permission.PRECISE -> NoticeRow("Manca la posizione precisa", "Concedi", JarvisColors.gold, location)
-        else -> NoticeRow("Pronta", color = JarvisColors.green)
+        !r.terms -> NoticeRow("Mancano i termini di Google", "Leggi e accetta", JarvisColors.gold, onAction = terms)
+        r.location != PhoneGeo.Permission.PRECISE -> NoticeRow("Manca la posizione precisa", "Concedi", JarvisColors.gold, onAction = location)
+        else -> NoticeRow("Navigazione pronta", color = JarvisColors.green, icon = R.drawable.ic_nav_check)
     }
 }
 
@@ -180,8 +184,7 @@ private fun locationAction(onChanged: () -> Unit): () -> Unit {
 @Composable
 private fun FavoritesGroup(model: NavSearchModel, nav: AppNavigator) {
     val state by model.favorites.state.collectAsState()
-    var sorting by remember { mutableStateOf(false) }
-    var notice by remember { mutableStateOf<TimedNotice?>(null) }
+    var sorting by rememberSaveable { mutableStateOf(false) }
 
     SettingsGroup("Preferiti") {
         if (state.unreadable) {
@@ -199,19 +202,25 @@ private fun FavoritesGroup(model: NavSearchModel, nav: AppNavigator) {
                 } else {
                     FavoriteMenu(
                         f.name, onOpen = { openFavorite(model, nav, f) }, onEdit = { model.edit(f) },
+                        onMove = {
+                            model.resetSearch()
+                            model.changing = f
+                            nav.open(NavUi.SEARCH_ADD)
+                        },
                         onDelete = {
                             model.favorites.remove(f.id)?.let { r ->
-                                notice = TimedNotice("\"${f.name}\" eliminato", "Annulla") { model.favorites.restore(r) }
+                                model.favoriteNotice = TimedNotice("\"${f.name}\" eliminato", "Annulla") { model.favorites.restore(r) }
                             }
                         },
                     )
                 }
             }
         }
-        TimedNoticeRow(notice) { notice = null }
-        AddFavorite(model, nav)
-        if (state.items.size > 1 || sorting) {
-            TextButton(onClick = { sorting = !sorting }) { Text(if (sorting) "Fine" else "Riordina") }
+        TimedNoticeRow(model.favoriteNotice) { model.favoriteNotice = null }
+        AddFavorite(model, nav) {
+            if (state.items.size > 1 || sorting) {
+                TextButton(onClick = { sorting = !sorting }) { Text(if (sorting) "Fine" else "Riordina") }
+            }
         }
     }
 }
@@ -234,7 +243,7 @@ private fun MoveButton(up: Boolean, name: String, enabled: Boolean, onClick: () 
 }
 
 @Composable
-private fun FavoriteMenu(name: String, onOpen: () -> Unit, onEdit: () -> Unit, onDelete: () -> Unit) {
+private fun FavoriteMenu(name: String, onOpen: () -> Unit, onEdit: () -> Unit, onMove: () -> Unit, onDelete: () -> Unit) {
     var open by remember { mutableStateOf(false) }
     Box {
         IconButton(onClick = { open = true }) {
@@ -243,18 +252,19 @@ private fun FavoriteMenu(name: String, onOpen: () -> Unit, onEdit: () -> Unit, o
         DropdownMenu(open, onDismissRequest = { open = false }) {
             DropdownMenuItem(text = { Text("Vai") }, onClick = { open = false; onOpen() })
             DropdownMenuItem(text = { Text("Rinomina e icona") }, onClick = { open = false; onEdit() })
+            DropdownMenuItem(text = { Text("Cambia posto") }, onClick = { open = false; onMove() })
             DropdownMenuItem(text = { Text("Elimina", color = JarvisColors.red) }, onClick = { open = false; onDelete() })
         }
     }
 }
 
-/** "Aggiungi": cercando, qui dove sono, o a coordinate. Tutte finiscono nell'editor. */
+/** "Aggiungi": cercando, qui dove sono, o a coordinate. Tutte finiscono nell'editor. [beside] = sulla stessa riga. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun AddFavorite(model: NavSearchModel, nav: AppNavigator) {
+private fun AddFavorite(model: NavSearchModel, nav: AppNavigator, beside: @Composable () -> Unit) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var menu by remember { mutableStateOf(false) }
-    var typing by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
     var imprecise by remember { mutableStateOf<PreciseHere?>(null) }
 
@@ -281,23 +291,26 @@ private fun AddFavorite(model: NavSearchModel, nav: AppNavigator) {
         if (PhoneGeo.permission(ctx) == PhoneGeo.Permission.NONE) message = "Senza il permesso di posizione non so dove sei." else readHere()
     }
 
-    Box {
-        OutlinedButton(onClick = { menu = true }) {
-            Icon(painterResource(R.drawable.ic_nav_add), contentDescription = null, modifier = Modifier.size(20.dp))
-            Text("Aggiungi", Modifier.padding(start = 8.dp))
+    FlowRow(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+        Box {
+            OutlinedButton(onClick = { menu = true }) {
+                Icon(painterResource(R.drawable.ic_nav_add), contentDescription = null, modifier = Modifier.size(20.dp))
+                Text("Aggiungi", Modifier.padding(start = 8.dp))
+            }
+            DropdownMenu(menu, onDismissRequest = { menu = false }) {
+                DropdownMenuItem(text = { Text("Cerca un posto") }, onClick = {
+                    menu = false
+                    model.resetSearch()
+                    nav.open(NavUi.SEARCH_ADD)
+                })
+                DropdownMenuItem(text = { Text("Dove sono adesso") }, onClick = {
+                    menu = false
+                    if (PhoneGeo.permission(ctx) == PhoneGeo.Permission.PRECISE) readHere() else launcher.launch(PhoneGeo.PERMISSIONS)
+                })
+                DropdownMenuItem(text = { Text("Scrivi le coordinate") }, onClick = { menu = false; model.coordinates = "" })
+            }
         }
-        DropdownMenu(menu, onDismissRequest = { menu = false }) {
-            DropdownMenuItem(text = { Text("Cerca un posto") }, onClick = {
-                menu = false
-                model.resetSearch()
-                nav.open(NavUi.SEARCH_ADD)
-            })
-            DropdownMenuItem(text = { Text("Dove sono adesso") }, onClick = {
-                menu = false
-                if (PhoneGeo.permission(ctx) == PhoneGeo.Permission.PRECISE) readHere() else launcher.launch(PhoneGeo.PERMISSIONS)
-            })
-            DropdownMenuItem(text = { Text("Scrivi le coordinate") }, onClick = { menu = false; typing = true })
-        }
+        beside()
     }
     message?.let { Note(it) }
     imprecise?.let { h ->
@@ -310,16 +323,17 @@ private fun AddFavorite(model: NavSearchModel, nav: AppNavigator) {
             dismissButton = { TextButton(onClick = { edit(h) }) { Text("Salva lo stesso") } },
         )
     }
-    if (typing) CoordinatesDialog(onDismiss = { typing = false }) { p ->
-        typing = false
-        message = null
-        model.draftFrom(NavTarget.of(p))
+    model.coordinates?.let { text ->
+        CoordinatesDialog(text, onText = { model.coordinates = it }, onDismiss = { model.coordinates = null }) { p ->
+            model.coordinates = null
+            message = null
+            model.draftFrom(NavTarget.of(p))
+        }
     }
 }
 
 @Composable
-private fun CoordinatesDialog(onDismiss: () -> Unit, onPoint: (GeoPoint) -> Unit) {
-    var text by remember { mutableStateOf("") }
+private fun CoordinatesDialog(text: String, onText: (String) -> Unit, onDismiss: () -> Unit, onPoint: (GeoPoint) -> Unit) {
     var wrong by remember { mutableStateOf(false) }
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -327,7 +341,7 @@ private fun CoordinatesDialog(onDismiss: () -> Unit, onPoint: (GeoPoint) -> Unit
         title = { Text("Scrivi le coordinate") },
         text = {
             OutlinedTextField(
-                value = text, onValueChange = { text = it; wrong = false },
+                value = text, onValueChange = { onText(it); wrong = false },
                 label = { Text("Latitudine, longitudine") },
                 supportingText = {
                     Text(if (wrong) "Non le capisco: scrivile come 45.46415, 9.19160" else "In Google Maps tieni premuto sul punto e copiale.")
@@ -370,8 +384,8 @@ private suspend fun preciseHere(ctx: Context): PreciseHere? = runCatching {
 private fun Options(ready: Readiness, onChanged: () -> Unit) {
     val ctx = LocalContext.current
     val prefs = remember { NavPrefs(ctx) }
-    val recents = remember { Nav.recents(ctx) }
-    val recentItems by recents.items.collectAsState()
+    val model = navModel()
+    val recentItems by remember { Nav.recents(ctx).items }.collectAsState()
     var mode by remember { mutableStateOf(prefs.preferredMode) }
     var lensMode by remember { mutableStateOf(prefs.lensMode) }
     var smallBand by remember { mutableStateOf(prefs.smallBand) }
@@ -386,7 +400,7 @@ private fun Options(ready: Readiness, onChanged: () -> Unit) {
         Text("Mezzo preferito", color = JarvisColors.textPrimary, fontSize = 15.sp)
         Note("Per le partenze dal telefono. Nella scheda del posto si cambia sempre.")
         val choose = { m: NavTravelMode? -> mode = m; prefs.preferredMode = m }
-        ChoiceRow("Automatico", "A piedi sotto i 500 m, se no in auto", mode == null) { choose(null) }
+        ChoiceRow("Automatico", "A piedi sotto i 500 m, altrimenti in auto", mode == null) { choose(null) }
         ChoiceRow("Sempre in auto", selected = mode == NavTravelMode.DRIVING) { choose(NavTravelMode.DRIVING) }
         ChoiceRow("Sempre a piedi", selected = mode == NavTravelMode.WALKING) { choose(NavTravelMode.WALKING) }
         ChoiceRow("Sempre in bici", selected = mode == NavTravelMode.CYCLING) { choose(NavTravelMode.CYCLING) }
@@ -448,8 +462,9 @@ private fun Options(ready: Readiness, onChanged: () -> Unit) {
         if (recentItems.isEmpty()) Note("Nessun posto recente.")
         else {
             Note(if (recentItems.size == 1) "1 posto, solo su questo telefono." else "${recentItems.size} posti, solo su questo telefono.")
-            OutlinedButton(onClick = { recents.clear() }) { Text("Cancella") }
+            OutlinedButton(onClick = { model.clearRecents() }) { Text("Cancella") }
         }
+        TimedNoticeRow(model.recentsNotice) { model.recentsNotice = null }
     }
 
     DevGroup("nav") { NavDevSection(ready.hasKey) }

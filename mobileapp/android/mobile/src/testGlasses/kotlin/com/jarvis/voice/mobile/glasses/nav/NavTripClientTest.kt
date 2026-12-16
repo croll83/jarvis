@@ -24,7 +24,7 @@ class NavTripClientTest {
     private fun client(key: String = "KEY") =
         NavTripClient(quota, { key }, { mapOf("X-Android-Package" to "com.jarvis.voice") }, { t }, OkHttpClient(), server.url("/v1/places:searchNearby").toString())
 
-    private val ok = """{"places":[{"location":{"latitude":45.46,"longitude":9.19}}],
+    private val ok = """{"places":[{"location":{"latitude":45.4642,"longitude":9.1914}}],
         "routingSummaries":[{"legs":[{"duration":"2436.102s","distanceMeters":7822}]}]}"""
 
     @Before fun setUp() { server = MockWebServer().also { it.start() } }
@@ -73,18 +73,51 @@ class NavTripClientTest {
 
     @Test
     fun risposteSenzaPercorso() {
-        assertNull(NavTripClient.parse("{}"))
-        assertNull(NavTripClient.parse(""))
-        assertNull(NavTripClient.parse("""{"routingSummaries":[{}]}"""))
-        assertNull(NavTripClient.parse("""{"routingSummaries":[{"legs":[{"distanceMeters":10}]}]}"""))
-        assertNull(NavTripClient.parse("""{"routingSummaries":[{"legs":[{"duration":"10s"}]}]}"""))
-        assertEquals(NavTrip(10, 60, true), NavTripClient.parse("""{"routingSummaries":[{"legs":[{"duration":"60s","distanceMeters":10}]}]}"""))
+        fun parse(s: String) = NavTripClient.parse(s, duomo)
+        assertNull(parse("{}"))
+        assertNull(parse(""))
+        assertNull(parse("""{"routingSummaries":[{}]}"""))
+        assertNull(parse("""{"routingSummaries":[{"legs":[{"distanceMeters":10}]}]}"""))
+        assertNull(parse("""{"routingSummaries":[{"legs":[{"duration":"10s"}]}]}"""))
+        // Senza sapere dove arriva il percorso non si dice esatto
+        assertEquals(NavTrip(10, 60, exact = true, loose = true), parse("""{"routingSummaries":[{"legs":[{"duration":"60s","distanceMeters":10}]}]}"""))
+    }
+
+    @Test
+    fun percorsoFinoAUnPuntoLontanoECirca() {
+        fun about(lat: Double) = NavTripClient.parse(ok.replace("45.4642", "$lat"), duomo)!!.about
+        assertFalse(about(45.4642))
+        assertFalse(about(45.4655)) // 150 m
+        assertTrue(about(45.4669)) // 300 m
+    }
+
+    @Test
+    fun kmEMinutiDellaStimaConLoStessoFattore() {
+        assertEquals(NavTrip(1_300, 17 * 60, exact = false), NavTripClient.estimate(1_000, NavTravelMode.WALKING))
+        assertEquals(1_400, NavTripClient.estimate(1_000, NavTravelMode.DRIVING).distanceM)
+        assertTrue(NavTripClient.estimate(1_000, NavTravelMode.CYCLING).about)
+    }
+
+    @Test
+    fun percorsoVecchioODaUnAltroPosto() {
+        val car = NavTravelMode.DRIVING
+        val exact = NavTrip(7_822, 2_436, exact = true)
+        val t = NavTrips().with(car, exact, lotto, 0)
+        assertEquals(exact, t.get(car, lotto, 1_000))
+        assertEquals(exact, t.get(car, GeoPoint(lotto.lat + 0.001, lotto.lng), 1_000)) // 110 m
+        assertNull(t.get(car, GeoPoint(40.85, 14.26), 1_000)) // Napoli
+        assertNull(t.get(car, null, 1_000))
+        assertNull(t.get(car, lotto, NavTripClient.TTL_MS))
+        assertNull(t.get(NavTravelMode.WALKING, lotto, 0))
+        // Una stima non copre il percorso vero
+        assertEquals(exact, t.with(car, NavTrip(1, 60, exact = false), lotto, 2_000).get(car, lotto, 3_000))
+        assertNull(t.valid(GeoPoint(40.85, 14.26), 0).get(car, lotto, 0))
     }
 
     @Test
     fun intoppiDannoLaStima() {
         val straight = NavModeRule.distanceM(lotto, duomo)
-        val estimate = NavTrip(straight, NavModeRule.etaMin(straight, NavTravelMode.DRIVING)!! * 60, exact = false)
+        val estimate = NavTrip(NavModeRule.roadM(straight, NavTravelMode.DRIVING), NavModeRule.etaMin(straight, NavTravelMode.DRIVING)!! * 60, exact = false)
         val c = client()
         server.enqueue(MockResponse().setResponseCode(403).setBody("{}"))
         assertEquals(estimate, trip(c))

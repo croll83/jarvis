@@ -40,7 +40,7 @@ fun PhoneLocationCard(resumeTick: Int, withSwitch: Boolean) {
 
     val why = "Nella live Jarvis riceve la posizione del telefono all'avvio, poi dopo 300 m o ogni 5 minuti: " +
         "così sa dove sei anche fuori casa (ristoranti, meteo, \"dove sono?\"). A voce Jarvis nomina al massimo " +
-        "la città o il quartiere; il punto esatto va solo a Hermes, per le richieste che dipendono " +
+        "la città o il quartiere; il punto esatto lo usa solo per le richieste che dipendono " +
         "da dove sei. Nelle domande singole non parte."
     val status = when (permission) {
         PhoneGeo.Permission.PRECISE -> "Permesso: posizione precisa."

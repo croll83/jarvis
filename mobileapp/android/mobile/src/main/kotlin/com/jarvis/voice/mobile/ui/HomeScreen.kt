@@ -74,7 +74,7 @@ private fun HomeScreen(
             ) {
                 HomeBar(nav, historyButton)
                 // Navigazione (solo build "glasses"): casella "Dove andiamo?", preferiti, navigazione in corso
-                GlassesBridgeProvider.bridge.HomeTop(Modifier.fillMaxWidth().padding(horizontal = 20.dp), nav)
+                GlassesBridgeProvider.bridge.HomeTop(Modifier.fillMaxWidth(), nav)
                 Spacer(Modifier.weight(1f))
                 FaceAndState()
                 // Occhiali Meta (solo build "glasses")
@@ -107,7 +107,7 @@ private fun HomeBar(nav: AppNavigator, historyButton: Boolean) {
             IconButton(onClick = { nav.open(AppRoutes.HISTORY) }) {
                 Icon(
                     painterResource(R.drawable.ic_history),
-                    contentDescription = "Conversazione",
+                    contentDescription = "Storico",
                     tint = JarvisColors.textMuted,
                 )
             }

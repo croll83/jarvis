@@ -7,18 +7,28 @@ import android.content.ComponentName
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.location.LocationManager
+import android.os.SystemClock
+import android.view.View
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.Surface
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.hasScrollToNodeAction
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.unit.Density
 import androidx.lifecycle.ViewModelProvider
 import com.jarvis.voice.glasses.GlassesInfo
 import com.jarvis.voice.glasses.GlassesLinkState
@@ -30,6 +40,7 @@ import com.jarvis.voice.mobile.glasses.nav.GeoPoint
 import com.jarvis.voice.mobile.glasses.nav.Nav
 import com.jarvis.voice.mobile.glasses.nav.NavDestination
 import com.jarvis.voice.mobile.glasses.nav.NavEngine
+import com.jarvis.voice.mobile.glasses.nav.NavError
 import com.jarvis.voice.mobile.glasses.nav.NavFavorite
 import com.jarvis.voice.mobile.glasses.nav.NavFavoriteType
 import com.jarvis.voice.mobile.glasses.nav.NavFix
@@ -42,6 +53,7 @@ import com.jarvis.voice.mobile.glasses.nav.NavState
 import com.jarvis.voice.mobile.glasses.nav.NavTarget
 import com.jarvis.voice.mobile.glasses.nav.NavTravelMode
 import com.jarvis.voice.mobile.glasses.nav.NavTrip
+import com.jarvis.voice.mobile.glasses.nav.NavTrips
 import com.jarvis.voice.mobile.glasses.nav.ui.NavPosition
 import com.jarvis.voice.mobile.glasses.nav.ui.NavSearchModel
 import com.jarvis.voice.mobile.glasses.nav.ui.NavUi
@@ -56,6 +68,7 @@ import com.jarvis.voice.mobile.ui.SettingsScreen
 import com.jarvis.voice.mobile.ws.DialogTurn
 import com.jarvis.voice.mobile.ws.JarvisController
 import kotlinx.coroutines.flow.MutableStateFlow
+import org.junit.Assert.assertEquals
 import org.junit.Assume.assumeFalse
 import org.junit.Assume.assumeTrue
 import org.junit.Rule
@@ -83,7 +96,7 @@ import java.time.ZonedDateTime
  * con `-Pscreenshots=/cartella` (vedi mobile/build.gradle.kts).
  *
  * Differenze dal telefono: il volto è [com.jarvis.voice.mobile.ui.JarvisFace] (Rive è nativo), non
- * ci sono barra di stato, tastiera, menu e dialoghi. Posti pubblici di Milano e telefono senza rete:
+ * ci sono barra di stato e tastiera. Posti pubblici di Milano e telefono senza rete:
  * nessuna richiesta a Google.
  */
 @RunWith(ParameterizedRobolectricTestRunner::class)
@@ -127,8 +140,33 @@ class ScreenshotTest(private val size: Size) {
         favorites()
         fillHistory()
         guiding()
+        flow<GlassesSession.Status>(GlassesLink.session, "_status").value = GlassesSession.Status.READY
         screen("03-home-navigazione-in-corso") { ResponsiveHome(wide, nav, false) {} }
     }
+
+    @Test fun homeInterrupted() = cover("17-home-navigazione-interrotta") {
+        engine.resume = NavResumeRecord(NavDestination.Place("p1", "Museo del Novecento"), NavTravelMode.DRIVING, epoch(16, 14, 0));
+        { ResponsiveHome(wide, nav, false) {} }
+    }
+
+    @Test fun homeFailed() = cover("18-home-navigazione-non-partita") {
+        engine.state.value = NavState.Error(NavError.LOCATION_PERMISSION, "Manca la posizione precisa: concedila e riprova.");
+        { ResponsiveHome(wide, nav, false) {} }
+    }
+
+    // ── caratteri grandi ─────────────────────────────────────────────────────
+
+    @Test fun bigHome() = big("19-caratteri-home") { favorites(); { ResponsiveHome(wide, nav, false) {} } }
+
+    @Test fun bigPlace() = big("20-caratteri-scheda") {
+        here()
+        openPlace(NavTravelMode.DRIVING, NavTrip(5_200, 19 * 60, exact = true));
+        { NavUi.Screen(NavUi.PLACE, nav) }
+    }
+
+    @Test fun bigSettings() = big("21-caratteri-impostazioni") { { SettingsScreen(JarvisRuntime.config, nav) } }
+
+    @Test fun bigNavSettings() = big("22-caratteri-navigazione") { favorites(); { NavUi.Screen(NavUi.SETTINGS, nav) } }
 
     // ── storico ──────────────────────────────────────────────────────────────
 
@@ -139,12 +177,18 @@ class ScreenshotTest(private val size: Size) {
         screen("04-storico") { HistoryScreen(nav) }
     }
 
+    @Test fun historyEmpty() = cover("04-storico-vuoto") { { HistoryScreen(nav) } }
+
     // ── cerca e scheda ───────────────────────────────────────────────────────
+
+    private fun recents() {
+        Nav.recents(app).add("Cinema Anteo", "Piazza Venticinque Aprile 8, Milano", "r1", GeoPoint(45.4803, 9.1872))
+        Nav.recents(app).add("Triennale di Milano", "Viale Emilio Alemagna 6, Milano", "r2", GeoPoint(45.4722, 9.1736))
+    }
 
     @Test fun searchEmpty() {
         favorites()
-        Nav.recents(app).add("Cinema Anteo", "Piazza Venticinque Aprile 8, Milano", "r1", GeoPoint(45.4803, 9.1872))
-        Nav.recents(app).add("Triennale di Milano", "Viale Emilio Alemagna 6, Milano", "r2", GeoPoint(45.4722, 9.1736))
+        recents()
         here()
         screen("05-cerca-vuota") { NavUi.Screen(NavUi.SEARCH, nav) }
     }
@@ -155,13 +199,24 @@ class ScreenshotTest(private val size: Size) {
         screen("06-cerca-risultati") { NavUi.Screen(NavUi.SEARCH, nav) }
     }
 
+    @Test fun searchShort() = cover("06-cerca-parola-corta") {
+        favorites()
+        here()
+        model.onText("pal");
+        { NavUi.Screen(NavUi.SEARCH, nav) }
+    }
+
     @Test fun searchOffline() {
+        favorites()
+        recents()
         here()
         search(NavSearchStatus.Offline)
         screen("07-cerca-errore-rete") { NavUi.Screen(NavUi.SEARCH, nav) }
     }
 
     @Test fun searchQuota() {
+        favorites()
+        recents()
         here()
         search(NavSearchStatus.DayLimit(epoch(17, 9, 0)))
         screen("08-cerca-quota-finita") { NavUi.Screen(NavUi.SEARCH, nav) }
@@ -180,6 +235,25 @@ class ScreenshotTest(private val size: Size) {
         search(NavSearchStatus.Results, PLACES)
         openPlace(NavTravelMode.WALKING, NavTrip(4_300, 57 * 60, exact = true))
         screen("10-scheda-posto-a-piedi-senza-occhiali") { NavUi.Screen(NavUi.PLACE, nav) }
+    }
+
+    @Test fun placeNoPermission() = cover("10-scheda-posto-senza-posizione") {
+        shadowOf(app).denyPermissions(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+        model.open(NavTarget.of(PLACES.first()), fromSearch = true);
+        { NavUi.Screen(NavUi.PLACE, nav) }
+    }
+
+    // ── preferiti ────────────────────────────────────────────────────────────
+
+    @Test fun favoriteEditor() = cover("23-preferito-nuovo") {
+        favorites()
+        model.draftFrom(NavTarget.of(PLACES.first()));
+        { NavUi.Screen(NavUi.SETTINGS, nav) }
+    }
+
+    @Test fun navSettingsFirstTime() = cover("12-impostazioni-navigazione-prima-volta") {
+        engine.terms = false;
+        { NavUi.Screen(NavUi.SETTINGS, nav) }
     }
 
     // ── impostazioni ─────────────────────────────────────────────────────────
@@ -223,7 +297,7 @@ class ScreenshotTest(private val size: Size) {
         compose.setContent { JarvisTheme { AppRoot(homeRequests = 0) } }
         settle()
         compose.onNodeWithText("Dove andiamo?").assertExists()
-        compose.onNodeWithContentDescription("Conversazione").performClick()
+        compose.onNodeWithContentDescription("Storico").performClick()
         settle()
         compose.onNodeWithText("Resta finché Jarvis è aperto").assertExists()
         back()
@@ -237,13 +311,37 @@ class ScreenshotTest(private val size: Size) {
         back()
         compose.onNodeWithText("Dove andiamo?").performClick()
         settle()
-        compose.onNodeWithText("Cerca un posto o un indirizzo").assertExists()
+        compose.onNodeWithText("Posto o indirizzo").assertExists()
         back()
         // Un preferito apre la sua scheda; Indietro torna alla home
         compose.onNodeWithText("Palestra").performClick()
         settle()
         compose.onNodeWithText("Avvia").assertExists()
-        compose.onNodeWithText("Nei preferiti").assertExists()
+        compose.onNodeWithText("Salvato").assertExists()
+        back()
+        compose.onNodeWithText("Dove andiamo?").assertExists()
+    }
+
+    /** Fold aperto: toccare un posto in fondo all'elenco apre la scheda accanto e l'elenco non si muove. */
+    @Test fun listStaysPutWhenWide() {
+        assumeTrue(size == Size.INNER)
+        favorites()
+        repeat(10) { i -> Nav.recents(app).add("Posto $i", "Via $i, Milano", "x$i", GeoPoint(45.47 + i / 1000.0, 9.18)) }
+        compose.setContent { JarvisTheme { AppRoot(homeRequests = 0) } }
+        settle()
+        compose.onNodeWithText("Dove andiamo?").performClick()
+        settle()
+        compose.mainClock.autoAdvance = true
+        compose.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Posto 0"))
+        settle()
+        val before = compose.onNodeWithText("Posto 0").fetchSemanticsNode().positionInRoot
+        compose.onNodeWithText("Posto 0").performClick()
+        settle()
+        compose.onNodeWithText("Avvia").assertExists()
+        assertEquals(before, compose.onAllNodesWithText("Posto 0")[0].fetchSemanticsNode().positionInRoot)
+        back()
+        compose.onNodeWithText("Scegli un posto").assertExists()
+        assertEquals(before, compose.onNodeWithText("Posto 0").fetchSemanticsNode().positionInRoot)
         back()
         compose.onNodeWithText("Dove andiamo?").assertExists()
     }
@@ -252,6 +350,25 @@ class ScreenshotTest(private val size: Size) {
 
     private val app: Application get() = RuntimeEnvironment.getApplication()
     private val wide get() = size.w >= 720
+
+    /** Solo a misura di copertina. */
+    private fun cover(name: String, prepare: () -> (@Composable () -> Unit)) {
+        assumeTrue(size == Size.COVER)
+        screen(name, content = prepare())
+    }
+
+    /** Copertina con i caratteri ingranditi da Android, 1,3 e 2 volte. */
+    private fun big(name: String, prepare: () -> (@Composable () -> Unit)) {
+        assumeTrue(size == Size.COVER)
+        val content = prepare()
+        val scale = mutableFloatStateOf(1.3f)
+        screen("$name-1.3x") {
+            CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, scale.floatValue)) { content() }
+        }
+        scale.floatValue = 2f
+        settle()
+        shoot("$name-2x")
+    }
 
     private fun screen(name: String, settings: Boolean = false, act: () -> Unit = {}, content: @Composable () -> Unit) {
         assumeTrue(settings || !size.tall)
@@ -262,13 +379,35 @@ class ScreenshotTest(private val size: Size) {
         settle()
         act()
         settle()
+        shoot(name)
+    }
+
+    private fun shoot(name: String) {
         val out = File(checkNotNull(System.getProperty("jarvis.screenshots"))).apply { mkdirs() }
         // Disegno diretto della finestra: captureToImage aspetta un fotogramma che l'orologio a mano non dà
         val image = compose.runOnUiThread {
             val root = compose.activity.window.decorView
-            Bitmap.createBitmap(root.width, root.height, Bitmap.Config.ARGB_8888).also { root.draw(Canvas(it)) }
+            Bitmap.createBitmap(root.width, root.height, Bitmap.Config.ARGB_8888).also { b ->
+                val canvas = Canvas(b)
+                root.draw(canvas)
+                // Dialoghi e fogli dal basso sono finestre a parte: al centro, sopra la schermata scurita
+                windows().filter { it !== root && it.width > 0 }.forEach { w ->
+                    canvas.drawColor(0x99000000.toInt())
+                    canvas.save()
+                    canvas.translate((root.width - w.width) / 2f, (root.height - w.height) / 2f)
+                    w.draw(canvas)
+                    canvas.restore()
+                }
+            }
         }
         File(out, "$name-${size.label}.png").outputStream().use { image.compress(Bitmap.CompressFormat.PNG, 100, it) }
+    }
+
+    /** Le finestre aperte, l'Activity per prima. */
+    @Suppress("UNCHECKED_CAST")
+    private fun windows(): List<View> {
+        val global = Class.forName("android.view.WindowManagerGlobal")
+        return get(global.getMethod("getInstance").invoke(null)!!, "mViews") as List<View>
     }
 
     /** Un secondo di animazioni, con l'orologio a mano: alcune non finiscono mai. */
@@ -394,7 +533,7 @@ class ScreenshotTest(private val size: Size) {
     private fun openPlace(mode: NavTravelMode, trip: NavTrip) {
         model.open(NavTarget.of(PLACES.first()), fromSearch = true)
         model.selectMode(mode)
-        state<Map<NavTravelMode, NavTrip>>(model, "trips").value = mapOf(mode to trip)
+        state<NavTrips>(model, "trips").value = NavTrips().with(mode, trip, checkNotNull(model.here), SystemClock.elapsedRealtime())
     }
 
     private fun turns(c: JarvisController, list: List<DialogTurn>) { flow<List<DialogTurn>>(c, "_history").value = list }
@@ -409,13 +548,15 @@ class ScreenshotTest(private val size: Size) {
         override val state = MutableStateFlow<NavState>(NavState.Idle)
         override val location = MutableStateFlow<NavFix?>(null)
         override val navId = MutableStateFlow(0L)
+        var terms = true
+        var resume: NavResumeRecord? = null
         override fun hasApiKey() = true
-        override fun termsAccepted() = true
+        override fun termsAccepted() = terms
         override fun showTerms(activity: Activity, onResult: (Boolean) -> Unit) = onResult(true)
         override fun start(destination: NavDestination, travelMode: NavTravelMode) {}
         override fun startSimulated(simulation: NavSimulation) {}
         override fun stop() {}
-        override fun interrupted(): NavResumeRecord? = null
+        override fun interrupted(): NavResumeRecord? = resume
         override fun dismissInterrupted() {}
     }
 

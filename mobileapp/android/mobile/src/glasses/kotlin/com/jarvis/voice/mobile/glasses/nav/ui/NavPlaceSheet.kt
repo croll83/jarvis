@@ -36,6 +36,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -45,13 +46,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.jarvis.voice.mobile.R
@@ -73,7 +77,7 @@ import com.jarvis.voice.mobile.glasses.rememberResumeTick
 import com.jarvis.voice.mobile.ui.AppNavigator
 import com.jarvis.voice.mobile.ui.JarvisColors
 
-/** Scheda del posto (DESIGN-ux-app.md 5.5): mezzi con km e minuti, Avvia, Preferiti, Condividi. */
+/** Scheda del posto (DESIGN-ux-app.md 5.5): mezzi con km e minuti, Avvia, Salva, Condividi. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun NavPlaceSheet(target: NavTarget, nav: AppNavigator, model: NavSearchModel, showBack: Boolean) {
@@ -114,8 +118,10 @@ internal fun NavPlaceSheet(target: NavTarget, nav: AppNavigator, model: NavSearc
 
         Spacer(Modifier.height(12.dp))
         FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            // Caratteri molto grandi: uno per riga, "Condividi" a metà larghezza non ci sta
+            val half = if (LocalDensity.current.fontScale >= BIG_FONT) Modifier.fillMaxWidth() else Modifier.weight(1f)
             OutlinedButton(
-                modifier = Modifier.weight(1f).heightIn(min = 52.dp),
+                modifier = half.heightIn(min = 52.dp),
                 enabled = favorite != null || target.point != null,
                 border = BorderStroke(1.dp, if (favorite != null) JarvisColors.gold else JarvisColors.panelBorder),
                 onClick = { notice = toggleFavorite(model, target, favorite?.id) },
@@ -125,10 +131,13 @@ internal fun NavPlaceSheet(target: NavTarget, nav: AppNavigator, model: NavSearc
                     contentDescription = null, tint = JarvisColors.gold, modifier = Modifier.size(20.dp),
                 )
                 Spacer(Modifier.width(8.dp))
-                Text(if (favorite != null) "Nei preferiti" else "Preferiti")
+                Text(
+                    if (favorite != null) "Salvato" else "Salva",
+                    Modifier.semantics { contentDescription = if (favorite != null) "Salvato, togli dai preferiti" else "Salva nei preferiti" },
+                )
             }
             OutlinedButton(
-                modifier = Modifier.weight(1f).heightIn(min = 52.dp),
+                modifier = half.heightIn(min = 52.dp),
                 enabled = canStart,
                 border = BorderStroke(1.dp, JarvisColors.panelBorder),
                 onClick = { share(ctx, shown) },
@@ -140,8 +149,12 @@ internal fun NavPlaceSheet(target: NavTarget, nav: AppNavigator, model: NavSearc
         }
         TimedNoticeRow(notice) { notice = null }
 
-        Spacer(Modifier.height(12.dp))
-        DevGroup("place") { SimulateHere(shown, model, nav) }
+        // Solo se acceso in Sviluppo nelle impostazioni della navigazione: questa è una schermata di tutti i giorni
+        val tick = rememberResumeTick()
+        if (remember(tick) { NavPrefs(ctx).simulateInPlace }) {
+            Spacer(Modifier.height(12.dp))
+            DevGroup("place") { SimulateHere(shown, model, nav) }
+        }
         Spacer(Modifier.height(24.dp))
     }
     StartFlow(model, nav)
@@ -179,8 +192,8 @@ private fun share(ctx: Context, t: NavTarget) {
 
 @Composable
 private fun ModeCards(target: NavTarget, model: NavSearchModel) {
-    // Caratteri molto grandi: uno sotto l'altro, così niente si taglia
-    if (LocalDensity.current.fontScale >= BIG_FONT) {
+    // Caratteri grandi: uno sotto l'altro, così niente si taglia
+    if (LocalDensity.current.fontScale >= WIDE_CARDS_FONT) {
         Column(Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             NavModeRule.CYCLE.forEach { ModeCard(it, target, model, Modifier.fillMaxWidth(), wide = true) }
         }
@@ -204,9 +217,9 @@ private fun ModeCard(mode: NavTravelMode, target: NavTarget, model: NavSearchMod
         .padding(10.dp)
     val times: @Composable () -> Unit = {
         if (trip != null) {
-            if (!trip.exact) Text("circa", color = JarvisColors.textMuted, fontSize = 13.sp)
-            Text(NavText.duration(trip.durationS), color = JarvisColors.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
-            Text(NavModeRule.formatDistance(trip.distanceM), color = JarvisColors.textMuted, fontSize = 13.sp)
+            val about = trip.about
+            About(NavText.duration(trip.durationS), about, JarvisColors.textPrimary, FontWeight.SemiBold, 15.sp)
+            About(NavModeRule.formatDistance(trip.distanceM), about, JarvisColors.textMuted, null, 13.sp)
         }
     }
     val label: @Composable () -> Unit = {
@@ -226,6 +239,15 @@ private fun ModeCard(mode: NavTravelMode, target: NavTarget, model: NavSearchMod
     }
 }
 
+/** "~21 min": sulla stessa riga dei numeri esatti, così i mezzi si confrontano; TalkBack legge "circa". */
+@Composable
+private fun About(text: String, about: Boolean, color: Color, weight: FontWeight?, size: TextUnit) {
+    Text(
+        if (about) "~$text" else text, color = color, fontWeight = weight, fontSize = size,
+        modifier = if (about) Modifier.semantics { contentDescription = "circa $text" } else Modifier,
+    )
+}
+
 /** Da dove vengono i minuti del mezzo scelto, o cosa manca per averli. */
 @Composable
 private fun TripNote(target: NavTarget, model: NavSearchModel) {
@@ -241,9 +263,13 @@ private fun TripNote(target: NavTarget, model: NavSearchModel) {
                 else -> {}
             }
         }
-        trip.exact -> Note(if (mode == NavTravelMode.DRIVING) "Tempo con il traffico di adesso" else "Tempo e distanza del percorso")
+        trip.loose -> Note("Circa: Google conosce la strada fino a un punto vicino alla destinazione.")
+        trip.exact -> Note(
+            (if (mode == NavTravelMode.DRIVING) "Tempo con il traffico di adesso." else "Tempo e distanza del percorso.") +
+                " Con ~ è una stima: tocca il mezzo per calcolarlo.",
+        )
         mode in model.loadingTrips -> Note("Calcolo il percorso...")
-        else -> Note("Stima, distanza in linea d'aria")
+        else -> Note("Stima: il percorso vero può essere diverso.")
     }
 }
 
@@ -305,12 +331,14 @@ private fun StartFlow(model: NavSearchModel, nav: AppNavigator) {
         val r = model.start ?: return
         // Risposta arrivata a un'Activity già chiusa (piega del telefono): si ripreme Avvia
         if (activity.isDestroyed || activity.isFinishing) return model.clearStart()
+        // Intanto Marco ha aperto un altro posto: quello di prima non parte più
+        if (!r.target.samePlace(model.target)) return model.clearStart()
         when (val n = need(r)) {
             null -> {
                 val d = r.target.destination()
                 model.clearStart()
                 if (d != null) {
-                    engine.start(d, r.mode)
+                    Nav.startFromPhone(ctx, d, r.mode)
                     nav.home()
                 }
             }
@@ -348,6 +376,9 @@ private fun StartFlow(model: NavSearchModel, nav: AppNavigator) {
             advance()
         }
     }
+
+    // Scheda lasciata con un dialogo aperto o i termini in arrivo: non parte più niente. La piega invece continua
+    DisposableEffect(Unit) { onDispose { if (!activity.isChangingConfigurations) model.clearStart() } }
 
     val cancel = { model.clearStart() }
     when (model.startNeed) {
@@ -403,7 +434,7 @@ private fun SimulateHere(target: NavTarget, model: NavSearchModel, nav: AppNavig
     }
     OutlinedButton(onClick = {
         prefs.travelMode = model.mode
-        Nav.engine(ctx).startSimulated(NavSimulation(d, model.mode, origin.point, prefs.simulationSpeed))
+        Nav.simulateFromPhone(ctx, NavSimulation(d, model.mode, origin.point, prefs.simulationSpeed))
         nav.home()
     }) { Text("Simula da ${origin.name} (x${prefs.simulationSpeed.toInt()})") }
 }

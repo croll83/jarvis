@@ -8,7 +8,10 @@ import android.net.Uri
 import android.os.PowerManager
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -43,8 +46,8 @@ import com.jarvis.voice.mobile.core.JarvisRuntime
 import com.jarvis.voice.mobile.glasses.remote.RemoteControl
 import com.jarvis.voice.mobile.glasses.remote.RemoteDevSection
 import com.jarvis.voice.mobile.glasses.remote.RemoteSettingsSection
-import com.jarvis.voice.mobile.glasses.remote.remoteSummary
 import com.jarvis.voice.mobile.glasses.remote.rememberRemoteForm
+import com.jarvis.voice.mobile.glasses.remote.remoteSummary
 import com.jarvis.voice.mobile.ui.ChoiceRow
 import com.jarvis.voice.mobile.ui.CollapsibleGroup
 import com.jarvis.voice.mobile.ui.JarvisColors
@@ -96,7 +99,7 @@ fun GlassesSettingsScreen(resumeTick: Int, onWizard: () -> Unit, onClose: () -> 
 
         CollapsibleGroup(
             "Lente",
-            summary = "Contenuti di Jarvis ${onOff(lensFromJarvis, "accesi", "spenti")}, quando si spegne",
+            summary = "Contenuti ${onOff(lensFromJarvis, "accesi", "spenti")}, spegnimento automatico",
         ) { LensGroup(lensFromJarvis) { lensFromJarvis = it; prefs.lensFromJarvis = it } }
 
         CollapsibleGroup("Telecomando", summary = remoteSummary()) { RemoteSettingsSection(resumeTick, remote) }
@@ -114,6 +117,7 @@ private fun onOff(on: Boolean, yes: String, no: String) = if (on) yes else no
 
 private fun GlassesLink.Mode.label() = if (this == GlassesLink.Mode.LIVE) "Live" else "Parla"
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun StatusGroup(onWizard: () -> Unit) {
     val activity = LocalContext.current as? Activity
@@ -123,10 +127,12 @@ private fun StatusGroup(onWizard: () -> Unit) {
     val lens by GlassesLink.session.status.collectAsState()
     val lensError by GlassesLink.session.error.collectAsState()
     var confirmUnregister by remember { mutableStateOf(false) }
+    var confirmRestart by remember { mutableStateOf(false) }
+    val registered = registration == Registration.REGISTERED
     val g = devices.values.firstOrNull()
     CheckCard(
-        state = if (registration == Registration.REGISTERED) CheckState.OK else CheckState.KO,
-        title = "Registrazione: ${registration.label()}",
+        state = if (registered) CheckState.OK else CheckState.KO,
+        title = if (registered) "Occhiali registrati" else "Registrazione: ${registration.label()}",
         detail = (g?.let {
             "${it.name.ifEmpty { it.model }}: ${it.link.label()}, batteria ${it.batteryPct}%, " +
                 "versione ${it.firmware.ifEmpty { "sconosciuta" }}"
@@ -142,13 +148,29 @@ private fun StatusGroup(onWizard: () -> Unit) {
                 GlassesSession.Status.CLOSED -> "chiusa, si apre a ogni richiesta"
             },
     ) {
-        OutlinedButton(onClick = onWizard) { Text("Configurazione guidata") }
-        TextButton(onClick = { prefs.resetOnboarding(); onWizard() }) { Text("Rifai da capo") }
-        if (registration == Registration.REGISTERED) {
-            TextButton(onClick = { confirmUnregister = true }) { Text("Annulla registrazione", color = JarvisColors.red) }
-        }
+        // A cose fatte la configurazione guidata è già nella schermata di prima
+        if (!registered) OutlinedButton(onClick = onWizard) { Text("Configurazione guidata") }
+    }
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        TextButton(onClick = { confirmRestart = true }) { Text("Rifai la configurazione") }
+        if (registered) TextButton(onClick = { confirmUnregister = true }) { Text("Annulla registrazione", color = JarvisColors.textMuted) }
     }
 
+    if (confirmRestart) {
+        AlertDialog(
+            onDismissRequest = { confirmRestart = false },
+            title = { Text("Rifare la configurazione?") },
+            text = { Text("Si riparte dal primo passo e le conferme date finora si cancellano. La registrazione in Meta AI resta.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmRestart = false
+                    prefs.resetOnboarding()
+                    onWizard()
+                }) { Text("Rifai da capo") }
+            },
+            dismissButton = { TextButton(onClick = { confirmRestart = false }) { Text("Indietro") } },
+        )
+    }
     if (confirmUnregister) {
         AlertDialog(
             onDismissRequest = { confirmUnregister = false },
@@ -373,7 +395,7 @@ private fun ColumnScope.GlassesDevSection(resumeTick: Int) {
     }, modifier = Modifier.heightIn(min = 48.dp)) { Text("Ripristina i valori consigliati") }
     Hint(
         if (restored) "Fatto: HFP acceso. Il device_id resta com'è."
-        else "HFP acceso; il device_id non si tocca. Da fare prima di togliere quest'area dall'app."
+        else "HFP acceso; il device_id non si tocca."
     )
 }
 
@@ -437,7 +459,7 @@ private fun BatteryOptimizationCard(resumeTick: Int) {
     CheckCard(
         state = if (ignoring) CheckState.OK else CheckState.UNKNOWN,
         title = "Ottimizzazione batteria: " + if (ignoring) "Jarvis esclusa" else "Jarvis ottimizzata",
-        detail = "Esclusa, Android non rimanda i comandi degli occhiali, dell'orologio e i contenuti di Hermes quando " +
+        detail = "Esclusa, Android non rimanda i comandi degli occhiali, dell'orologio e quello che Jarvis ti manda quando " +
             "il telefono resta a lungo a riposo. Su Samsung aggiungi Jarvis anche ad \"App mai in sospensione\" " +
             "(Impostazioni, Assistenza dispositivo, Batteria, Limiti di utilizzo in background). Costi: la fotocamera " +
             "pronta consuma circa 1% al minuto della batteria degli occhiali; a riposo Jarvis non consuma.",

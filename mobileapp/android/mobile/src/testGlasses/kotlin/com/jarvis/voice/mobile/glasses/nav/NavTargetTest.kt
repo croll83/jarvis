@@ -76,4 +76,16 @@ class NavTargetTest {
         assertEquals("1 preferito", NavText.favorites(1))
         assertEquals("4 preferiti", NavText.favorites(4))
     }
+
+    @Test
+    fun `lo stesso posto da un'altra parte`() {
+        val p = GeoPoint(45.0, 9.0)
+        val google = NavTarget("Museo", "Via Uno", p, "P1")
+        assertTrue(google.samePlace(NavTarget("Il mio museo", "", p, "P1", favoriteId = "f")))
+        assertFalse(google.samePlace(NavTarget("Museo", "", p, "P2")))
+        assertFalse(google.samePlace(NavTarget("Museo", "", p)))
+        assertTrue(NavTarget("A", point = p).samePlace(NavTarget("B", point = p)))
+        assertFalse(NavTarget("A").samePlace(NavTarget("A")))
+        assertFalse(google.samePlace(null))
+    }
 }

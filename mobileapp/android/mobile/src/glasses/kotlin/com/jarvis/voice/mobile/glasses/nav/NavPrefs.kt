@@ -2,6 +2,7 @@ package com.jarvis.voice.mobile.glasses.nav
 
 import android.content.Context
 import com.jarvis.voice.glasses.LensNavMode
+import com.jarvis.voice.mobile.glasses.DevOptions
 
 /**
  * Preferenze della navigazione. File proprio (`jarvis_nav`), escluso da backup e trasferimento come
@@ -32,7 +33,7 @@ class NavPrefs(context: Context) {
      * del 14/12: l'SDK non apre l'HFP); M7 confronta acceso e spento.
      */
     var bluetoothAudio: Boolean
-        get() = prefs.getBoolean(KEY_BT_AUDIO, true)
+        get() = DevOptions.or(true) { prefs.getBoolean(KEY_BT_AUDIO, true) }
         set(v) = prefs.edit().putBoolean(KEY_BT_AUDIO, v).apply()
 
     /**
@@ -41,7 +42,7 @@ class NavPrefs(context: Context) {
      * risponde al navigatore. L'abbassamento di Gemini invece è sempre acceso.
      */
     var muteMicDuringGuidance: Boolean
-        get() = prefs.getBoolean(KEY_MUTE_MIC, false)
+        get() = DevOptions.or(false) { prefs.getBoolean(KEY_MUTE_MIC, false) }
         set(v) = prefs.edit().putBoolean(KEY_MUTE_MIC, v).apply()
 
     /** "Istruzioni durante le chiamate": spenta = solo vibrazione e lente (DESIGN 1.6). */
@@ -82,7 +83,7 @@ class NavPrefs(context: Context) {
      * (GlassesLinkBoost). API interna del DAT: spegnibile qui se dà problemi.
      */
     var linkBoost: Boolean
-        get() = prefs.getBoolean(KEY_LINK_BOOST, true)
+        get() = DevOptions.or(true) { prefs.getBoolean(KEY_LINK_BOOST, true) }
         set(v) = prefs.edit().putBoolean(KEY_LINK_BOOST, v).apply()
 
     /**
@@ -90,7 +91,7 @@ class NavPrefs(context: Context) {
      * lento. Se FILL non lo allarga sugli occhiali la mappa si vede più piccola: da guardare in P2.
      */
     var reducedFrame: Boolean
-        get() = prefs.getBoolean(KEY_REDUCED_FRAME, true)
+        get() = DevOptions.or(true) { prefs.getBoolean(KEY_REDUCED_FRAME, true) }
         set(v) = prefs.edit().putBoolean(KEY_REDUCED_FRAME, v).apply()
 
     /**
@@ -103,8 +104,8 @@ class NavPrefs(context: Context) {
         set(v) = prefs.edit().putBoolean(KEY_SMALL_BAND, v).apply()
 
     /**
-     * "Mezzo preferito" delle partenze dal telefono: null = automatico (a piedi sotto i 500 m, se no
-     * in auto). A voce resta la regola di [NavModeRule].
+     * "Mezzo preferito" delle partenze dal telefono: null = automatico (a piedi sotto i 500 m,
+     * altrimenti in auto). A voce resta la regola di [NavModeRule].
      */
     var preferredMode: NavTravelMode?
         get() = prefs.getString(KEY_PREFERRED_MODE, null)?.let { v -> NavTravelMode.entries.firstOrNull { it.name == v } }
@@ -126,6 +127,11 @@ class NavPrefs(context: Context) {
     var simulationSpeed: Float
         get() = prefs.getFloat(KEY_SIM_SPEED, 1f)
         set(v) = prefs.edit().putFloat(KEY_SIM_SPEED, v).apply()
+
+    /** "Simula" nella scheda del posto (Sviluppo): spento, perché la scheda è una schermata di tutti i giorni. */
+    var simulateInPlace: Boolean
+        get() = prefs.getBoolean(KEY_SIM_IN_PLACE, false)
+        set(v) = prefs.edit().putBoolean(KEY_SIM_IN_PLACE, v).apply()
 
     /**
      * Navigazione reale in corso ([NavResume]): JSON con la destinazione, per offrire la ripresa
@@ -150,6 +156,7 @@ class NavPrefs(context: Context) {
         private const val KEY_SIM_SPEED = "simulation_speed"
         private const val KEY_PREFERRED_MODE = "preferred_mode"
         private const val KEY_SIM_ORIGIN = "sim_origin_id"
+        private const val KEY_SIM_IN_PLACE = "sim_in_place"
         private const val KEY_RESUME = "resume_session"
         private const val KEY_VIEW_3D = "view_3d"
         private const val KEY_ROAD_GAIN = "road_gain"

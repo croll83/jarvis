@@ -134,6 +134,11 @@ object NavNotification {
         runCatching { (context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager)?.cancel(INTERRUPTED_ID) }
     }
 
+    /** Toglie "Navigazione verso ...: tocca per partire" (è partita un'altra navigazione). */
+    fun cancelNeedsPhone(context: Context) {
+        runCatching { (context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager)?.cancel(NEEDS_PHONE_ID) }
+    }
+
     internal fun handle(context: Context, action: String?) {
         NavLog.i(TAG, "azione della notifica: $action")
         when (action) {

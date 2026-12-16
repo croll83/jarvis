@@ -156,13 +156,56 @@ class NavSearchPolicyTest {
     fun cancellandoNienteRichiesteMaLaCacheVale() {
         val step = type(NavSearchState(), "duomo milano", "duomo milan")
         assertNull(step.action)
-        assertEquals(NavSearchStatus.Waiting, step.state.status)
+        assertEquals(NavSearchStatus.Manual, step.state.status)
         val hit = type(NavSearchState(), "duomo milano", "duomo", cached = { if (it == "duomo") listOf(place("a")) else null })
         assertNull(hit.action)
         assertEquals(NavSearchStatus.Results, hit.state.status)
         val empty = hit.state.onText("", open, none).state
         assertEquals(NavSearchStatus.Empty, empty.status)
         assertTrue(empty.places.isEmpty())
+    }
+
+    @Test
+    fun paroleCorteMostranoLaRigaCerca() {
+        assertEquals(NavSearchStatus.Waiting, type(NavSearchState(), "b").state.status)
+        val bar = type(NavSearchState(), "b", "ba", "bar")
+        assertNull(bar.action)
+        assertEquals(NavSearchStatus.Manual, bar.state.status)
+        assertNotNull(bar.state.onSearchKey(none).action)
+        // I risultati di un altro testo non restano sotto quello nuovo
+        val farmacie = NavSearchState("farmacia", NavSearchStatus.Results, listOf(place("a")), "farmacia", 3)
+        val q8 = farmacie.onText("q8", open, none)
+        assertEquals(NavSearchStatus.Manual, q8.state.status)
+        assertTrue(q8.state.places.isEmpty())
+        // Con una ricerca in arrivo restano, attenuati
+        assertEquals(1, farmacie.onText("farmacie", open, none).state.places.size)
+    }
+
+    @Test
+    fun soloPunteggiaturaNonCerca() {
+        val waiting = type(NavSearchState(), "roma")
+        val junk = waiting.state.onText("?!", open, none)
+        assertNull(junk.action)
+        assertNull(junk.state.onPause((waiting.action as NavSearchState.Action.Wait).seq, open).action)
+        assertNull(NavSearchState("?!", NavSearchStatus.Waiting, seq = 5).onPause(5, open).action)
+        assertNull(junk.state.onSearchKey(none).action)
+    }
+
+    @Test
+    fun postoSceltoPrimaDellaRicerca() {
+        val waiting = type(NavSearchState(), "casa")
+        val left = waiting.state.cancelled()
+        assertEquals(NavSearchStatus.Manual, left.status)
+        assertNull(left.onPause(waiting.state.seq, open).action)
+        assertNotNull(left.onSearchKey(none).action)
+        val done = NavSearchState("casa", NavSearchStatus.Results, listOf(place("a")), "casa", 1)
+        assertEquals(done, done.cancelled())
+    }
+
+    @Test
+    fun quandoGoogleNonRispondeSiVedeTuttoIlResto() {
+        for (s in listOf(NavSearchStatus.Offline, NavSearchStatus.DayLimit(1), NavSearchStatus.MinuteLimit, NavSearchStatus.Unavailable)) assertTrue(s.blocked)
+        for (s in listOf(NavSearchStatus.Manual, NavSearchStatus.NoResults, NavSearchStatus.Results, NavSearchStatus.AutoCapped)) assertFalse(s.blocked)
     }
 
     @Test
@@ -249,8 +292,15 @@ class NavSearchPolicyTest {
         r.add("Senza niente", "", null, null)
         assertEquals("P5", r.items.value.first().placeId)
         assertEquals(r.items.value, NavRecents(s).items.value)
+        val before = r.items.value
         r.clear()
         assertTrue(NavRecents(s).items.value.isEmpty())
+        // Annulla: tornano, sotto a quello aperto intanto e senza doppioni
+        r.add("Posto 3", "Via 3", "P3", milano)
+        r.restore(before)
+        assertEquals("P3", r.items.value.first().placeId)
+        assertEquals(before.map { it.placeId }.toSet(), r.items.value.map { it.placeId }.toSet())
+        r.clear()
         assertNull(s.map[NavRecents.KEY])
         assertTrue(NavRecents.parse("rotto").isEmpty())
     }

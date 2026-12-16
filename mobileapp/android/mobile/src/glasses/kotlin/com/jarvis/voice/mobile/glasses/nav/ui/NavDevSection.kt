@@ -4,7 +4,9 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.os.SystemClock
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -92,7 +94,8 @@ internal fun NavDevSection(hasKey: Boolean) {
     fun refreshVoice() = (Nav.engine(ctx) as? GoogleNavEngine)?.refreshVoice()
 
     TechnicalState(hasKey)
-    Simulation(prefs, speed) { speed = it; prefs.simulationSpeed = it }
+    var inPlace by remember { mutableStateOf(prefs.simulateInPlace) }
+    Simulation(prefs, speed, { speed = it; prefs.simulationSpeed = it }, inPlace, { inPlace = it; prefs.simulateInPlace = it })
 
     DevTitle("Lente e voce")
     SwitchRow("Collegamento veloce", "Chiede al DAT il Bluetooth classico (come la fotocamera) finché la mappa serve.", linkBoost) {
@@ -125,7 +128,7 @@ internal fun NavDevSection(hasKey: Boolean) {
     }) { Text("Esporta log") }
 
     DevTitle("Valori consigliati")
-    Note("Collegamento veloce, fotogramma ridotto e audio Bluetooth accesi, microfono muto spento, velocità x1.")
+    Note("Collegamento veloce, fotogramma ridotto e audio Bluetooth accesi, microfono muto e \"Simula\" nella scheda spenti, velocità x1.")
     OutlinedButton(onClick = {
         linkBoost = true
         prefs.linkBoost = true
@@ -137,6 +140,8 @@ internal fun NavDevSection(hasKey: Boolean) {
         prefs.muteMicDuringGuidance = false
         speed = 1f
         prefs.simulationSpeed = 1f
+        inPlace = false
+        prefs.simulateInPlace = false
         refreshVoice()
     }) { Text("Ripristina i valori consigliati") }
 }
@@ -204,7 +209,7 @@ private fun technicalState(s: NavState, fix: NavFix?, now: Long): String {
 }
 
 @Composable
-private fun Simulation(prefs: NavPrefs, speed: Float, onSpeed: (Float) -> Unit) {
+private fun Simulation(prefs: NavPrefs, speed: Float, onSpeed: (Float) -> Unit, inPlace: Boolean, onInPlace: (Boolean) -> Unit) {
     val ctx = LocalContext.current
     val store = remember { Nav.favorites(ctx) }
     val favorites by store.state.collectAsState()
@@ -212,10 +217,11 @@ private fun Simulation(prefs: NavPrefs, speed: Float, onSpeed: (Float) -> Unit) 
     var mode by remember { mutableStateOf(prefs.travelMode) }
     val origin = simOrigin(favorites.items, originId)
     fun simulate(from: GeoPoint, d: NavDestination, m: NavTravelMode) =
-        Nav.engine(ctx).startSimulated(NavSimulation(d, m, from, speed))
+        Nav.simulateFromPhone(ctx, NavSimulation(d, m, from, speed))
 
     DevTitle("Simulazione")
-    Note("Il simulatore dell'SDK percorre il percorso: lente, voce e arrivo senza muoversi. Per un posto cercato c'è \"Simula\" nella sua scheda.")
+    Note("Il simulatore dell'SDK percorre il percorso: lente, voce e arrivo senza muoversi.")
+    SwitchRow("\"Simula\" nella scheda del posto", "Sotto Avvia, per simulare un posto cercato. Di solito spento.", inPlace, onChange = onInPlace)
     Row {
         SPEEDS.forEach { s ->
             Box(Modifier.weight(1f)) { ChoiceRow("x${s.toInt()}", selected = speed == s) { onSpeed(s) } }
@@ -229,15 +235,17 @@ private fun Simulation(prefs: NavPrefs, speed: Float, onSpeed: (Float) -> Unit) 
             ChoiceRow(f.name, selected = f.id == origin?.id) { originId = f.id; prefs.simOriginId = f.id }
         }
     }
-    if (origin != null) {
-        favorites.items.filter { it.id != origin.id }.forEach { f ->
-            OutlinedButton(onClick = { simulate(origin.point, f.destination(), mode) }) { Text("Simula ${origin.name} verso ${f.name}") }
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (origin != null) {
+            favorites.items.filter { it.id != origin.id }.forEach { f ->
+                OutlinedButton(onClick = { simulate(origin.point, f.destination(), mode) }) { Text("Simula ${origin.name} verso ${f.name}") }
+            }
+            OutlinedButton(onClick = { simulate(origin.point, DUOMO, mode) }) { Text("Simula ${origin.name} verso il Duomo") }
         }
-        OutlinedButton(onClick = { simulate(origin.point, DUOMO, mode) }) { Text("Simula ${origin.name} verso il Duomo") }
-    }
-    PRESETS.forEach { p -> OutlinedButton(onClick = { simulate(p.origin, p.destination, p.mode) }) { Text(p.title) } }
-    if (store.findPlace(null, DUOMO.point) == null) {
-        OutlinedButton(onClick = { store.add(NavFavorite(DUOMO.label, DUOMO.point)) }) { Text("Aggiungi ${DUOMO.label} ai preferiti") }
+        PRESETS.forEach { p -> OutlinedButton(onClick = { simulate(p.origin, p.destination, p.mode) }) { Text(p.title) } }
+        if (store.findPlace(null, DUOMO.point) == null) {
+            OutlinedButton(onClick = { store.add(NavFavorite(DUOMO.label, DUOMO.point)) }) { Text("Aggiungi ${DUOMO.label} ai preferiti") }
+        }
     }
 }
 

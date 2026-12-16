@@ -12,11 +12,15 @@ import com.jarvis.voice.mobile.ui.JarvisColors
  *
  * UN SOLO INTERRUTTORE: [ENABLED] a false nasconde l'area in tutte le schermate. Per eliminarla del
  * tutto: si cancella questo file e il compilatore indica ogni chiamata a [DevGroup] da togliere.
- * Nasconderla non cambia le preferenze salvate: prima di metterlo a false si usa "Ripristina i
- * valori consigliati" in ognuna delle due aree.
+ * Con false le preferenze di prova valgono come consigliate ([or], nei loro getter): un valore
+ * lasciato durante le prove non resta attivo senza una schermata per cambiarlo. Quelle salvate non
+ * si cancellano, e il `device_id` degli occhiali resta com'è.
  */
 object DevOptions {
     const val ENABLED = true
+
+    /** Preferenza di prova: [saved], oppure [recommended] con l'area nascosta. */
+    fun <T> or(recommended: T, enabled: Boolean = ENABLED, saved: () -> T): T = if (enabled) saved() else recommended
 }
 
 /** Gruppo "Sviluppo", in fondo alla schermata e chiuso. Con [DevOptions.ENABLED] a false non disegna niente. */

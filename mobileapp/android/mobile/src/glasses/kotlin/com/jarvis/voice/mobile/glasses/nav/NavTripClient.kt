@@ -14,8 +14,14 @@ import java.util.concurrent.TimeUnit
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
-/** Distanza e tempo di un viaggio. [exact] = percorso vero di Google, altrimenti stima in linea d'aria. */
-data class NavTrip(val distanceM: Int, val durationS: Int, val exact: Boolean)
+/**
+ * Distanza e tempo di un viaggio. [exact] = percorso vero di Google, altrimenti la stima. [loose] = il
+ * percorso finisce a un luogo noto lontano dalla destinazione ([NavTripClient.LOOSE_M]): vale "circa".
+ */
+data class NavTrip(val distanceM: Int, val durationS: Int, val exact: Boolean, val loose: Boolean = false) {
+    /** Numeri da mostrare come "circa". */
+    val about: Boolean get() = !exact || loose
+}
 
 /**
  * Km e minuti su strada senza consumare una destinazione del Navigation SDK (DESIGN-ux-app.md 2):
@@ -86,7 +92,7 @@ class NavTripClient(
                     NavLog.i(TAG, "percorso: HTTP ${resp.code} mezzo=$m ms=${ms()}")
                     return null
                 }
-                val trip = parse(text)
+                val trip = parse(text, dest)
                 NavLog.i(TAG, "percorso: HTTP ${resp.code} mezzo=$m trovato=${trip != null} ms=${ms()}")
                 synchronized(cache) {
                     cache[k] = Cached(trip, now())
@@ -118,9 +124,12 @@ class NavTripClient(
             OkHttpClient.Builder().connectTimeout(5, TimeUnit.SECONDS).callTimeout(8, TimeUnit.SECONDS).build()
         }
 
-        /** Stima della 0.8.0: linea d'aria e minuti "circa". */
+        /** Oltre questi metri fra la destinazione e la fine del percorso, i numeri sono "circa". */
+        const val LOOSE_M = 200
+
+        /** Stima dalla linea d'aria: km e minuti con lo stesso fattore di strada, così si confrontano. */
         fun estimate(straightM: Int, mode: NavTravelMode): NavTrip =
-            NavTrip(straightM, (NavModeRule.etaMin(straightM, mode) ?: 1) * 60, exact = false)
+            NavTrip(NavModeRule.roadM(straightM, mode), (NavModeRule.etaMin(straightM, mode) ?: 1) * 60, exact = false)
 
         /** Raggio della ricerca intorno all'arrivo: 5% della linea d'aria, fra 150 e 1.000 m. */
         fun radiusM(straightM: Int): Double = (straightM * 0.05).coerceIn(150.0, 1_000.0)
@@ -136,16 +145,25 @@ class NavTripClient(
             })
         }
 
-        /** Metri e secondi della prima tratta; null se manca qualcosa (`{}` compreso). */
-        fun parse(json: String): NavTrip? = runCatching {
-            val legs: JSONArray = JSONObject(json).optJSONArray("routingSummaries")?.optJSONObject(0)?.optJSONArray("legs") ?: return null
+        /** Metri e secondi della prima tratta verso [dest]; null se manca qualcosa (`{}` compreso). */
+        fun parse(json: String, dest: GeoPoint): NavTrip? = runCatching {
+            val root = JSONObject(json)
+            val legs: JSONArray = root.optJSONArray("routingSummaries")?.optJSONObject(0)?.optJSONArray("legs") ?: return null
             val leg = legs.optJSONObject(0) ?: return null
             val meters = leg.optDouble("distanceMeters", Double.NaN)
             // "2436s", ma anche con i decimali: "2436.102s"
             val seconds = leg.optString("duration").removeSuffix("s").toDoubleOrNull() ?: return null
             if (!meters.isFinite() || meters < 0 || !seconds.isFinite() || seconds < 0) null
-            else NavTrip(meters.roundToInt(), seconds.roundToInt(), exact = true)
+            else NavTrip(meters.roundToInt(), seconds.roundToInt(), exact = true, loose = farFrom(root, dest))
         }.getOrNull()
+
+        /** Il luogo a cui arriva il percorso è lontano da [dest] (o Google non dice dov'è). */
+        private fun farFrom(root: JSONObject, dest: GeoPoint): Boolean {
+            val l = root.optJSONArray("places")?.optJSONObject(0)?.optJSONObject("location") ?: return true
+            val lat = l.optDouble("latitude", Double.NaN)
+            val lng = l.optDouble("longitude", Double.NaN)
+            return !lat.isFinite() || !lng.isFinite() || NavModeRule.distanceM(dest, GeoPoint(lat, lng)) > LOOSE_M
+        }
 
         private fun latLng(p: GeoPoint) = JSONObject().put("latitude", p.lat).put("longitude", p.lng)
 

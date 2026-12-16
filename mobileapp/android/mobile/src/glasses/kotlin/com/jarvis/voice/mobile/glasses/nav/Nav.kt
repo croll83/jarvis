@@ -2,6 +2,7 @@ package com.jarvis.voice.mobile.glasses.nav
 
 import android.app.Application
 import android.content.Context
+import com.jarvis.voice.mobile.glasses.NavNotification
 
 /**
  * Istanze uniche della navigazione, per processo. INTERFACCIA FISSATA: chi usa la navigazione
@@ -67,6 +68,34 @@ object Nav {
     /** Distanza e tempo su strada, con la sua cache. */
     fun trips(context: Context): NavTripClient =
         trips ?: synchronized(this) { trips ?: NavTripClient(app(context)).also { trips = it } }
+
+    // ── partenze dal telefono ─────────────────────────────────────────────
+
+    /**
+     * Ogni partenza chiesta toccando il telefono (Avvia, Riprendi, notifica "tocca per partire").
+     * Prima toglie le partenze rimaste in sospeso: senza, un pinch sulla conferma a voce ancora sulla
+     * lente, o la notifica di prima, cambierebbero destinazione senza chiedere. Thread principale.
+     */
+    fun startFromPhone(context: Context, destination: NavDestination, mode: NavTravelMode) {
+        NavVoiceFlow.peek()?.onPhoneStart()
+        dropPendingNotices(context)
+        engine(context).start(destination, mode)
+    }
+
+    /** Come [startFromPhone], col simulatore (Sviluppo). */
+    fun simulateFromPhone(context: Context, simulation: NavSimulation) {
+        NavVoiceFlow.peek()?.onPhoneStart()
+        NavStartActivity.forget()
+        NavNotification.cancelNeedsPhone(context)
+        engine(context).startSimulated(simulation)
+    }
+
+    /** Parte una navigazione nuova: le notifiche per farne partire un'altra non valgono più. */
+    fun dropPendingNotices(context: Context) {
+        NavStartActivity.forget()
+        NavNotification.cancelNeedsPhone(context)
+        NavNotification.cancelInterrupted(context)
+    }
 
     private fun app(context: Context): Application = context.applicationContext as Application
 }
