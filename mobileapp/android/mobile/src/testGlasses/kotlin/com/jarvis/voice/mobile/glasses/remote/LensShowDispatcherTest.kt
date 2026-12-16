@@ -141,7 +141,7 @@ class LensShowDispatcherTest {
         override fun enabled() = navEnabled
         override fun readiness(): String? = null
         override fun fix(waitMs: Long) = NavHere(GeoPoint(45.4642, 9.19), 15f, 3)
-        override fun matchFavorite(query: String): NavFavorite? = null
+        override fun matchFavorites(query: String): List<NavFavorite> = emptyList()
         override fun search(query: String, near: GeoPoint, nearby: Boolean, openNow: Boolean, timeoutMs: Long): NavSearchResult {
             searches += query
             return NavSearchResult.Found(places)

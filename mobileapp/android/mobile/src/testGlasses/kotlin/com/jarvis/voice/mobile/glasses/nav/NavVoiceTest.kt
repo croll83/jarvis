@@ -29,7 +29,7 @@ class NavVoiceTest {
         var enabled = true
         var ready: String? = null
         var fix: NavHere? = NavHere(here, 18f, 4)
-        var favorite: NavFavorite? = null
+        var favorites = emptyList<NavFavorite>()
         var result: NavSearchResult = NavSearchResult.Found(emptyList())
         val searches = mutableListOf<String>()
         var state: NavState = NavState.Idle
@@ -54,7 +54,7 @@ class NavVoiceTest {
         override fun enabled() = enabled
         override fun readiness() = ready
         override fun fix(waitMs: Long) = fix
-        override fun matchFavorite(query: String) = favorite?.takeIf { NavDestinations.matchFavorite(listOf(it), query) != null }
+        override fun matchFavorites(query: String) = NavDestinations.matchFavorites(favorites, query)
         override fun search(query: String, near: GeoPoint, nearby: Boolean, openNow: Boolean, timeoutMs: Long): NavSearchResult {
             searches += "$query|$nearby|$openNow|$timeoutMs"
             return result
@@ -185,7 +185,7 @@ class NavVoiceTest {
         assertEquals("list", search("Duomo", """{"query":"Duomo"}""").result!!.getString("stage"))
 
         // preferito: niente Places, niente place_id né coordinate
-        env.favorite = NavFavorite("Casa", north(450))
+        env.favorites = listOf(NavFavorite("Casa", north(450)))
         val before = env.searches.size
         r = search("casa", """{"query":"casa"}""").result!!
         assertEquals(before, env.searches.size)
@@ -547,7 +547,7 @@ class NavVoiceTest {
     }
 
     @Test fun nessunaCoordinataNeiJsonNeiToStringNeiLog() {
-        env.favorite = NavFavorite("Casa", north(450))
+        env.favorites = listOf(NavFavorite("Casa", north(450)))
         env.result = NavSearchResult.Found(farmacie)
         val outs = listOf(
             search(), tool("nav_choose", """{"n":2}"""), tool("nav_choose", """{"mode":"walking"}"""),
@@ -559,6 +559,80 @@ class NavVoiceTest {
         // nei log niente query, nomi, indirizzi, place id
         val logs = env.logs.joinToString("\n")
         for (s in listOf("farmacia", "Farmacia", "Via Roma", "ChIJ", "casa", "Casa")) assertFalse("$s nel log: $logs", logs.contains(s))
+    }
+
+    // ── preferiti prima di Google (0.9.0) ────────────────────────────────────
+
+    private val casaAlbani = NavFavorite("Casa Albani", north(5_000), type = NavFavoriteType.HOME, placeId = "ChIJcasa")
+    private val casaMare = NavFavorite("Casa al mare", north(90_000), type = NavFavoriteType.HOME)
+    private val sede = NavFavorite("Via Torino", north(3_000), type = NavFavoriteType.WORK)
+
+    private fun ask(q: String, mode: String? = null): JSONObject {
+        val out = tool("nav_search", JSONObject().put("query", q).apply { mode?.let { put("mode", it) } }.toString())
+        assertTrue("$q: ${out.error}", out.ok)
+        return out.result!!
+    }
+
+    @Test fun unPreferitoSolo_confermaSubitoESenzaGoogle() {
+        env.favorites = listOf(casaAlbani, sede)
+        for ((q, name) in listOf(
+            "casa" to "Casa Albani", "a casa" to "Casa Albani", "Casa mia" to "Casa Albani", "casa degli ALBÀNI" to "Casa Albani",
+            "lavoro" to "Via Torino", "in ufficio" to "Via Torino", "via Torino" to "Via Torino",
+        )) {
+            val r = ask(q)
+            assertEquals(q, "confirm", r.getString("stage"))
+            val v = r.getJSONArray("results").getJSONObject(0)
+            assertEquals(q, name, v.getString("name"))
+            assertTrue(v.getBoolean("favorite"))
+            // né l'indirizzo né l'id di Google escono dal telefono
+            assertEquals("", v.getString("address"))
+            assertFalse(v.has("place_id"))
+        }
+        assertTrue(env.searches.isEmpty())
+        assertTrue(env.logs.any { it.startsWith("ricerca: op=search risultati=1 fase=confirm") && it.contains("preferiti=1") })
+        // si parte verso il posto salvato, con l'ingresso scelto da Google
+        ask("casa")
+        assertEquals("started", tool("nav_start").result!!.getString("stage"))
+        assertEquals(NavDestination.Place("ChIJcasa", "Casa Albani"), env.starts.single().first)
+    }
+
+    @Test fun piuPreferiti_listaESenzaGoogle() {
+        env.favorites = listOf(sede, casaAlbani, casaMare)
+        val r = ask("a casa")
+        assertEquals("list", r.getString("stage"))
+        val res = r.getJSONArray("results")
+        assertEquals(listOf("Casa Albani", "Casa al mare"), (0 until res.length()).map { res.getJSONObject(it).getString("name") })
+        for (i in 0 until res.length()) assertTrue(res.getJSONObject(i).getBoolean("favorite"))
+        assertTrue(env.searches.isEmpty())
+        assertEquals(LensCard.Kind.LIST, env.card!!.kind)
+        tool("nav_start", """{"n":2}""")
+        assertEquals("Casa al mare", env.starts.single().first.label)
+    }
+
+    @Test fun preferito_ilMezzoDettoVale() {
+        env.favorites = listOf(casaAlbani)
+        for (mode in listOf("cycling", "walking", "driving")) {
+            val r = ask("a casa", mode)
+            assertEquals("confirm", r.getString("stage"))
+            assertEquals(mode, r.getString("mode"))
+            assertEquals("spoken", r.getString("mode_why"))
+        }
+        // senza mezzo la regola dei 500 m
+        assertEquals("far", ask("casa").getString("mode_why"))
+        assertTrue(env.searches.isEmpty())
+    }
+
+    @Test fun nessunPreferito_restaGoogle() {
+        env.favorites = listOf(NavFavorite("Casa", north(5_000), type = NavFavoriteType.HOME))
+        env.result = NavSearchResult.Found(listOf(place(1, "Casa della Pizza Navigli", 900), place(2, "Pizzeria Casa", 1_200)))
+        // il nome contenuto in un altro non basta, e la domanda a Google resta quella detta
+        val r = ask("casa della pizza")
+        assertEquals("list", r.getString("stage"))
+        assertFalse(r.getJSONArray("results").getJSONObject(0).has("favorite"))
+        assertTrue(env.searches.single().startsWith("casa della pizza|"))
+        // senza un preferito Lavoro anche "lavoro" va a Google
+        ask("lavoro")
+        assertEquals(2, env.searches.size)
     }
 
     // ── partenze dal telefono (0.9.0) ────────────────────────────────────────
@@ -732,7 +806,7 @@ class NavVoiceTest {
 
     @Test fun preferitoInCalcolo_stessoPostoPerCoordinate() {
         env.onStart = { d, m -> env.id++; env.state = NavState.Routing(d.label, m) }
-        env.favorite = NavFavorite("Casa", north(5_000))
+        env.favorites = listOf(NavFavorite("Casa", north(5_000)))
         search("casa", """{"query":"casa"}""")
         assertTrue(nv.onSelect(HubClient.VIA_NEURAL_BAND))
         // "casa" di nuovo, e poi il suo indirizzo dettato (risultato di Google nello stesso punto)
