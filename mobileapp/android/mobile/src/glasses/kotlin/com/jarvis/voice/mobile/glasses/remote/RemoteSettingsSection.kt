@@ -6,21 +6,23 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.RadioButton
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -30,6 +32,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -40,108 +43,195 @@ import com.jarvis.voice.mobile.glasses.CheckState
 import com.jarvis.voice.mobile.glasses.GlassesChecks
 import com.jarvis.voice.mobile.glasses.GlassesLink
 import com.jarvis.voice.mobile.glasses.GlassesPrefs
+import com.jarvis.voice.mobile.glasses.GroupLabel
 import com.jarvis.voice.mobile.glasses.Hint
-import com.jarvis.voice.mobile.glasses.SectionTitle
+import com.jarvis.voice.mobile.ui.ChoiceRow
 import com.jarvis.voice.mobile.ui.JarvisColors
+import com.jarvis.voice.mobile.ui.SwitchRow
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import java.text.DateFormat
 import java.util.Date
 
 /**
- * Sezione "Telecomando occhiali" delle impostazioni (TELECOMANDO.md, sezione 11): Firebase e
- * registrazione, servizio glasses-remote, permessi che servono al risveglio ("Mostra sopra altre
- * app", notifiche, microfono, App mai in sospensione), interruttore, token e indirizzo, finestra
- * calda, abbinamento, prova, occhiali abbinati con revoca.
+ * Quello che si sta scrivendo e la richiesta in corso verso il servizio. Vive quanto la schermata, non
+ * quanto il gruppo "Telecomando", che si può chiudere a metà.
+ */
+@Stable
+class RemoteForm internal constructor(private val scope: CoroutineScope) {
+    var token by mutableStateOf(GlassesLink.prefs.remoteToken)
+    var url by mutableStateOf(GlassesLink.prefs.remoteUrl)
+    var note by mutableStateOf<Note?>(null)
+    var busy by mutableStateOf(false)
+        private set
+
+    /** Accanto a quale comando va mostrato l'esito. */
+    enum class Place { SWITCH, PAIRING, SERVICE }
+
+    class Note(val place: Place, val text: String)
+
+    /** Una richiesta alla volta; il testo che torna si mostra accanto al comando che l'ha chiesta. */
+    fun run(place: Place, block: suspend () -> String?) {
+        if (busy) return
+        busy = true
+        scope.launch {
+            note = try { block()?.let { Note(place, it) } } finally { busy = false }
+        }
+    }
+}
+
+/**
+ * Stato del telecomando per la schermata. Alla prima apertura (e a ogni ritorno nell'app) rilegge la
+ * lista degli occhiali e la richiesta di abbinamento in sospeso, anche a gruppo chiuso: il riassunto
+ * la segnala.
  */
 @Composable
-fun RemoteSettingsSection(resumeTick: Int) {
+fun rememberRemoteForm(resumeTick: Int): RemoteForm {
     val ctx = LocalContext.current
-    val prefs = GlassesLink.prefs
     val scope = rememberCoroutineScope()
-    RemoteControl.init(ctx)
+    val form = remember { RemoteControl.init(ctx); RemoteForm(scope) }
     val enabled by RemoteControl.enabled.collectAsState()
-    val contact by RemoteControl.contact.collectAsState()
-    val fidSentAt by RemoteControl.fidSentAt.collectAsState()
-    val pending by RemoteControl.pairRequest.collectAsState()
-    val devices by RemoteControl.devices.collectAsState()
-    var token by remember { mutableStateOf(prefs.remoteToken) }
-    var url by remember { mutableStateOf(prefs.remoteUrl) }
-    var warm by remember { mutableStateOf(prefs.remoteWarmMin) }
-    var note by remember { mutableStateOf<String?>(null) }
-    var busy by remember { mutableStateOf(false) }
-    var confirmRevoke by remember { mutableStateOf<PairedDevice?>(null) }
-    val overlay = remember(resumeTick) { Settings.canDrawOverlays(ctx) }
-    val notifications = remember(resumeTick) { notificationsOk(ctx) && RemoteControl.commandNotificationsOk(ctx) }
-    val mic = remember(resumeTick) { GlassesChecks.granted(ctx, Manifest.permission.RECORD_AUDIO) }
-    val firebase = FirebaseInit.status
-
-    // Alla prima apertura (e a ogni ritorno nell'app): lista degli occhiali e richiesta in sospeso
     LaunchedEffect(resumeTick, enabled) {
-        if (prefs.remoteToken.isNotBlank()) {
+        if (GlassesLink.prefs.remoteToken.isNotBlank()) {
             RemoteControl.refreshDevices()
             RemoteControl.fetchPairRequest()
         }
     }
+    return form
+}
 
-    fun run(block: suspend () -> String?) {
-        if (busy) return
-        busy = true
-        scope.launch {
-            note = try { block() } finally { busy = false }
-        }
+/** Riassunto del gruppo chiuso. */
+@Composable
+fun remoteSummary(): String {
+    val enabled by RemoteControl.enabled.collectAsState()
+    val pending by RemoteControl.pairRequest.collectAsState()
+    return when {
+        pending != null -> "C'è una richiesta di abbinamento"
+        enabled -> "Attivo"
+        else -> "Spento"
     }
+}
 
-    SectionTitle("Telecomando occhiali")
+/**
+ * Gruppo "Telecomando" delle impostazioni (TELECOMANDO.md, sezione 11): interruttore, permessi che
+ * servono al risveglio ("Mostra sopra altre app", notifiche, microfono, App mai in sospensione),
+ * collegamento al servizio glasses-remote, finestra calda, abbinamento, occhiali abbinati con
+ * revoca. Firebase sta in [RemoteDevSection].
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun RemoteSettingsSection(resumeTick: Int, form: RemoteForm) {
+    val ctx = LocalContext.current
+    val prefs = GlassesLink.prefs
+    val enabled by RemoteControl.enabled.collectAsState()
+    val contact by RemoteControl.contact.collectAsState()
+    val pending by RemoteControl.pairRequest.collectAsState()
+    val devices by RemoteControl.devices.collectAsState()
+    var warm by remember { mutableStateOf(prefs.remoteWarmMin) }
+    var confirmRevoke by remember { mutableStateOf<PairedDevice?>(null) }
+    val overlay = remember(resumeTick) { Settings.canDrawOverlays(ctx) }
+    val notifications = remember(resumeTick) { notificationsOk(ctx) && RemoteControl.commandNotificationsOk(ctx) }
+    val mic = remember(resumeTick) { GlassesChecks.granted(ctx, Manifest.permission.RECORD_AUDIO) }
+    val big = Modifier.heightIn(min = 48.dp)
+
     Hint(
-        "L'icona Jarvis nella griglia delle app degli occhiali (Web App) avvia un turno o una live anche con il " +
-            "telefono bloccato in tasca. Il servizio glasses-remote sveglia il telefono con Firebase (FCM): nessuna " +
-            "connessione sempre aperta, nessun servizio sempre acceso. Se Jarvis non è già attivo, il telefono accende " +
-            "lo schermo per un attimo (finestra nera) per poter usare il microfono."
+        "L'icona Jarvis fra le app degli occhiali avvia una domanda o una live anche con il telefono bloccato in " +
+            "tasca. Se Jarvis non è già attivo, il telefono accende lo schermo per un attimo (finestra nera) per poter " +
+            "usare il microfono."
     )
-
-    CheckCard(
-        state = when (firebase) {
-            FirebaseInit.Status.READY -> if (fidSentAt > 0) CheckState.OK else CheckState.INFO
-            else -> CheckState.KO
-        },
-        title = "Firebase: " + when (firebase) {
-            FirebaseInit.Status.READY -> "attivo"
-            FirebaseInit.Status.NOT_CONFIGURED -> "non configurato in questa build"
-            FirebaseInit.Status.FAILED -> "errore"
-        },
-        detail = when (firebase) {
-            FirebaseInit.Status.NOT_CONFIGURED ->
-                "Il telecomando non può funzionare: l'APK è stato compilato senza i valori del progetto Firebase " +
-                    "(${FirebaseInit.detail}). Vedi GLASSES.md, \"Firebase\"."
-            FirebaseInit.Status.FAILED -> "Inizializzazione fallita: ${FirebaseInit.detail}"
-            FirebaseInit.Status.READY -> when {
-                fidSentAt > 0 -> "Registrazione di questo telefono inviata al servizio il ${date(fidSentAt)}."
-                prefs.remoteFid.isNotEmpty() -> "Registrazione FCM pronta, non ancora inviata al servizio."
-                enabled -> "Registrazione FCM in corso..."
-                else -> "Accendi \"Telecomando attivo\" per registrare il telefono."
+    if (!FirebaseInit.ready) {
+        CheckCard(
+            state = CheckState.KO,
+            title = "Telecomando non disponibile",
+            detail = "Questa versione dell'app non può ricevere i comandi dagli occhiali: serve quella pubblicata.",
+        )
+    }
+    SwitchRow(
+        title = "Telecomando attivo",
+        subtitle = "Spento: i comandi dagli occhiali non svegliano il telefono. Abbinare e revocare si può lo stesso.",
+        checked = enabled,
+        enabled = !form.busy,
+        onChange = { on ->
+            form.run(RemoteForm.Place.SWITCH) {
+                val ok = RemoteControl.setEnabled(on)
+                when {
+                    prefs.remoteToken.isBlank() -> "Salvato. Manca il codice del telefono: il servizio non lo sa ancora."
+                    ok -> if (on) "Telecomando attivo." else "Telecomando spento."
+                    else -> "Salvato sul telefono, ma il servizio non ha risposto: riprova con Tailscale acceso."
+                }
             }
         },
     )
+    Outcome(form, RemoteForm.Place.SWITCH)
 
-    CheckCard(
-        state = when {
-            prefs.remoteToken.isBlank() -> CheckState.KO
-            contact == null -> CheckState.UNKNOWN
-            contact?.ok == true -> CheckState.OK
-            else -> CheckState.KO
+    pending?.let { req ->
+        CheckCard(
+            state = CheckState.INFO,
+            title = "Richiesta di abbinamento da ${req.ip.ifEmpty { "?" }}",
+            detail = "Apri e scrivi il codice che vedi sulla lente. Nessun codice sulla lente: nega.",
+        ) {
+            OutlinedButton(onClick = {
+                ctx.startActivity(Intent(ctx, PairApproveActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            }) { Text("Controlla e approva") }
+        }
+    }
+
+    GroupLabel("Occhiali abbinati")
+    val list = devices
+    when {
+        list == null -> Hint(
+            if (prefs.remoteToken.isBlank()) "La lista arriva dopo aver scritto il codice del telefono, qui sotto."
+            else "Lista non ancora ricevuta dal servizio."
+        )
+        list.isEmpty() -> Hint("Nessuno.")
+        else -> list.forEach { d ->
+            Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(d.name.ifEmpty { d.deviceId.take(8) }, color = JarvisColors.textPrimary, fontSize = 15.sp)
+                    Text(
+                        "Abbinati ${date(d.created)}, ultimo uso ${date(d.lastUsed)}",
+                        color = JarvisColors.textMuted, fontSize = 13.sp,
+                    )
+                }
+                TextButton(onClick = { confirmRevoke = d }, modifier = big) { Text("Revoca", color = JarvisColors.red) }
+            }
+        }
+    }
+    OutlinedButton(
+        enabled = !form.busy && prefs.remoteToken.isNotBlank(),
+        modifier = big,
+        onClick = {
+            form.run(RemoteForm.Place.PAIRING) {
+                if (RemoteControl.openPairWindow()) {
+                    "Abbinamento aperto per 5 minuti: apri Jarvis sugli occhiali e premi \"Abbina\". " +
+                        "Poi tocca la notifica e scrivi il codice che vedi sulla lente."
+                } else {
+                    "Servizio non raggiungibile: abbinamento non aperto."
+                }
+            }
         },
-        title = "Servizio glasses-remote: " + when {
-            prefs.remoteToken.isBlank() -> "manca il token"
-            contact == null -> "non ancora contattato"
-            contact?.ok == true -> "raggiungibile"
-            else -> "non raggiungibile"
-        },
-        detail = contact?.let { c ->
-            "Ultimo contatto ${date(c.at)}" + if (c.ok) "." else ": ${c.why}. Tailscale acceso sul telefono?"
-        } ?: "Indirizzo ${prefs.remoteUrl}, solo dentro Tailscale.",
+    ) { Text("Abbina telecomando") }
+    Outcome(form, RemoteForm.Place.PAIRING)
+
+    GroupLabel("Quanto resta pronto")
+    Hint(
+        "Dopo un comando dagli occhiali, o dopo che hai chiuso l'app, Jarvis resta pronto per questo tempo: il " +
+            "comando dopo parte subito, senza riaccendere lo schermo. Intanto la notifica di Jarvis è visibile, poi " +
+            "sparisce da sola."
     )
+    for (m in GlassesPrefs.WARM_CHOICES_MIN) {
+        ChoiceRow(
+            title = when (m) {
+                0 -> "Si chiude subito dopo la risposta"
+                1 -> "1 minuto"
+                else -> "$m minuti"
+            } + if (m == GlassesPrefs.DEFAULT_WARM_MIN) " (consigliato)" else "",
+            selected = warm == m,
+            onSelect = { warm = m; prefs.remoteWarmMin = m },
+        )
+    }
 
-    SectionTitle("Permessi per il risveglio", color = JarvisColors.textPrimary)
+    GroupLabel("Permessi per il risveglio")
     CheckCard(
         state = if (overlay) CheckState.OK else CheckState.KO,
         title = "Mostra sopra altre app",
@@ -196,142 +286,70 @@ fun RemoteSettingsSection(resumeTick: Int) {
         TextButton(onClick = { GlassesChecks.openAppSettings(ctx) }) { Text("Impostazioni app") }
     }
 
-    SectionTitle("Collegamento", color = JarvisColors.textPrimary)
-    Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f)) {
-            Text("Telecomando attivo", color = JarvisColors.textPrimary, fontSize = 14.sp)
-            Text(
-                "Spento: il servizio rifiuta i comandi senza svegliare il telefono (abbinamento e revoca funzionano lo stesso).",
-                color = JarvisColors.textMuted, fontSize = 12.sp,
-            )
-        }
-        Switch(
-            checked = enabled,
-            enabled = !busy,
-            onCheckedChange = { on ->
-                run {
-                    val ok = RemoteControl.setEnabled(on)
-                    when {
-                        prefs.remoteToken.isBlank() -> "Salvato. Manca il token: il servizio non lo sa ancora."
-                        ok -> if (on) "Telecomando attivo." else "Telecomando spento."
-                        else -> "Salvato sul telefono, ma il servizio non ha risposto: riprova con Tailscale acceso."
-                    }
-                }
-            },
-            modifier = Modifier.padding(start = 12.dp),
-        )
-    }
-
+    GroupLabel("Collegamento al servizio")
+    CheckCard(
+        state = when {
+            prefs.remoteToken.isBlank() -> CheckState.KO
+            contact == null -> CheckState.UNKNOWN
+            contact?.ok == true -> CheckState.OK
+            else -> CheckState.KO
+        },
+        title = "Servizio del telecomando: " + when {
+            prefs.remoteToken.isBlank() -> "manca il codice"
+            contact == null -> "non ancora contattato"
+            contact?.ok == true -> "raggiungibile"
+            else -> "non raggiungibile"
+        },
+        detail = contact?.let { c ->
+            "Ultimo contatto ${date(c.at)}" + if (c.ok) "." else ": ${c.why}. Tailscale acceso sul telefono?"
+        } ?: "Indirizzo ${prefs.remoteUrl}, solo dentro Tailscale.",
+    )
     OutlinedTextField(
-        value = token,
-        onValueChange = { token = it.trim(); note = null },
-        label = { Text("Token del telefono (PHONE_TOKEN)") },
+        value = form.token,
+        onValueChange = { form.token = it.trim(); form.note = null },
+        label = { Text("Codice del telefono") },
         singleLine = true,
         visualTransformation = PasswordVisualTransformation(),
-        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Next),
         modifier = Modifier.fillMaxWidth(),
     )
     OutlinedTextField(
-        value = url,
-        onValueChange = { url = it.trim(); note = null },
+        value = form.url,
+        onValueChange = { form.url = it.trim(); form.note = null },
         label = { Text("Indirizzo del servizio") },
         singleLine = true,
+        keyboardOptions = KeyboardOptions(
+            autoCorrectEnabled = false, keyboardType = KeyboardType.Uri, imeAction = ImeAction.Done,
+        ),
         modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
     )
-    Row(Modifier.padding(top = 6.dp)) {
-        OutlinedButton(enabled = !busy, onClick = {
-            if (!url.startsWith("http://") && !url.startsWith("https://")) {
-                note = "L'indirizzo deve iniziare con http:// (per esempio ${GlassesPrefs.DEFAULT_REMOTE_URL})."
+    FlowRow(Modifier.padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedButton(enabled = !form.busy, modifier = big, onClick = {
+            if (!form.url.startsWith("http://") && !form.url.startsWith("https://")) {
+                form.note = RemoteForm.Note(
+                    RemoteForm.Place.SERVICE,
+                    "L'indirizzo deve iniziare con http:// (per esempio ${GlassesPrefs.DEFAULT_REMOTE_URL}).",
+                )
                 return@OutlinedButton
             }
-            run {
-                val ok = RemoteControl.saveEndpoint(token, url)
-                url = prefs.remoteUrl
+            form.run(RemoteForm.Place.SERVICE) {
+                val ok = RemoteControl.saveEndpoint(form.token, form.url)
+                form.url = prefs.remoteUrl
                 when {
-                    token.isBlank() -> "Salvato: senza token il telecomando non funziona."
+                    form.token.isBlank() -> "Salvato: senza codice il telecomando non funziona."
                     ok -> "Salvato, il servizio ha risposto."
-                    else -> "Salvato, ma il servizio non ha risposto: controlla token, indirizzo e Tailscale."
+                    else -> "Salvato, ma il servizio non ha risposto: controlla codice, indirizzo e Tailscale."
                 }
             }
         }) { Text("Salva") }
-        TextButton(enabled = !busy && prefs.remoteToken.isNotBlank(), onClick = {
-            run {
-                RemoteControl.test() ?.let { "Prova non partita: $it" }
+        TextButton(enabled = !form.busy && prefs.remoteToken.isNotBlank(), modifier = big, onClick = {
+            form.run(RemoteForm.Place.SERVICE) {
+                RemoteControl.test()?.let { "Prova non partita: $it" }
                     ?: "Prova inviata: entro qualche secondo deve comparire la notifica \"Telecomando: prova riuscita\"."
             }
         }) { Text("Prova") }
     }
-
-    Text("Finestra calda", color = JarvisColors.textPrimary, fontSize = 14.sp, modifier = Modifier.padding(top = 10.dp))
-    Hint(
-        "Dopo un comando dagli occhiali, o dopo che hai chiuso l'app, Jarvis resta pronto per questo tempo: il " +
-            "comando dopo parte subito, senza riaccendere lo schermo. Intanto la notifica di Jarvis è visibile, poi " +
-            "sparisce da sola."
-    )
-    for (m in GlassesPrefs.WARM_CHOICES_MIN) {
-        Row(
-            Modifier.fillMaxWidth().selectable(selected = warm == m, onClick = { warm = m; prefs.remoteWarmMin = m })
-                .padding(vertical = 2.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            RadioButton(selected = warm == m, onClick = { warm = m; prefs.remoteWarmMin = m })
-            Text(
-                when (m) {
-                    0 -> "Nessuna (si chiude a fine turno)"
-                    1 -> "1 minuto"
-                    else -> "$m minuti"
-                } + if (m == GlassesPrefs.DEFAULT_WARM_MIN) " (consigliato)" else "",
-                color = JarvisColors.textPrimary, fontSize = 14.sp,
-            )
-        }
-    }
-
-    Row(Modifier.padding(top = 6.dp)) {
-        OutlinedButton(
-            enabled = !busy && prefs.remoteToken.isNotBlank(),
-            onClick = {
-                run {
-                    if (RemoteControl.openPairWindow()) {
-                        "Abbinamento aperto per 5 minuti: apri Jarvis sugli occhiali e premi \"Abbina\". " +
-                            "Poi tocca la notifica e scrivi il codice che vedi sulla lente."
-                    } else {
-                        "Servizio non raggiungibile: abbinamento non aperto."
-                    }
-                }
-            },
-        ) { Text("Abbina telecomando") }
-    }
-    pending?.let { req ->
-        CheckCard(
-            state = CheckState.INFO,
-            title = "Richiesta di abbinamento da ${req.ip.ifEmpty { "?" }}",
-            detail = "Apri e scrivi il codice che vedi sulla lente. Nessun codice sulla lente: nega.",
-        ) {
-            OutlinedButton(onClick = {
-                ctx.startActivity(Intent(ctx, PairApproveActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-            }) { Text("Controlla e approva") }
-        }
-    }
-    note?.let { Hint(it) }
-
-    Text("Occhiali abbinati", color = JarvisColors.textPrimary, fontSize = 14.sp, modifier = Modifier.padding(top = 8.dp))
-    val list = devices
-    when {
-        list == null -> Hint(if (prefs.remoteToken.isBlank()) "Lista disponibile con il token del telefono." else "Lista non ancora ricevuta dal servizio.")
-        list.isEmpty() -> Hint("Nessuno.")
-        else -> list.forEach { d ->
-            Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text(d.name.ifEmpty { d.deviceId.take(8) }, color = JarvisColors.textPrimary, fontSize = 14.sp)
-                    Text(
-                        "Abbinati ${date(d.created)}, ultimo uso ${date(d.lastUsed)}",
-                        color = JarvisColors.textMuted, fontSize = 12.sp,
-                    )
-                }
-                TextButton(onClick = { confirmRevoke = d }) { Text("Revoca", color = JarvisColors.red) }
-            }
-        }
-    }
+    Outcome(form, RemoteForm.Place.SERVICE)
 
     confirmRevoke?.let { d ->
         AlertDialog(
@@ -341,12 +359,48 @@ fun RemoteSettingsSection(resumeTick: Int) {
             confirmButton = {
                 TextButton(onClick = {
                     confirmRevoke = null
-                    run { if (RemoteControl.revoke(d.deviceId)) "Revocati." else "Servizio non raggiungibile: revoca non inviata." }
+                    form.run(RemoteForm.Place.PAIRING) { if (RemoteControl.revoke(d.deviceId)) "Revocati." else "Servizio non raggiungibile: revoca non inviata." }
                 }) { Text("Revoca", color = JarvisColors.red) }
             },
             dismissButton = { TextButton(onClick = { confirmRevoke = null }) { Text("Indietro") } },
         )
     }
+}
+
+@Composable
+private fun Outcome(form: RemoteForm, place: RemoteForm.Place) {
+    form.note?.takeIf { it.place == place }?.let { Hint(it.text) }
+}
+
+/** Firebase per l'area Sviluppo: configurato in questa build, registrazione inviata al servizio. */
+@Composable
+fun RemoteDevSection() {
+    val enabled by RemoteControl.enabled.collectAsState()
+    val fidSentAt by RemoteControl.fidSentAt.collectAsState()
+    val firebase = FirebaseInit.status
+    CheckCard(
+        state = when (firebase) {
+            FirebaseInit.Status.READY -> if (fidSentAt > 0) CheckState.OK else CheckState.INFO
+            else -> CheckState.KO
+        },
+        title = "Firebase: " + when (firebase) {
+            FirebaseInit.Status.READY -> "attivo"
+            FirebaseInit.Status.NOT_CONFIGURED -> "non configurato in questa build"
+            FirebaseInit.Status.FAILED -> "errore"
+        },
+        detail = when (firebase) {
+            FirebaseInit.Status.NOT_CONFIGURED ->
+                "Il telecomando non può funzionare: l'APK è stato compilato senza i valori del progetto Firebase " +
+                    "(${FirebaseInit.detail}). Vedi GLASSES.md, \"Firebase\"."
+            FirebaseInit.Status.FAILED -> "Inizializzazione fallita: ${FirebaseInit.detail}"
+            FirebaseInit.Status.READY -> when {
+                fidSentAt > 0 -> "Registrazione di questo telefono inviata al servizio il ${date(fidSentAt)}."
+                GlassesLink.prefs.remoteFid.isNotEmpty() -> "Registrazione FCM pronta, non ancora inviata al servizio."
+                enabled -> "Registrazione FCM in corso..."
+                else -> "Accendi \"Telecomando attivo\" per registrare il telefono."
+            }
+        },
+    )
 }
 
 /** Notifiche concesse (Android 13+) e non spente per l'app. */
