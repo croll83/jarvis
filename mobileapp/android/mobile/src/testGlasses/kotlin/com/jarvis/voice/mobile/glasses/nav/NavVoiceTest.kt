@@ -250,7 +250,14 @@ class NavVoiceTest {
         assertNull(env.saved)
         assertNull(env.card)
         assertEquals(listOf(NavVoiceFlow.NOTICE_STARTED), env.notices)
-        // la scelta è chiusa
+        // la scelta è chiusa e la guida è appena partita: un altro "vai" non è un errore
+        val again = tool("nav_start")
+        assertNull(again.error)
+        assertEquals("started", again.result!!.getString("stage"))
+        assertEquals(1, env.starts.size)
+        // con un altro numero, o dopo un minuto, la scelta non c'è più
+        assertEquals("no_pick", tool("nav_start", """{"n":2}""").error)
+        env.advance(NavVoiceFlow.RECENT_START_MS)
         assertEquals("no_pick", tool("nav_start").error)
         assertTrue(env.logs.any { it.startsWith("avvio: n=1 mezzo=walking replacing=false via=voice fgs_location=false foreground=false") })
     }
@@ -549,5 +556,144 @@ class NavVoiceTest {
         // nei log niente query, nomi, indirizzi, place id
         val logs = env.logs.joinToString("\n")
         for (s in listOf("farmacia", "Farmacia", "Via Roma", "ChIJ", "casa", "Casa")) assertFalse("$s nel log: $logs", logs.contains(s))
+    }
+
+    // ── un avvio solo per posto (prova su strada del 16/12: 17 s di calcolo con un fix da 100 m) ──
+
+    /** Ricerca con un risultato solo e pinch sulla conferma; il motore resta in calcolo. */
+    private fun pinchConCalcoloLento() {
+        env.onStart = { d, m -> env.id++; env.state = NavState.Routing(d.label, m) }
+        env.result = NavSearchResult.Found(listOf(place(1, "Duomo di Milano", 1_200)))
+        search("Duomo", """{"query":"Duomo"}""")
+        env.advance(1_000)
+        assertTrue(nv.onSelect(HubClient.VIA_NEURAL_BAND))
+    }
+
+    private fun assertInCalcolo(out: HubClient.ToolOutcome, op: String) {
+        // senza `error`: anche un hub che non conosce il codice non dice a Gemini che è fallita
+        assertNull(out.error)
+        assertEquals(NavOutcome.OUT_COMPUTING, out.output)
+        val r = out.result!!
+        assertEquals(op, r.getString("op"))
+        assertEquals("computing", r.getString("status"))
+        assertEquals("routing", r.getString("stage"))
+        assertEquals("none", r.getString("lens"))
+        assertEquals("driving", r.getString("mode"))
+        assertEquals(1, r.getInt("chosen"))
+        assertEquals("Duomo di Milano", r.getJSONArray("results").getJSONObject(0).getString("name"))
+        assertEquals("routing", r.getJSONObject("state").getString("state"))
+        assertEquals("Duomo di Milano", r.getJSONObject("state").getString("destination"))
+    }
+
+    @Test fun doppioAvvioDellaStrada_unaNavigazioneSola() {
+        pinchConCalcoloLento()
+        env.advance(8_000)
+        // Gemini dice "vai" dopo il pinch: prima era no_pick
+        assertInCalcolo(tool("nav_start"), "start")
+        // e rifà la ricerca: stesse parole, niente Google
+        val google = env.searches.size
+        assertInCalcolo(search("duomo", """{"query":"duomo"}"""), "search")
+        assertEquals(google, env.searches.size)
+        assertNull(env.card)
+        // altre parole, stesso posto trovato
+        assertInCalcolo(search("Piazza Duomo", """{"query":"Piazza del Duomo"}"""), "search")
+        assertNull(env.card)
+        assertEquals(1, env.starts.size)
+        assertEquals(1L, env.id)
+        // dopo 17 s la guida parte: la stessa navigazione, e una ricerca a cavallo non la sostituisce
+        env.advance(8_000)
+        env.state = guiding("Duomo di Milano", NavTravelMode.DRIVING)
+        val r = search("Piazza Duomo", """{"query":"Piazza del Duomo"}""")
+        assertNull(r.error)
+        assertEquals("started", r.result!!.getString("stage"))
+        assertEquals("started", tool("nav_start").result!!.getString("stage"))
+        assertEquals(1, env.starts.size)
+        assertTrue(env.logs.any { it.contains("percorso ancora in calcolo") })
+    }
+
+    @Test fun inCalcolo_altroPostoOAltroMezzo_restaUnaSceltaNuova() {
+        pinchConCalcoloLento()
+        env.advance(2_000)
+        // altro mezzo chiesto: "Cambio destinazione?"
+        assertEquals("replace", search("Duomo", """{"query":"Duomo","mode":"cycling"}""").result!!.getString("stage"))
+        assertEquals("none", tool("nav_stop").result!!.getString("stage"))
+        // una scelta aperta e chiusa nel frattempo: "vai" non vale più per l'avvio di prima
+        assertEquals("no_pick", tool("nav_start").error)
+        // altro posto: si può cambiare
+        env.result = NavSearchResult.Found(listOf(place(9, "Stazione Centrale", 3_000)))
+        assertEquals("replace", search("Stazione", """{"query":"Stazione"}""").result!!.getString("stage"))
+        assertEquals("routing", tool("nav_start").result!!.getString("stage"))
+        assertEquals(2, env.starts.size)
+    }
+
+    @Test fun inCalcolo_stessaVoceDallaLista_aVoceEColPinch() {
+        env.onStart = { d, m -> env.id++; env.state = NavState.Routing(d.label, m) }
+        env.result = NavSearchResult.Found(farmacie)
+        search()
+        assertEquals("routing", tool("nav_start", """{"n":2}""").result!!.getString("stage"))
+        assertEquals(1, env.starts.size)
+        // stessa ricerca con più risultati: la lista c'è (potrebbe volerne un'altra)
+        assertEquals("list", search().result!!.getString("stage"))
+        // ma la stessa farmacia non riparte
+        assertEquals("computing", tool("nav_start", """{"n":2}""").result!!.getString("status"))
+        assertNull(env.card)
+        search()
+        nv.onFocus(GlassesInput.Direction.DOWN)
+        nv.onSelect(HubClient.VIA_NEURAL_BAND)
+        assertTrue(nv.onSelect(HubClient.VIA_NEURAL_BAND))
+        assertEquals(NavVoiceFlow.NOTICE_COMPUTING, env.notices.last())
+        assertNull(env.card)
+        assertEquals(1, env.starts.size)
+        // un'altra farmacia sì
+        search()
+        assertEquals("ok", tool("nav_start", """{"n":4}""").result!!.getString("status"))
+        assertEquals(2, env.starts.size)
+    }
+
+    @Test fun preferitoInCalcolo_stessoPostoPerCoordinate() {
+        env.onStart = { d, m -> env.id++; env.state = NavState.Routing(d.label, m) }
+        env.favorite = NavFavorite("Casa", north(5_000))
+        search("casa", """{"query":"casa"}""")
+        assertTrue(nv.onSelect(HubClient.VIA_NEURAL_BAND))
+        // "casa" di nuovo, e poi il suo indirizzo dettato (risultato di Google nello stesso punto)
+        assertEquals("computing", search("casa", """{"query":"a casa"}""").result!!.getString("status"))
+        env.result = NavSearchResult.Found(listOf(place(7, "Via Esempio 5", 5_010)))
+        assertEquals("computing", search("via", """{"query":"via Esempio 5"}""").result!!.getString("status"))
+        assertEquals(1, env.starts.size)
+    }
+
+    @Test fun avvioAppenaChiesto_ilMotoreNonLHaAncoraPreso() {
+        env.onStart = { _, _ -> }   // thread principale occupato
+        env.result = NavSearchResult.Found(listOf(place(1, "Duomo di Milano", 1_200)))
+        search("Duomo", """{"query":"Duomo"}""")
+        assertTrue(nv.onSelect(HubClient.VIA_NEURAL_BAND))
+        assertEquals("computing", tool("nav_start").result!!.getString("status"))
+        // mai preso: dopo un po' non vale più
+        env.advance(6_000)
+        assertEquals("no_pick", tool("nav_start").error)
+    }
+
+    @Test fun dopoUnAvvioFallitoOFermato() {
+        pinchConCalcoloLento()
+        env.state = NavState.Error(NavError.NETWORK, "Percorso non calcolato: rete lenta o assente")
+        // il motivo una volta, mai no_pick subito dopo il pinch; poi serve una scelta nuova
+        val out = tool("nav_start")
+        assertEquals("start_failed", out.error)
+        assertEquals("Percorso non calcolato: rete lenta o assente", out.result!!.getString("message"))
+        assertEquals("no_pick", tool("nav_start").error)
+        // fermata a voce durante il calcolo: lo stesso posto si può richiedere
+        env.state = NavState.Idle
+        pinchConCalcoloLento()
+        assertEquals("stopped", tool("nav_stop").result!!.getString("stage"))
+        assertEquals("no_pick", tool("nav_start").error)
+        assertEquals("confirm", search("Duomo", """{"query":"Duomo"}""").result!!.getString("stage"))
+    }
+
+    @Test fun navigazioneNuovaDalTelefono_lAvvioDiPrimaNonConta() {
+        pinchConCalcoloLento()
+        env.id++
+        env.state = NavState.Routing("Altro posto", NavTravelMode.DRIVING)
+        assertEquals("no_pick", tool("nav_start").error)
+        assertEquals("replace", search("Duomo", """{"query":"Duomo"}""").result!!.getString("stage"))
     }
 }
