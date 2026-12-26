@@ -16,6 +16,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
@@ -31,11 +32,18 @@ import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.unit.Density
 import androidx.lifecycle.ViewModelProvider
 import com.jarvis.voice.glasses.GlassesInfo
+import com.jarvis.voice.glasses.GlassesInput.Direction
 import com.jarvis.voice.glasses.GlassesLinkState
 import com.jarvis.voice.glasses.GlassesSdk
 import com.jarvis.voice.glasses.GlassesSession
+import com.jarvis.voice.glasses.LensCard
 import com.jarvis.voice.glasses.Registration
 import com.jarvis.voice.mobile.core.JarvisRuntime
+import com.jarvis.voice.mobile.glasses.home.BancoCasa
+import com.jarvis.voice.mobile.glasses.home.HomeMenuFlow
+import com.jarvis.voice.mobile.glasses.home.HomeProva
+import com.jarvis.voice.mobile.glasses.home.HomeSource
+import com.jarvis.voice.mobile.glasses.home.LensPreview
 import com.jarvis.voice.mobile.glasses.nav.GeoPoint
 import com.jarvis.voice.mobile.glasses.nav.Nav
 import com.jarvis.voice.mobile.glasses.nav.NavDestination
@@ -289,6 +297,105 @@ class ScreenshotTest(private val size: Size) {
 
     @Test fun glassesSettingsDevOpen() = screen("16-occhiali-sviluppo-aperto", settings = true, act = { toDev(); openDev() }) {
         GlassesSettingsScreen(resumeTick = 0, onWizard = {}, onClose = {})
+    }
+
+    // ── menu Casa sulla lente ────────────────────────────────────────────────
+
+    /**
+     * Il menu vero (HomeMenuFlow) con la Casa di prova, un gesto alla volta. La lente è disegnata per
+     * approssimazione, vedi [LensPreview].
+     */
+    @Test fun homeOnLens() {
+        assumeTrue(size == Size.COVER)
+        val banco = BancoCasa()
+        var senzaRete = false
+        val prova = HomeProva({ banco.t }, {})
+        val fonte = object : HomeSource by prova {
+            override fun vista(casa: String?, rev: String?) =
+                if (senzaRete) HomeSource.Vista.SenzaRete else prova.vista(casa, rev)
+        }
+        val menu = HomeMenuFlow(object : HomeMenuFlow.Env by banco {
+            override fun source() = fonte
+            override fun prova() = true
+            override fun hint() = true
+            override fun publish(card: LensCard?) {
+                banco.pubblicate += card
+                banco.lente = card
+                card?.let { banco.schedule(0) { menuDi().onShown(it, 0) } }
+            }
+            private fun menuDi() = checkNotNull(menuInProva)
+        }).also { menuInProva = it }
+        val card = mutableStateOf<LensCard?>(null)
+        var primo = true
+        fun foto(name: String) {
+            card.value = checkNotNull(banco.slot)
+            if (primo) screen(name) { card.value?.let { LensPreview(it) } } else { settle(); shoot(name) }
+            primo = false
+        }
+        fun giu(n: Int = 1) { repeat(n) { menu.onNav(Direction.DOWN) }; banco.avanti(1_100) }
+        fun su() { menu.onNav(Direction.UP); banco.avanti(1_100) }
+        fun pinch(ms: Long = 1_100) { menu.onSelect(banco.lente, "test"); banco.avanti(ms) }
+
+        menu.open("test", lensOn = false); foto("24-lente-casa-carico")
+        banco.avanti(1_100); foto("25-lente-casa-radice")
+        pinch(); foto("26-lente-casa-accese")
+        menu.onNav(Direction.LEFT); giu(); pinch(); foto("27-lente-casa-stanze")
+        pinch(); pinch(); foto("28-lente-casa-stanza")
+        giu(); pinch(ms = 20); foto("29-lente-casa-comando-in-corso")
+        banco.avanti(2_000); foto("30-lente-casa-luce-accesa")
+        su(); su(); foto("31-lente-casa-tasto-indietro")
+        pinch(); giu(2); pinch(); giu(); foto("32-lente-casa-stufa-e-non-disponibile")
+        menu.onNav(Direction.LEFT); menu.onNav(Direction.LEFT); menu.onNav(Direction.LEFT)
+        giu(2); pinch(); foto("33-lente-casa-varco")
+        pinch(); foto("34-lente-casa-conferma")
+        pinch(); foto("35-lente-casa-inviato")
+        senzaRete = true
+        banco.avanti(9_000); foto("36-lente-casa-senza-rete")
+        menu.forget(); menu.open("test", lensOn = false); banco.avanti(1_100); foto("37-lente-casa-errore")
+    }
+
+    private var menuInProva: HomeMenuFlow? = null
+
+    /** "Casa di prova" in Sviluppo: si accende, e "Ripristina" la spegne. */
+    @Test fun homeProvaSwitchInDev() {
+        assumeTrue(size == Size.COVER)
+        // Quelle di GlassesLink: il singleton tiene il contesto del primo test, non quello di questo
+        val prefs = GlassesLink.prefs
+        compose.setContent { JarvisTheme { GlassesSettingsScreen(resumeTick = 0, onWizard = {}, onClose = {}) } }
+        settle()
+        toDev()
+        openDev()
+        assertFalse(prefs.homeProva)
+        scrollTo("Casa di prova")
+        compose.onNodeWithText("Casa di prova").performClick()
+        settle()
+        assertTrue(prefs.homeProva)
+        shoot("38-occhiali-casa-di-prova")
+        scrollTo("Ripristina i valori consigliati")
+        compose.onNodeWithText("Ripristina i valori consigliati").performClick()
+        settle()
+        assertFalse(prefs.homeProva)
+    }
+
+    /** Gruppi "Avvio" e "Lente" aperti: Casa fra le scelte del pulsante rapido, non di "Hey Meta". */
+    @Test fun homeInGlassesSettings() {
+        assumeTrue(size == Size.COVER_TALL)
+        compose.setContent {
+            JarvisTheme { Surface(Modifier.fillMaxSize(), color = Color.Transparent) { AuroraBackground { GlassesSettingsScreen(0, {}, {}) } } }
+        }
+        settle()
+        for (g in listOf("Avvio", "Lente")) {
+            compose.onNodeWithText(g).performClick()
+            settle()
+        }
+        assertEquals(1, compose.onAllNodesWithText("Casa").fetchSemanticsNodes().size)
+        compose.onNodeWithText("Casa sugli occhiali").assertExists()
+        shoot("39-impostazioni-casa-sugli-occhiali")
+        compose.onNodeWithText("Casa sugli occhiali").performClick()
+        settle()
+        assertEquals(0, compose.onAllNodesWithText("Casa").fetchSemanticsNodes().size)
+        assertFalse(GlassesLink.prefs.home)
+        GlassesLink.prefs.home = true
     }
 
     // ── percorso vero fra le schermate ───────────────────────────────────────
