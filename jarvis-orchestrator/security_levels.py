@@ -114,6 +114,19 @@ ENTITY_LEVEL_OVERRIDES: Dict[str, SecurityLevel] = {
     "script.privacy_telecamere": SecurityLevel.L3_PROTECTED,
 }
 
+# Antifurto, zone, ventilazione (che sospende la centrale) e privacy telecamere: nel menu Casa
+# degli occhiali (casa_lente.py) non esistono proprio, nemmeno con la conferma e nemmeno se
+# qualcuno le scrive nell'export. Fanno parte anche di ACCESS_PREFIXES, qui sotto.
+MAI_DALLA_LENTE: Tuple[str, ...] = (
+    "script.jarvis_antifurto",
+    "switch.impianti_antifurto_bticino_",
+    "switch.bt_4200_16ip_",
+    "script.ventilazione_",
+    "automation.ventilazione_apertura",
+    "automation.ventilazione_chiusura",
+    "script.privacy_telecamere",
+)
+
 # Accessi fisici e antifurto (decisione di Marco del 14/12/2026): conferma su OGNI canale.
 # Sottoinsieme degli override qui sopra, piu' i domini lock e alarm_control_panel. Le lame e
 # le tapparelle (L3 dal 12/11) non ne fanno parte: restano come decise il 25/10.
@@ -125,14 +138,7 @@ ACCESS_PREFIXES: Tuple[str, ...] = (
     "cover.garage",
     "script.rientro_a_casa",
     "automation.rientro_a_casa",
-    "script.jarvis_antifurto",
-    "switch.impianti_antifurto_bticino_",
-    "switch.bt_4200_16ip_",
-    "script.ventilazione_",
-    "automation.ventilazione_apertura",
-    "automation.ventilazione_chiusura",
-    "script.privacy_telecamere",
-)
+) + MAI_DALLA_LENTE
 ACCESS_DOMAINS = frozenset({"lock", "alarm_control_panel"})
 
 # Canali con tetto L3 che non hanno una conferma propria: un'azione L3 li' partirebbe subito.
