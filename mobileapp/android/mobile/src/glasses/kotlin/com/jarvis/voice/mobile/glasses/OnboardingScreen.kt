@@ -687,7 +687,11 @@ private fun SummaryStep(resumeTick: Int) {
     CheckCard(
         CheckState.INFO, "Dal tile \"Jarvis occhiali\"",
         "Nelle Impostazioni rapide: un tocco avvia " +
-            (if (prefs.tileMode == GlassesLink.Mode.LIVE) "la live" else "una domanda sola") +
+            when (prefs.tileMode) {
+                GlassesLink.Mode.LIVE -> "la live"
+                GlassesLink.Mode.TURN -> "una domanda sola"
+                GlassesLink.Mode.HOME -> "il menu Casa sulla lente"
+            } +
             " (si cambia in Impostazioni occhiali, Avvio). Per aggiungerlo a mano: abbassa le Impostazioni " +
             "rapide, matita, trascina \"Jarvis occhiali\"." + (tileResult?.let { "\n$it" } ?: ""),
     ) {

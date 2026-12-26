@@ -22,6 +22,7 @@ import com.jarvis.voice.glasses.GlassesLinkBoost
 import com.jarvis.voice.glasses.GlassesLinkState
 import com.jarvis.voice.glasses.GlassesSdk
 import com.jarvis.voice.glasses.GlassesSession
+import com.jarvis.voice.glasses.HomeCards
 import com.jarvis.voice.glasses.InputsStatus
 import com.jarvis.voice.glasses.LayeredLensArbiter
 import com.jarvis.voice.glasses.LensArbiterDecision
@@ -49,6 +50,8 @@ import com.jarvis.voice.glasses.PilotWake
 import com.jarvis.voice.glasses.Registration
 import com.jarvis.voice.glasses.SelectClassifier
 import com.jarvis.voice.mobile.core.JarvisRuntime
+import com.jarvis.voice.mobile.glasses.home.HomeMenuEnv
+import com.jarvis.voice.mobile.glasses.home.HomeMenuFlow
 import com.jarvis.voice.mobile.glasses.nav.Nav
 import com.jarvis.voice.mobile.glasses.nav.NavBandPolicy
 import com.jarvis.voice.mobile.glasses.nav.NavDarkMeter
@@ -188,12 +191,18 @@ object GlassesLink {
 
     /**
      * Ingresso: turno classico (pipeline dell'orchestrator, mai la live anche con live_on_wake
-     * acceso) o sessione live (live_start esplicito).
+     * acceso), sessione live (live_start esplicito) o menu Casa sulla lente ([openHome]: niente
+     * microfono, un turno o una live in corso restano com'erano).
      */
-    enum class Mode { TURN, LIVE }
+    enum class Mode { TURN, LIVE, HOME }
+
+    /** Modi che accendono Jarvis: gli unici per l'avvio con "Hey Meta". */
+    val VOICE_MODES = listOf(Mode.TURN, Mode.LIVE)
 
     /** Ogni sendContent ridisegna tutta la lente: al più uno ogni tanto (~1 al secondo). */
     const val MIN_SEND_INTERVAL_MS = 1_000L
+    /** Dopo una card del menu Casa: solo testo e pulsanti, chi scorre non deve aspettare un secondo. */
+    private const val HOME_SEND_GAP_MS = 120L
     /** Un ingresso arrivato prima del service (app appena aperta dal tile) vale per questo tempo. */
     private const val PENDING_START_TTL_MS = 15_000L
     /** Ingresso della notifica subito dopo l'avvio di quello in attesa: stessa intenzione. */
@@ -241,7 +250,7 @@ object GlassesLink {
             // Con la navigazione vale anche senza i comandi degli occhiali: il medio della Neural
             // Band chiude l'app lo stesso, e contarlo come "altra sessione" riaprirebbe la mappa
             // contro la volontà di chi indossa (review della 0.7.1, punto 10)
-            it.wearerCloseEnabled = { (prefs.glassesControls || navActive() || navPickCard != null) && !HeyMeta.inVoiceGrace() }
+            it.wearerCloseEnabled = { (prefs.glassesControls || navActive() || navPickCard != null || homeFlow.active()) && !HeyMeta.inVoiceGrace() }
             it.onEndedByWearer = ::onEndedByWearer
             // Navigazione attiva: niente riaggancio automatico, decide NavLensRecovery
             it.navRecovery = { navActive() }
@@ -297,7 +306,7 @@ object GlassesLink {
     val lensContentActive: StateFlow<Boolean> = _lensContentActive.asStateFlow()
 
     private fun refreshLensContentActive() {
-        _lensContentActive.value = content != null || navPickCard != null || NavVoiceFlow.peek()?.active() == true
+        _lensContentActive.value = content != null || navPickCard != null || NavVoiceFlow.peek()?.active() == true || homeFlow.active()
     }
 
     /**
@@ -329,6 +338,17 @@ object GlassesLink {
     @Volatile private var navPickSince = 0L
     @Volatile private var navPickOnLensTag: String? = null
     @Volatile private var navPickShownAt = 0L
+
+    /**
+     * Menu Casa (DESIGN-casa-occhiali.md): [HomeMenuFlow] mette la card in [homeCard], che per
+     * l'arbitro è un contenuto con scelta. [homeOnLens] = la card del menu davvero sulla lente
+     * adesso, null = c'è altro o niente: è quella che dice su cosa vale un tocco.
+     */
+    private val homeFlow: HomeMenuFlow by lazy { HomeMenuFlow(HomeMenuEnv(appCtx)) }
+    @Volatile private var homeCard: LensCard? = null
+    @Volatile private var homeOnLens: LensCard? = null
+    /** Bersaglio dei tocchi del touchpad in attesa, fissato all'arrivo (solo dal loop dei comandi). */
+    private val homeAims = HashMap<Long, HomeMenuFlow.Mira>()
 
     /** Attese di "card mostrata davvero" per tag (risposta allo strumento, ack di D). */
     private val shownWaiters = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
@@ -363,6 +383,8 @@ object GlassesLink {
     @Volatile private var notice: Pair<String, Long>? = null
     /** Pagina della card sulla lente (Nav su e giù), azzerata a ogni novità. */
     @Volatile private var pageIndex = 0
+    /** Ultimo cambio di pagina con uno swipe: subito dopo, a destra non si apre la casa. */
+    @Volatile private var pageChangedAt = 0L
 
     private val _audioWarning = MutableStateFlow<String?>(null)
     /**
@@ -813,8 +835,9 @@ object GlassesLink {
 
     /** Ingresso in attesa del service col microfono (dal tile o dalla home): parte adesso se c'è tutto. */
     private fun consumePendingStart() {
-        if (!_attached.value || !_micArmed.value) return
-        val mode = pendingStart.take() ?: return
+        if (!_attached.value) return
+        // Il menu Casa non vuole il microfono
+        val mode = pendingStart.take { _micArmed.value || it == Mode.HOME } ?: return
         start(mode)
     }
 
@@ -824,6 +847,7 @@ object GlassesLink {
      * stessa intenzione e non vale come tocco (che chiuderebbe quello appena partito).
      */
     fun startFromNotification(mode: Mode): Boolean {
+        if (mode == Mode.HOME) return openHome("notifica")
         if (pendingStart.notificationIsEcho(isBusy())) {
             Log.i(TAG, "ingresso $mode dalla notifica: già avviato dall'ingresso in attesa")
             return true
@@ -858,7 +882,8 @@ object GlassesLink {
         c.toolHandler = null
         c.confirmHandler = null
         confirm = null
-        taps.wide = false
+        homeFlow.close("service fermato")
+        refreshWide()
         clearContent("service fermato")
         // La scelta della navigazione a voce senza servizio non si vede più
         NavVoiceFlow.peek()?.onCancel(HubClient.VIA_REMOTE, "service fermato")
@@ -908,6 +933,7 @@ object GlassesLink {
      * finisce nel live_start, nell'offer e nel diario.
      */
     fun start(mode: Mode, askTapIfNoMic: Boolean = false, via: String = LiveWake.VIA_TAP): Boolean {
+        if (mode == Mode.HOME) return openHome("app o tile")
         // Il controller solo con il service attaccato (cioè con JarvisRuntime già pronto)
         val noMic = when {
             !_attached.value -> "service non attivo"
@@ -926,6 +952,8 @@ object GlassesLink {
         if (navActive()) navRecovery.onUserOpen(SystemClock.elapsedRealtime())
         val c = controller
         val idle = !isBusy()
+        // Un turno o una live nuovi partirebbero nascosti sotto il menu Casa
+        if (idle) homeFlow.close("avvio di Jarvis")
         if (idle) {
             // Un solo microfono: un turno o una live del telefono in corso si chiude
             val phone = JarvisRuntime.controller
@@ -966,7 +994,7 @@ object GlassesLink {
      * Turno, live o navigazione in corso: il foreground service non va fermato (compito 12,
      * `onRearmFailed` di DatGlassesBridge, finestra calda del telecomando).
      */
-    fun isBusyOrNavigating(): Boolean = isBusy() || navActive() || NavVoiceFlow.peek()?.active() == true
+    fun isBusyOrNavigating(): Boolean = isBusy() || navActive() || NavVoiceFlow.peek()?.active() == true || homeFlow.active()
 
     /** "Riprendi lente" (notifica, Web App): via contesa e lente nascosta, si riapre appena si può. */
     fun resumeNavLens() {
@@ -1083,6 +1111,7 @@ object GlassesLink {
      */
     fun showNavMap(via: String) {
         if (!navActive()) return
+        homeFlow.close("mappa a richiesta")
         val now = SystemClock.elapsedRealtime()
         NavLog.i(NAV_TAG, "mappa sulla lente a richiesta ($via)" + if (_navVoiceOnly.value) ", per ${NAV_PEEK_MS / 1000} s (resta \"Solo voce\")" else "")
         navRecovery.onResumeRequested(now, force = true)
@@ -1105,6 +1134,7 @@ object GlassesLink {
      * lente spenta, senza la risposta finale (riaccende solo il prossimo ingresso).
      */
     fun closeFromLens() {
+        homeFlow.close("Chiudi di Jarvis")
         autoOff.dismiss()
         val c = controller
         val wasBusy = isBusy()
@@ -1132,6 +1162,11 @@ object GlassesLink {
         if (NavPickCards.pickOf(card.tag) != null) {
             NavLog.i(NavVoiceFlow.TAG, "tasto Chiudi della scelta")
             NavVoiceFlow.peek()?.onCancel(HubClient.VIA_LENS_CLICK, "chiudi")
+            return
+        }
+        // Menu Casa: "Indietro", o "Chiudi" alla radice
+        if (HomeCards.isHome(card)) {
+            homeFlow.onItem(card, card.items.size)
             return
         }
         // La mappa piena non ha più tasti dalla 0.7.3 (niente "Nascondi"): un onClick vecchio non fa niente
@@ -1169,6 +1204,16 @@ object GlassesLink {
             NavLog.i(NavVoiceFlow.TAG, "sessione chiusa dagli occhiali con la scelta sulla lente: scelta annullata, resta il resto")
             lensKick.trySend(Unit)
             return
+        }
+        // Menu Casa sulla lente: il medio chiude solo lui, live e navigazione restano. Coperto dalla
+        // manovra il medio era per la mappa: si chiude il menu e il resto va come sempre
+        if (homeFlow.active()) {
+            val covered = homeCovered()
+            homeFlow.onWearerClose()
+            if (!covered) {
+                lensKick.trySend(Unit)
+                return
+            }
         }
         if (navActive() && navDarkLost("chiusa dagli occhiali")) return
         if (navActive()) {
@@ -1227,6 +1272,7 @@ object GlassesLink {
         session.refreshInputs()
         if (!enabled) {
             taps.reset()
+            homeAims.clear()
             appMuted.value = false
         }
     }
@@ -1234,9 +1280,12 @@ object GlassesLink {
     private fun handleCmd(cmd: Cmd) {
         when (cmd) {
             is Cmd.Input -> handleInput(cmd.input)
-            is Cmd.SingleTap -> if (cmd.token == TAP_FROM_CARD || taps.expire(cmd.token)) {
-                if (cmd.token == TAP_FROM_CARD) runTap(GlassesControls.Tap.SINGLE, "tasto della card", null)
-                else runTap(GlassesControls.Tap.SINGLE, "tocco singolo", SelectClassifier.TOUCHPAD)
+            is Cmd.SingleTap -> {
+                val aim = homeAims.remove(cmd.token)
+                if (cmd.token == TAP_FROM_CARD || taps.expire(cmd.token)) {
+                    if (cmd.token == TAP_FROM_CARD) runTap(GlassesControls.Tap.SINGLE, "tasto della card", null)
+                    else runTap(GlassesControls.Tap.SINGLE, "tocco singolo", SelectClassifier.TOUCHPAD, aim)
+                }
             }
         }
     }
@@ -1255,10 +1304,21 @@ object GlassesLink {
             lensKick.trySend(Unit)
             return
         }
+        if (homeFlow.active()) {
+            if (input is GlassesInput.Capture) {
+                NavLog.i(HomeMenuFlow.TAG, "tasto di cattura ignorato: menu aperto")
+                return
+            }
+            if (input is GlassesInput.Back && !homeCovered()) {
+                homeFlow.onDoubleTap()
+                return
+            }
+        }
         if (input is GlassesInput.Nav && navActive()) {
             val c = controller
             val a = GlassesControls.decideNavSwipe(
                 input.direction, lastDecision?.layer, isBusy(), session.status.value == GlassesSession.Status.READY,
+                home = prefs.home,
             )
             if (a != null) {
                 NavLog.i(NAV_INPUT_TAG, "swipe ${input.direction} (${input.source}) sulla mappa: $a")
@@ -1278,13 +1338,19 @@ object GlassesLink {
             }
         }
         if (input is GlassesInput.Select) {
+            // Menu Casa: la riga toccata è quella sulla lente adesso, non quella di quando il tocco
+            // del touchpad viene riconosciuto (530 ms dopo, magari con uno swipe in mezzo)
+            val aim = if (homeFlow.active()) homeFlow.mira(homeSeen()) else null
             when (val r = taps.onSelect(input.source, input.timestampMs)) {
-                SelectClassifier.Result.Single -> runTap(GlassesControls.Tap.SINGLE, "Select ${input.source}", input.source)
+                SelectClassifier.Result.Single -> runTap(GlassesControls.Tap.SINGLE, "Select ${input.source}", input.source, aim)
                 SelectClassifier.Result.Double -> runTap(GlassesControls.Tap.DOUBLE, "doppio tocco", input.source)
                 SelectClassifier.Result.Ignored -> Log.i(TAG, "Select dopo un doppio tocco: ignorato")
-                is SelectClassifier.Result.Pending -> scope.launch {
-                    delay(taps.pendingDelayMs)
-                    inputQueue.trySend(Cmd.SingleTap(r.token))
+                is SelectClassifier.Result.Pending -> {
+                    if (aim != null) homeAims[r.token] = aim
+                    scope.launch {
+                        delay(taps.pendingDelayMs)
+                        inputQueue.trySend(Cmd.SingleTap(r.token))
+                    }
                 }
             }
             return
@@ -1292,14 +1358,16 @@ object GlassesLink {
         val c = controller
         // In live il tasto di cattura scatta solo se l'hub di questa live usa la fotocamera
         // (offer con video, accept che non l'ha rifiutata): altrimenti la foto non servirebbe
-        val action = GlassesControls.decide(input, c.liveHub.value, c.state.value, camera.available() && c.liveVideoActive)
+        val action = GlassesControls.decide(
+            input, c.liveHub.value, c.state.value, camera.available() && c.liveVideoActive, homeSwipe = homeSwipeReady(),
+        )
         Log.i(TAG, "comando occhiali $input: $action")
         runAction(action)
     }
 
     /** [source] = InputSource del gesto (CAPTOUCH, NEURAL_BAND), null = tasto della card. */
-    private fun runTap(tap: GlassesControls.Tap, what: String, source: String?) {
-        if (tapOnOverlay(tap, what, source)) return
+    private fun runTap(tap: GlassesControls.Tap, what: String, source: String?, aim: HomeMenuFlow.Mira? = null) {
+        if (tapOnOverlay(tap, what, source, aim)) return
         // Eco del gesto che ha appena risposto a una conferma (il pinch della band che arriva anche
         // come onClick, o il secondo tocco di un doppio lento): non deve spegnere il microfono né,
         // con la navigazione, nascondere la mappa dopo "Annulla" (review della 0.7.1, punto 13)
@@ -1365,6 +1433,7 @@ object GlassesLink {
             GlassesControls.Action.RELEASE_DARK -> releaseNavDark()
             GlassesControls.Action.ASK_STOP_NAV -> askStopNav()
             GlassesControls.Action.ASK_START_LIVE -> askStartLive()
+            GlassesControls.Action.OPEN_HOME -> openHome("swipe")
             GlassesControls.Action.NONE -> {}
         }
     }
@@ -1474,7 +1543,9 @@ object GlassesLink {
         autoOff.extend()
         val n = LensStatus.pageCount(card)
         if (n > 1) {
-            pageIndex = (pageIndex + delta).coerceIn(0, n - 1)
+            val next = (pageIndex + delta).coerceIn(0, n - 1)
+            if (next != pageIndex) pageChangedAt = SystemClock.elapsedRealtime()
+            pageIndex = next
             userScroll = true
         }
         lensKick.trySend(Unit)
@@ -1531,8 +1602,9 @@ object GlassesLink {
             alert = alertCard,
             confirm = conf?.let { LensStatus.confirm(it.id, it.text, it.focus, controlsActive()) } ?: pickCard,
             confirmSinceMs = conf?.at ?: if (pickCard != null) navPickSince else 0L,
-            content = contentCard,
-            contentChoose = cnt?.choose == true,
+            // Il menu Casa copre un contenuto, che intanto aspetta o scade come sempre
+            content = homeCard ?: contentCard,
+            contentChoose = homeCard != null || cnt?.choose == true,
             live = statusCard(now),
             liveActive = isBusy(),
             urgent = ask?.card(),
@@ -1555,7 +1627,9 @@ object GlassesLink {
         val dt = now - lastDecisionAt
         lastDecisionAt = now
         if (nav != null && before != null && dt in 1..NAV_DEFER_STEP_MAX_MS) {
-            if (before.contentDeferred) content?.let { c -> c.until += dt }
+            if (before.contentDeferred) {
+                if (homeCard != null) homeFlow.holdTtl(dt) else content?.let { c -> c.until += dt }
+            }
             // La scelta dietro la manovra non scade intanto (come gli avvisi trattenuti)
             if (before.confirmDeferred && conf == null && pickCard != null) NavVoiceFlow.peek()?.holdTtl(dt)
             if (before.alertDeferred) alert?.let { a -> if (now < a.second + dt) alert = a.first to a.second + dt }
@@ -1758,7 +1832,7 @@ object GlassesLink {
                         appMuted.value = false
                         camera.stop()
                         confirm = null
-                        taps.wide = false
+                        refreshWide()
                         if (content?.fromTool == true) clearContent("fine della live")
                         health.reset().forEach { applyHealth("fine della live", it) }
                         lastVideo = null
@@ -2049,7 +2123,7 @@ object GlassesLink {
 
     /** Il contenuto [tag] è ancora quello in corso e l'arbitro lo tiene in coda per la manovra. */
     private fun contentDeferred(tag: String): Boolean =
-        navActive() && content?.card?.tag == tag && lastDecision?.contentDeferred == true
+        navActive() && homeCard == null && content?.card?.tag == tag && lastDecision?.contentDeferred == true
 
     /** Occhiali registrati e non scollegati (link sconosciuto = si prova). */
     private fun lensUsable(): Boolean {
@@ -2183,6 +2257,92 @@ object GlassesLink {
         controller.sendNavEvent(e.event, e.pick, e.n, e.mode?.let(NavModeRule::wire), e.via, e.status)
     }
 
+    // ── menu Casa (DESIGN-casa-occhiali.md, 6.3 e 11) ───────────────────────────
+
+    /**
+     * Apre il menu Casa sulla lente. Niente microfono: un turno o una live in corso continuano sotto.
+     * false = service non attivo, occhiali non collegati o menu spento nelle impostazioni.
+     */
+    fun openHome(via: String): Boolean {
+        val no = when {
+            !_attached.value -> "service non attivo"
+            !prefs.home -> "spento nelle impostazioni"
+            !lensUsable() -> "occhiali non collegati"
+            else -> null
+        }
+        RemoteDiary.log("start", "mode" to Mode.HOME, "via" to via, "started" to (no == null), "why" to no)
+        if (no != null) {
+            NavLog.i(HomeMenuFlow.TAG, "non aperto (via $via): $no")
+            return false
+        }
+        // Con la navigazione la lente può essere in attesa di ripresa o contesa: Marco la vuole adesso
+        if (navActive()) navRecovery.onUserOpen(SystemClock.elapsedRealtime())
+        homeFlow.open(via, lensOn = session.status.value == GlassesSession.Status.READY && lastDecision?.card != null)
+        refreshLensContentActive()
+        lensKick.trySend(Unit)
+        return true
+    }
+
+    /** Interruttore "Casa sugli occhiali". */
+    fun setHome(enabled: Boolean) {
+        prefs.home = enabled
+        if (!enabled) homeFlow.close("spento nelle impostazioni")
+        JarvisForegroundService.refreshNotification()
+    }
+
+    /** Interruttore "Casa di prova" (area Sviluppo): si riparte da capo con l'altra casa. */
+    fun setHomeProva(enabled: Boolean) {
+        homeFlow.forget()
+        prefs.homeProva = enabled
+    }
+
+    /** Da [HomeMenuFlow]: card del menu nello slot (null = via). Thread qualsiasi. */
+    fun setHomeCard(card: LensCard?) {
+        homeCard = card
+        refreshWide()
+        refreshLensContentActive()
+        lensKick.trySend(Unit)
+    }
+
+    /**
+     * Da [HomeMenuFlow]: menu chiuso o conferma risposta. Un secondo pinch subito dopo è l'eco (non
+     * deve spegnere il microfono né aprire domande sulla mappa), e la card della live, scaduta
+     * sotto il menu, riparte: se no la lente si spegnerebbe.
+     */
+    fun homeEcho() {
+        confirmAnsweredAt = SystemClock.elapsedRealtime()
+        if (controller.liveHub.value) autoOff.extend()
+    }
+
+    /** Card del menu che Marco vede adesso, null = c'è altro o la lente non è pronta. */
+    private fun homeSeen(): LensCard? =
+        homeOnLens?.takeIf { !homeCovered() && session.status.value == GlassesSession.Status.READY }
+
+    /** Il menu è aperto ma davanti c'è altro (manovra, avviso, conferma): i gesti non fanno niente. */
+    private fun homeCovered(): Boolean =
+        when (lastDecision?.layer) { LensLayer.MANEUVER, LensLayer.ALERT, LensLayer.CONFIRM -> true; else -> false }
+
+    /** Swipe a destra in live: apre la casa ([GlassesControls.homeSwipe]) o volta pagina. */
+    private fun homeSwipeReady(): Boolean {
+        val card = content?.takeIf { contentVisible() }?.card ?: autoOff.current()
+        val pages = card?.let { LensStatus.pageCount(it) } ?: 1
+        return GlassesControls.homeSwipe(prefs.home, pageIndex, pages, SystemClock.elapsedRealtime() - pageChangedAt)
+    }
+
+    /** Finestra larga del doppio tocco finché è aperta una conferma, dell'hub o del menu Casa. */
+    private fun refreshWide() {
+        taps.wide = confirm != null || homeCard?.kind == LensCard.Kind.CONFIRM
+    }
+
+    /** Sulla lente non c'è più niente (spenta, in apertura, fotogramma vuoto). */
+    private fun noneOnLens() {
+        lensConfirmId = null
+        if (homeOnLens != null) {
+            homeOnLens = null
+            homeFlow.onHidden()
+        }
+    }
+
     // ── C3: conferma a tocco ────────────────────────────────────────────────────
 
     /** Dall'hub (thread di lettura): solo stato e sveglia della lente. */
@@ -2191,7 +2351,7 @@ object GlassesLink {
             val now = SystemClock.elapsedRealtime()
             val until = now + ttlS * 1_000L
             confirm = Confirm(id, text, until, now)
-            taps.wide = true
+            refreshWide()
             Log.i(TAG, "conferma $id sulla lente per $ttlS s")
             lensKick.trySend(Unit)
             scope.launch {
@@ -2199,7 +2359,7 @@ object GlassesLink {
                 if (confirm?.id == id && confirm?.until == until) {
                     Log.i(TAG, "conferma $id scaduta sulla lente")
                     confirm = null
-                    taps.wide = false
+                    refreshWide()
                     lensKick.trySend(Unit)
                 }
             }
@@ -2209,7 +2369,7 @@ object GlassesLink {
             if (confirm?.id != id) return
             Log.i(TAG, "conferma $id chiusa dall'hub: $outcome")
             confirm = null
-            taps.wide = false
+            refreshWide()
             lensKick.trySend(Unit)
         }
     }
@@ -2225,7 +2385,7 @@ object GlassesLink {
         }
         if (confirm === c) {
             confirm = null
-            taps.wide = false
+            refreshWide()
         }
         confirmAnsweredAt = SystemClock.elapsedRealtime()
         lensKick.trySend(Unit)
@@ -2242,6 +2402,10 @@ object GlassesLink {
             }
             confirmAnsweredAt = now
             NavVoiceFlow.peek()?.onConfirmButton(card.tag, yes, HubClient.VIA_LENS_CLICK)
+            return
+        }
+        if (HomeCards.isHome(card)) {
+            homeFlow.onConfirmButton(card, yes)
             return
         }
         if (card.tag == LensStatus.NAV_STOP_TAG || card.tag == LensStatus.NAV_LIVE_TAG) {
@@ -2264,6 +2428,10 @@ object GlassesLink {
         if (NavPickCards.isListTag(card.tag)) {
             confirmAnsweredAt = SystemClock.elapsedRealtime()
             NavVoiceFlow.peek()?.onItem(card.tag, index, HubClient.VIA_LENS_CLICK)
+            return
+        }
+        if (HomeCards.isHome(card)) {
+            homeFlow.onItem(card, index)
             return
         }
         val c = content ?: return
@@ -2359,6 +2527,12 @@ object GlassesLink {
         }
         // Scelta della navigazione a voce: fuoco della lista o mezzo della conferma (3.4.4)
         if (navPickVisible() && NavVoiceFlow.peek()?.onFocus(direction) == true) return true
+        // Menu Casa: fuoco, avanti e indietro. Coperto dalla manovra o da un avviso il gesto si perde
+        if (homeFlow.active()) {
+            if (homeCovered()) NavLog.i(HomeMenuFlow.TAG, "swipe $direction ignorato: menu coperto (${lastDecision?.layer})")
+            else homeFlow.onNav(direction)
+            return true
+        }
         content?.let { c ->
             if (c.choose && now < c.until && contentVisible()) {
                 c.focus = ListFocus.onNav(c.focus, direction, c.card.items.size)
@@ -2371,7 +2545,7 @@ object GlassesLink {
     }
 
     /** Tocco con una conferma o un contenuto sulla lente: valgono per loro. true = gestito. */
-    private fun tapOnOverlay(tap: GlassesControls.Tap, what: String, source: String?): Boolean {
+    private fun tapOnOverlay(tap: GlassesControls.Tap, what: String, source: String?, aim: HomeMenuFlow.Mira?): Boolean {
         val now = SystemClock.elapsedRealtime()
         navAsk?.let { a ->
             if (now < a.until) {
@@ -2446,6 +2620,17 @@ object GlassesLink {
                     return true
                 }
             }
+        }
+        if (homeFlow.active()) {
+            val via = source ?: "tasto"
+            when {
+                // Coperto: un pinch per una luce aprirebbe "Avvio Jarvis Live?" sulla mappa
+                homeCovered() -> NavLog.i(HomeMenuFlow.TAG, "$what ignorato: menu coperto (${lastDecision?.layer})")
+                tap == GlassesControls.Tap.DOUBLE -> homeFlow.onDoubleTap()
+                aim == null -> NavLog.i(HomeMenuFlow.TAG, "$what ignorato: cominciato prima del menu")
+                else -> homeFlow.onSelect(aim, via)
+            }
+            return true
         }
         content?.let { c ->
             if (now < c.until && contentVisible()) {
@@ -2561,12 +2746,12 @@ object GlassesLink {
             // Lente giù: se la mappa c'era e la volevamo ancora, l'ha tolta qualcun altro (Meta AI)
             if (navOn) navVisibility.onLensDown(SystemClock.elapsedRealtime(), mapStillWanted = card.isMapCard())
             p.shown = null
-            lensConfirmId = null
+            noneOnLens()
         }
         if (card == null) {
             if (navOn) navVisibility.onLensDown(SystemClock.elapsedRealtime(), mapStillWanted = false)
             p.shown = null
-            lensConfirmId = null
+            noneOnLens()
             pilotPhase = "lente spenta"
             navDark.notDark()
             navDarkEnd("lente_spenta")
@@ -2587,7 +2772,7 @@ object GlassesLink {
             // Mai aprire una sessione per il nero: già chiusa va bene così, a metà si lascia
             if (idle || LensPolicy.whenDark(s.status.value, if (p.pausedAt > 0) now - p.pausedAt else 0L) == LensPolicy.DarkAction.OFF) {
                 p.shown = null
-                lensConfirmId = null
+                noneOnLens()
                 pilotPhase = "lente spenta"
                 lensOff(s, navOn)
                 return
@@ -2638,7 +2823,7 @@ object GlassesLink {
             card = currentCard()
             if (card == null) {
                 p.shown = null
-                lensConfirmId = null
+                noneOnLens()
                 pilotPhase = "lente spenta"
                 lensOff(s, navOn)
                 return
@@ -2670,7 +2855,7 @@ object GlassesLink {
             userScroll = false
             pilotPhase = "invio"
             if (flash && s.show(LensStatus.blank(card))) {
-                lensConfirmId = null  // fotogramma vuoto: la domanda non si legge
+                noneOnLens()  // fotogramma vuoto: la domanda non si legge
                 delay(LensEmphasis.FLASH_MS)
             }
             val sendAt = SystemClock.elapsedRealtime()
@@ -2685,6 +2870,8 @@ object GlassesLink {
                 onLensSent(card, now)
                 p.shown = card
                 markConfirmShown(card)
+                homeOnLens = card.takeIf { HomeCards.isHome(it) }
+                homeFlow.onShown(card, s.lastSendMs)
                 if (card.kind != LensCard.Kind.STATUS && card.tag.isNotEmpty() && !card.isNav) {
                     shownWaiters.remove(card.tag)?.complete(true)
                 }
@@ -2717,7 +2904,8 @@ object GlassesLink {
                 wakeForPace(pacerFor(card).nextSendAt())
             } else {
                 // Senza navigazione un secondo fra due card; con la navigazione dall'inizio dell'invio
-                val wait = if (navOn) MIN_SEND_INTERVAL_MS - (SystemClock.elapsedRealtime() - sendAt) else MIN_SEND_INTERVAL_MS
+                val wait = if (HomeCards.isHome(card)) HOME_SEND_GAP_MS
+                else if (navOn) MIN_SEND_INTERVAL_MS - (SystemClock.elapsedRealtime() - sendAt) else MIN_SEND_INTERVAL_MS
                 if (wait > 0) delay(wait)
             }
         }

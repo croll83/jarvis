@@ -108,6 +108,8 @@ object GlassesControls {
          * sulla mappa, richiesta di Marco del 15/12, 0.7.4): un secondo pinch avvia la live.
          */
         ASK_START_LIVE,
+        /** Aprire il menu Casa (swipe a destra sulla card della live o sulla mappa). */
+        OPEN_HOME,
         NONE,
     }
 
@@ -126,8 +128,9 @@ object GlassesControls {
     /**
      * Comando non di tocco (i Select passano da [SelectClassifier] e poi da [decideTap]).
      * [camera] = fotocamera degli occhiali utilizzabile adesso (permesso in Meta AI, preferenza).
+     * [homeSwipe] = lo swipe a destra apre il menu Casa invece di voltare pagina ([homeSwipe]).
      */
-    fun decide(input: GlassesInput, live: Boolean, state: HeadState, camera: Boolean = false): Action {
+    fun decide(input: GlassesInput, live: Boolean, state: HeadState, camera: Boolean = false, homeSwipe: Boolean = false): Action {
         val idle = !live && (state == HeadState.IDLE || state == HeadState.ERROR)
         return when (input) {
             is GlassesInput.Capture -> when {
@@ -140,7 +143,7 @@ object GlassesControls {
             }
             // Un Select arrivato qui non è stato classificato: vale come tocco singolo
             is GlassesInput.Select -> decideTap(Tap.SINGLE, live, state)
-            is GlassesInput.Nav -> when (input.direction) {
+            is GlassesInput.Nav -> if (homeSwipe && live && input.direction == GlassesInput.Direction.RIGHT) Action.OPEN_HOME else when (input.direction) {
                 GlassesInput.Direction.UP, GlassesInput.Direction.LEFT -> Action.PAGE_PREV
                 GlassesInput.Direction.DOWN, GlassesInput.Direction.RIGHT -> Action.PAGE_NEXT
             }
@@ -148,6 +151,17 @@ object GlassesControls {
             is GlassesInput.ActionButton, is GlassesInput.Drag -> Action.NONE
         }
     }
+
+    /**
+     * Lo swipe a destra sulla card della live apre il menu Casa? Solo con l'interruttore acceso
+     * ([enabled]) e quando non serve più a leggere: card di una pagina sola o già all'ultima
+     * ([page] da 0 su [pages]), e non subito dopo un cambio di pagina ([sincePageMs]): chi sfoglia una
+     * risposta lunga e fa uno swipe di troppo non deve aprire la casa.
+     */
+    fun homeSwipe(enabled: Boolean, page: Int, pages: Int, sincePageMs: Long): Boolean =
+        enabled && page >= pages - 1 && sincePageMs >= HOME_AFTER_PAGE_MS
+
+    const val HOME_AFTER_PAGE_MS = 1_500L
 
     /** Tocco (touchpad, pinch della band o tasto della card) già classificato. */
     fun decideTap(tap: Tap, live: Boolean, state: HeadState): Action {
@@ -185,12 +199,19 @@ object GlassesControls {
     /**
      * Swipe con la navigazione attiva e la mappa sulla lente, senza turno né live: giù chiede
      * "Fermo la navigazione?" (fermarla davvero vuole un secondo gesto sul tasto "Ferma"); gli altri
-     * versi non fanno niente (la mappa non ha pagine). null = non è la mappa: decide [decide].
+     * versi non fanno niente (la mappa non ha pagine). Con [home] (menu Casa acceso) destra lo apre,
+     * anche sulla lente nera fra due manovre. null = non è la mappa: decide [decide].
      */
-    fun decideNavSwipe(direction: GlassesInput.Direction, layer: LensLayer?, busy: Boolean, ready: Boolean): Action? {
+    fun decideNavSwipe(
+        direction: GlassesInput.Direction, layer: LensLayer?, busy: Boolean, ready: Boolean, home: Boolean = false,
+    ): Action? {
         val onMap = layer == LensLayer.NAV || layer == LensLayer.MANEUVER
         if (!onMap || !ready || busy) return null
-        return if (direction == GlassesInput.Direction.DOWN) Action.ASK_STOP_NAV else Action.NONE
+        return when {
+            direction == GlassesInput.Direction.DOWN -> Action.ASK_STOP_NAV
+            home && direction == GlassesInput.Direction.RIGHT -> Action.OPEN_HOME
+            else -> Action.NONE
+        }
     }
 
     /**

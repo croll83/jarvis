@@ -248,6 +248,8 @@ object DatGlassesBridge : GlassesBridge {
      */
     override fun onRearmFailed(context: Context, intent: Intent): Boolean {
         val mode = GlassesActions.modeOf(intent) ?: return false
+        // Il menu Casa non vuole il microfono: il servizio disarmato va bene così
+        if (mode == GlassesLink.Mode.HOME) return false
         val phone = JarvisRuntime.controller
         // Navigazione attiva: il servizio serve alla lente, non si ferma (compito 12)
         if (GlassesLink.isBusyOrNavigating() || navigationActive(context) || phone.liveHub.value || phone.state.value != HeadState.IDLE) return false
@@ -376,7 +378,7 @@ object DatGlassesBridge : GlassesBridge {
         Text(text, Modifier.semantics { contentDescription = spoken })
     }
 
-    /** Card "Occhiali Meta": stato e tre pulsanti, affiancati da 600 dp in su. */
+    /** Card "Occhiali Meta": stato, tre pulsanti (affiancati da 600 dp in su) e il menu Casa sulla lente. */
     @Composable
     override fun SettingsSection(nav: AppNavigator) {
         val context = LocalContext.current
@@ -418,6 +420,15 @@ object DatGlassesBridge : GlassesBridge {
                 } else {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) { tiles(Modifier) }
                 }
+            }
+            if (remember(tick) { GlassesLink.prefs.home }) {
+                val attached by GlassesLink.attached.collectAsState()
+                Spacer(Modifier.height(10.dp))
+                OutlinedButton(
+                    onClick = { startFromApp(context, GlassesLink.Mode.HOME) },
+                    enabled = attached && registration == Registration.REGISTERED,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                ) { GlassesLabel("Apri Casa sulla lente", "Apri il menu Casa sulla lente degli occhiali") }
             }
         }
     }

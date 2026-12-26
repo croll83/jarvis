@@ -3,6 +3,7 @@ package com.jarvis.voice.mobile.ws
 import android.util.Log
 import com.jarvis.voice.mobile.audio.OpusDecoderWrapper
 import com.jarvis.voice.mobile.config.ControllerConfig
+import com.jarvis.voice.mobile.config.httpBaseUrl
 import com.jarvis.voice.mobile.live.LiveAudioPort
 import com.jarvis.voice.shared.HeadState
 import com.jarvis.voice.shared.audio.LiveAudio
@@ -462,14 +463,7 @@ class JarvisController(
                 return
             }
             setState(HeadState.CONNECTING)
-            // Tollerante sullo schema: accetta ws://, wss://, http(s):// o solo host:porta.
-            val raw = config.url.trim()
-            val base = when {
-                raw.startsWith("ws://") -> "http://" + raw.removePrefix("ws://")
-                raw.startsWith("wss://") -> "https://" + raw.removePrefix("wss://")
-                raw.startsWith("http://") || raw.startsWith("https://") -> raw
-                else -> "http://$raw"
-            }
+            val base = httpBaseUrl(config.url)
             wsDeviceId = currentDeviceId()
             var url = "$base/ws/audio?device_id=$wsDeviceId"
             if (config.token.isNotBlank()) url += "&token=${config.token}"
