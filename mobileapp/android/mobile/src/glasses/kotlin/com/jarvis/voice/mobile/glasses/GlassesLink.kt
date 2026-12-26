@@ -203,6 +203,8 @@ object GlassesLink {
     const val MIN_SEND_INTERVAL_MS = 1_000L
     /** Dopo una card del menu Casa: solo testo e pulsanti, chi scorre non deve aspettare un secondo. */
     private const val HOME_SEND_GAP_MS = 120L
+    /** Card del menu Casa non arrivata sulla lente: si riprova dopo. */
+    private const val HOME_RETRY_MS = 500L
     /** Un ingresso arrivato prima del service (app appena aperta dal tile) vale per questo tempo. */
     private const val PENDING_START_TTL_MS = 15_000L
     /** Ingresso della notifica subito dopo l'avvio di quello in attesa: stessa intenzione. */
@@ -347,8 +349,8 @@ object GlassesLink {
     private val homeFlow: HomeMenuFlow by lazy { HomeMenuFlow(HomeMenuEnv(appCtx)) }
     @Volatile private var homeCard: LensCard? = null
     @Volatile private var homeOnLens: LensCard? = null
-    /** Bersaglio dei tocchi del touchpad in attesa, fissato all'arrivo (solo dal loop dei comandi). */
-    private val homeAims = HashMap<Long, HomeMenuFlow.Mira>()
+    /** Bersaglio dei tocchi del touchpad in attesa, fissato all'arrivo. */
+    private val homeAims = ConcurrentHashMap<Long, HomeMenuFlow.Mira>()
 
     /** Attese di "card mostrata davvero" per tag (risposta allo strumento, ack di D). */
     private val shownWaiters = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
@@ -2279,6 +2281,8 @@ object GlassesLink {
         if (navActive()) navRecovery.onUserOpen(SystemClock.elapsedRealtime())
         homeFlow.open(via, lensOn = session.status.value == GlassesSession.Status.READY && lastDecision?.card != null)
         refreshLensContentActive()
+        // Una lente appena fallita con questa stessa card si riprova: Marco l'ha chiesta adesso
+        lensRetryNow = true
         lensKick.trySend(Unit)
         return true
     }
@@ -2889,6 +2893,11 @@ object GlassesLink {
                 // Dopo la fine della navigazione non c'è il tick che fa riprovare: "Sei arrivato"
                 // resterebbe acceso per tutta la coda
                 if (!navOn) wakeForPace(SystemClock.elapsedRealtime() + NAV_DARK_HOLD_POLL_MS)
+            } else if (HomeCards.isHome(card)) {
+                // Senza un'altra card nessuno riproverebbe: sulla lente resterebbe il fuoco di prima e
+                // ogni tocco sarebbe ignorato
+                NavLog.i(HomeMenuFlow.TAG, "card non inviata (${s.lastSendError ?: "lente non pronta"}), riprovo")
+                wakeForPace(SystemClock.elapsedRealtime() + HOME_RETRY_MS)
             }
             if (navOn && card.isNav) {
                 // Invii lenti da troppo: sessione e lente rifatte una volta (sezione 9, esperimento

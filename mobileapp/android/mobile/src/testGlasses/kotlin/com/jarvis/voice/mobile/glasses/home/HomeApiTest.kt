@@ -133,6 +133,21 @@ class HomeApiTest {
         assertFalse(api.azione("g2", "casa_a", "c1", "on") is Esito.Fatto)
     }
 
+    @Test fun `connessione chiusa dal server fra due richieste - comando e vista vanno lo stesso`() {
+        // uvicorn chiude una connessione ferma dopo 5 s, OkHttp la ricontrolla solo dopo 10
+        server.enqueue(json("""{"esito":"fatto"}""").setSocketPolicy(SocketPolicy.DISCONNECT_AT_END))
+        assertEquals(Esito.Fatto, api.azione("g1", "casa_a", "c1", "off"))
+        Thread.sleep(100)
+        server.enqueue(json("""{"esito":"fatto"}"""))
+        assertEquals(Esito.Fatto, api.azione("g2", "casa_a", "c1", "on"))
+        server.enqueue(json(esempio).setSocketPolicy(SocketPolicy.DISCONNECT_AT_END))
+        assertTrue(api.vista(null, null) is Vista.Ok)
+        Thread.sleep(100)
+        server.enqueue(json(esempio))
+        assertTrue(api.vista(null, null) is Vista.Ok)
+        assertEquals(4, server.requestCount)
+    }
+
     @Test fun `comando lento o 5xx senza risposta di Jarvis - incerto`() {
         server.enqueue(json("""{"esito":"fatto"}""").setHeadersDelay(3, TimeUnit.SECONDS))
         assertEquals(Esito.Incerto, api.azione("g1", "casa_a", "c1", "off"))
