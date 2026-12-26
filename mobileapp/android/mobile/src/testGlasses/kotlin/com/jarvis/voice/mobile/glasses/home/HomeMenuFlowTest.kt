@@ -628,4 +628,58 @@ class HomeMenuFlowTest {
         for (l in b.log) for (v in vietate) assertFalse("$l contiene $v", v in l)
         assertTrue(b.log.last().startsWith("chiuso: sinistra"))
     }
+
+    // ── revisione ──
+
+    @Test fun `alla chiusura l'eco precede lo slot vuoto`() {
+        // Al contrario il pilota può vedere la card della live scaduta sotto il menu e chiudere la lente
+        apri(); f.close("test")
+        assertEquals(listOf("eco", "via"), b.eventi)
+    }
+
+    @Test fun `un'eccezione della fonte non lascia il menu in attesa`() {
+        b.risposta = { _, _ -> error("rotta") }
+        apri()
+        assertEquals("casa:errore", card().tag)
+        b.risposta = { _, _ -> Vista.Ok(CaseFinte.vista()) }
+        b.avanti(2_500)
+        assertEquals("casa:radice", card().tag)
+        giu(); fermo(); b.pinch(); fermo(); b.pinch(); fermo(); b.pinch(); fermo()
+        b.esitoAzione = { _, _ -> error("rotta") }
+        b.pinch(); fermo()
+        assertTrue(card().meta.startsWith(HomeMenuFlow.NON_SO))
+        assertEquals("Lume · accesa", voce())
+        assertEquals(1, b.azioni.size)
+    }
+
+    @Test fun `casa senza vista - riaprendo si torna a quella dove si trova Marco`() {
+        apri()
+        b.risposta = { casa, _ ->
+            if (casa == "casa_b") Vista.Errore("ha_offline", "Casa non raggiungibile") else Vista.Ok(CaseFinte.vista())
+        }
+        su(); su(); fermo()
+        assertEquals("Casa B", voce())
+        b.pinch(); fermo()
+        assertEquals("casa:errore", card().tag)
+        sinistra(); fermo()
+        assertFalse(f.active())
+        apri()
+        assertEquals("casa:radice", card().tag)
+        assertEquals("Casa A", card().title)
+    }
+
+    @Test fun `accese resta congelata anche dopo un errore passeggero`() {
+        apri(); b.pinch(); fermo()
+        b.pinch(); b.avanti(200)
+        b.aggiorna(CaseFinte.vista(rev = "r2", lume = false))
+        b.avanti(5_000)
+        assertEquals("Lume · spenta", voce())
+        val buona = b.risposta
+        b.risposta = { _, _ -> Vista.Errore("ha_offline", "Casa non raggiungibile") }
+        b.avanti(2_500)
+        b.risposta = buona
+        b.avanti(2_500)
+        assertEquals(listOf("Lume · spenta", "Piantana · Sala Rossa"), card().items)
+        assertEquals("Lume · spenta", voce())
+    }
 }

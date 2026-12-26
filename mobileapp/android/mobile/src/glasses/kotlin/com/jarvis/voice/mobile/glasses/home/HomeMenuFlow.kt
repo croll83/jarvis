@@ -90,6 +90,8 @@ class HomeMenuFlow(private val env: Env) {
     private var vista: HomeVista? = null
     /** Almeno una lettura riuscita da quando il menu è su questa casa: prima le righe non agiscono. */
     private var fresca = false
+    /** La vista mostrata è quella di prima dell'ingresso: con la nuova l'elenco delle accese si rifà. */
+    private var vecchia = false
     private var fallite = 0
     /** Perché adesso non si comanda niente ("Senza rete", l'errore del server); null = tutto bene. */
     private var guasto: String? = null
@@ -158,13 +160,16 @@ class HomeMenuFlow(private val env: Env) {
         conferma = null
         stato = Stato.CHIUSO
         nuovoGiro()
-        chiusoA = env.now()
+        val now = env.now()
+        // Una casa mai letta (spenta, senza rete) non si ricorda: riaprendo si sarebbe ancora lì
+        chiusoA = if (vista == null) 0L else now
         pubblicata = null
         paginaVista = null
         pulisci()
-        env.log("chiuso: $perche, aperto per ${(chiusoA - apertoA) / 1_000} s, pinch ignorati=$ignorati")
-        env.publish(null)
+        env.log("chiuso: $perche, aperto per ${(now - apertoA) / 1_000} s, pinch ignorati=$ignorati")
+        // Prima l'eco: rinnova la card della live, che scaduta sotto il menu farebbe spegnere la lente
         env.echo()
+        env.publish(null)
     }
 
     /** Dimentica tutto (cambio fra casa vera e Casa di prova). */
@@ -405,7 +410,7 @@ class HomeMenuFlow(private val env: Env) {
         disegna()
         val t0 = env.now()
         env.io {
-            val e = f.azione(gesto, casa, riga, op)
+            val e = sicuro(Esito.Incerto) { f.azione(gesto, casa, riga, op) }
             synchronized(lock) { esito(g, f, riga, op, e, env.now() - t0) }
         }
     }
@@ -466,7 +471,7 @@ class HomeMenuFlow(private val env: Env) {
             val t0 = env.now()
             inCorso[c.riga] = c.op
             env.io {
-                val e = f.conferma(c.id, true)
+                val e = sicuro(Esito.Incerto) { f.conferma(c.id, true) }
                 // Una conferma non ne chiede un'altra
                 synchronized(lock) { esito(g, f, c.riga, c.op, if (e is Esito.Conferma) Esito.Incerto else e, env.now() - t0) }
             }
@@ -482,6 +487,14 @@ class HomeMenuFlow(private val env: Env) {
         env.io { f.conferma(c.id, si) }
     }
 
+    /** Un'eccezione imprevista della fonte vale [altrimenti]: senza risposta il menu aspetterebbe per sempre. */
+    private fun <T> sicuro(altrimenti: T, block: () -> T): T = try {
+        block()
+    } catch (e: RuntimeException) {
+        env.log("errore interno: ${e.javaClass.simpleName}")
+        altrimenti
+    }
+
     // ── lettura ──
 
     private fun nuovoGiro() {
@@ -495,6 +508,7 @@ class HomeMenuFlow(private val env: Env) {
         val now = env.now()
         vista = casa?.let { viste[it] }?.takeIf { now - it.second < MEMORIA_MS }?.first
         fresca = false
+        vecchia = true
         guasto = null
         fallite = 0
         paginaVista = null
@@ -521,7 +535,7 @@ class HomeMenuFlow(private val env: Env) {
         rileggi = false
         lettureA = env.now()
         env.io {
-            val r = f.vista(c, rev)
+            val r = sicuro(Vista.SenzaRete) { f.vista(c, rev) }
             synchronized(lock) { if (g == giro) letta(c, r) }
         }
     }
@@ -533,12 +547,12 @@ class HomeMenuFlow(private val env: Env) {
             is Vista.Ok -> {
                 if (!fresca) env.log("vista in ${now - lettureA} ms, online=${r.vista.online}")
                 if (chiesta == null) casaQui = r.vista.casa
-                val prima = !fresca
                 casa = r.vista.casa
                 vista = r.vista
                 viste[r.vista.casa] = r.vista to now
                 buona()
-                sistema(prima)
+                sistema(rifai = vecchia)
+                vecchia = false
             }
             Vista.Uguale -> {
                 vista?.let { viste[it.casa] = it to now }

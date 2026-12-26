@@ -3,6 +3,7 @@ package com.jarvis.voice.mobile.glasses.home
 import com.jarvis.voice.mobile.glasses.home.HomeSource.Esito
 import com.jarvis.voice.mobile.glasses.home.HomeSource.Vista
 import okhttp3.Call
+import okhttp3.ConnectionPool
 import okhttp3.EventListener
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
@@ -34,10 +35,7 @@ class HomeApi(
     /** La richiesta è uscita dal telefono? Se no il comando di sicuro non è partito. */
     private class Partita { @Volatile var si = false }
 
-    // Di serie OkHttp ripete da solo una richiesta su una connessione caduta: un varco si
-    // aprirebbe due volte
     private val http = client.newBuilder()
-        .retryOnConnectionFailure(false)
         .followRedirects(false)
         .eventListenerFactory { call ->
             object : EventListener() {
@@ -46,7 +44,12 @@ class HomeApi(
         }
         .build()
     private val perVista = http.newBuilder().callTimeout(vistaMs, TimeUnit.MILLISECONDS).build()
+    // Di serie OkHttp ripete da solo una richiesta su una connessione caduta: un varco si aprirebbe
+    // due volte. E ogni comando ha una connessione sua: il server chiude quelle ferme da 5 s, OkHttp
+    // se ne accorge solo dopo 10, e in mezzo il comando andrebbe perso con un "non so se è partito"
     private val perComandi = http.newBuilder()
+        .retryOnConnectionFailure(false)
+        .connectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS))
         .callTimeout(comandoMs, TimeUnit.MILLISECONDS)
         .readTimeout(comandoMs, TimeUnit.MILLISECONDS)
         .build()

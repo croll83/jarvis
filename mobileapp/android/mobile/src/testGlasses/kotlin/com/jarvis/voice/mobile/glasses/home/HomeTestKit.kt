@@ -54,6 +54,8 @@ internal class BancoCasa(var lensMs: Long = 150, var reteMs: Long = 100) : HomeM
     val slot: LensCard? get() = pubblicate.lastOrNull()
     var lente: LensCard? = null
     var echi = 0
+    /** Ordine di "eco" e "via" (slot svuotato), come li riceve GlassesLink. */
+    val eventi = mutableListOf<String>()
     val log = mutableListOf<String>()
     var suggerimenti = 0
     var finta = false
@@ -96,6 +98,7 @@ internal class BancoCasa(var lensMs: Long = 150, var reteMs: Long = 100) : HomeM
     override fun prova() = finta
     override fun publish(card: LensCard?) {
         pubblicate += card
+        if (card == null) eventi += "via"
         schedule(lensMs) {
             // Il pilota manda sempre l'ultima card dello slot
             val c = slot
@@ -104,7 +107,7 @@ internal class BancoCasa(var lensMs: Long = 150, var reteMs: Long = 100) : HomeM
             if (c != null) flow.onShown(c, lensMs) else flow.onHidden()
         }
     }
-    override fun echo() { echi++ }
+    override fun echo() { echi++; eventi += "eco" }
     override fun controls() = comandi
     override fun hint() = suggerimenti-- > 0
     override fun log(line: String) { log += line }
