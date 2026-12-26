@@ -31,7 +31,10 @@
 # mentre lo script gira in background.
 set -uo pipefail
 
-FLASH_DIR="${FLASH_DIR:-/home/jarvis/flash-next}"
+# Cartella della ricetta di dark-jarvis (start.sh, stop.sh, logs/). Dal 2026-12-26
+# e' flash-nvidia; la precedente resta in ~/flash-next e, a vllm spento, si riaccende con
+# FLASH_DIR=/home/jarvis/flash-next gb10-mode llm
+FLASH_DIR="${FLASH_DIR:-/home/jarvis/flash-nvidia}"
 # /run e' root-only: lo script gira come jarvis (stesso utente della dashboard).
 STATE_DIR="${STATE_DIR:-/var/lib/gb10-mode}"
 [[ -d "$STATE_DIR" && -w "$STATE_DIR" ]] || STATE_DIR="${TMPDIR:-/tmp}/gb10-mode"
@@ -212,7 +215,7 @@ wait_until() {  # description timeout check_cmd...
 
 stop_vllm() {
     vllm_container_up || { log "vllm gia' spento"; return 0; }
-    log "spengo vllm ($VLLM_CONTAINER) via flash-next/stop.sh"
+    log "spengo vllm ($VLLM_CONTAINER) via $FLASH_DIR/stop.sh"
     state_write true stopping-vllm "spengo vllm"
     "$FLASH_DIR/stop.sh" 9>&- >>"$LOG_FILE" 2>&1 || log "stop.sh ha segnalato un errore (procedo, verifico sotto)"
     local waited=0
@@ -233,8 +236,8 @@ start_vllm() {
         log "ABORT: maestro ancora su, non accendo vllm"; return 1
     fi
     wait_mem "$MEM_FOR_VLLM" || return 1
-    log "avvio vllm via flash-next/start.sh (parametri da .env: ABLIT=1, PORT=30000)"
-    state_write true starting-vllm "avvio vllm (carica ~98 GiB, alcuni minuti)"
+    log "avvio vllm via $FLASH_DIR/start.sh"
+    state_write true starting-vllm "avvio vllm (circa 4 minuti)"
     ( cd "$FLASH_DIR" && exec ./start.sh ) 9>&- >>"$LOG_FILE" 2>&1 &
     local pid=$!
     # start.sh aspetta /health senza timeout proprio: allo scadere del nostro lo
