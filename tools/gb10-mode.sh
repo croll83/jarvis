@@ -3,8 +3,8 @@
 # (mutuamente esclusive).
 #
 # Il GB10 ha una pool di memoria UNIFICATA (~121 GiB) condivisa fra CPU e GPU.
-# Saturarla blocca il kernel senza OOM ne' log — e' gia' successo tre volte
-# (flash-next/docs/memory-incident-2026-09-04.md). Per questo le modalita'
+# Saturarla blocca il kernel senza OOM ne' log, e per ripartire bisogna staccare
+# la corrente. Per questo le modalita'
 # non si sovrappongono MAI: si spegne del tutto quella uscente, si attende che
 # la memoria sia davvero tornata libera, e solo allora si accende l'altra.
 # In caso di dubbio lo script ABORTISCE invece di forzare.
@@ -26,14 +26,13 @@
 # generazione dura ore: per questo non viene spento se ha job attivi, a meno
 # di --force.
 #
-# Lo switch e' sincrono e lungo (vllm carica ~98 GiB: diversi minuti). Il
+# Lo switch e' sincrono e lungo (vllm: circa 4 minuti). Il
 # progresso viene scritto in STATE_FILE cosi' la dashboard puo' fare polling
 # mentre lo script gira in background.
 set -uo pipefail
 
-# Cartella della ricetta di dark-jarvis (start.sh, stop.sh, logs/). Dal 2026-12-26
-# e' flash-nvidia; la precedente resta in ~/flash-next e, a vllm spento, si riaccende con
-# FLASH_DIR=/home/jarvis/flash-next gb10-mode llm
+# Cartella della ricetta di dark-jarvis (start.sh, stop.sh, logs/). Per provarne
+# un'altra, a vllm spento: FLASH_DIR=<cartella> gb10-mode llm
 FLASH_DIR="${FLASH_DIR:-/home/jarvis/flash-nvidia}"
 # /run e' root-only: lo script gira come jarvis (stesso utente della dashboard).
 STATE_DIR="${STATE_DIR:-/var/lib/gb10-mode}"
