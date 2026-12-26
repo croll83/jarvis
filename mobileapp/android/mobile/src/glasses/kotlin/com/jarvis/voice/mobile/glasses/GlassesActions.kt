@@ -13,8 +13,8 @@ import com.jarvis.voice.mobile.R
 import com.jarvis.voice.mobile.service.JarvisForegroundService
 
 /**
- * Ingressi degli occhiali dalle notifiche (build "glasses"): azioni "Occhiali: parla" e
- * "Occhiali: live" nella notifica del foreground service, e la notifica "premi Parla" quando
+ * Ingressi degli occhiali dalle notifiche (build "glasses"): azioni "Occhiali: parla", "Occhiali:
+ * live" e "Occhiali: casa" nella notifica del foreground service, e la notifica "premi Parla" quando
  * un ingresso trova il servizio senza microfono.
  *
  * Fase 0, T6b (DAT-FASE0.md): dalla schermata di blocco il microfono parte solo da un'azione che
@@ -33,7 +33,7 @@ import com.jarvis.voice.mobile.service.JarvisForegroundService
 object GlassesActions {
     private const val TAG = "GlassesActions"
 
-    /** Azione dell'intent del foreground service: avvia turno o live degli occhiali. */
+    /** Azione dell'intent del foreground service: avvia turno, live o menu Casa degli occhiali. */
     const val ACTION_START = "com.jarvis.voice.glasses.START"
     private const val EXTRA_MODE = "glasses_mode"
 
@@ -54,9 +54,11 @@ object GlassesActions {
     }
 
     /** Azioni nella notifica del foreground service. */
-    fun actions(context: Context): List<NotificationCompat.Action> = listOf(
+    fun actions(context: Context): List<NotificationCompat.Action> = listOfNotNull(
         action(context, GlassesLink.Mode.TURN, "Occhiali: parla"),
         action(context, GlassesLink.Mode.LIVE, "Occhiali: live"),
+        // Menu Casa sulla lente: niente microfono, va anche a telefono bloccato
+        action(context, GlassesLink.Mode.HOME, "Occhiali: casa").takeIf { GlassesPrefs(context).home },
     )
 
     private fun action(context: Context, mode: GlassesLink.Mode, label: String): NotificationCompat.Action =
@@ -67,7 +69,7 @@ object GlassesActions {
     private fun pending(context: Context, mode: GlassesLink.Mode): PendingIntent =
         PendingIntent.getForegroundService(
             context,
-            if (mode == GlassesLink.Mode.LIVE) 2 else 1,
+            when (mode) { GlassesLink.Mode.TURN -> 1; GlassesLink.Mode.LIVE -> 2; GlassesLink.Mode.HOME -> 3 },
             Intent(context, JarvisForegroundService::class.java).setAction(ACTION_START).putExtra(EXTRA_MODE, mode.name),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
@@ -77,7 +79,7 @@ object GlassesActions {
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.createNotificationChannel(
             NotificationChannel(CHANNEL_SERVICE, "Jarvis e occhiali", NotificationManager.IMPORTANCE_DEFAULT).apply {
-                description = "Notifica di Jarvis attivo, con \"Occhiali: parla\" e \"Occhiali: live\" anche dalla schermata di blocco"
+                description = "Notifica di Jarvis attivo, con \"Occhiali: parla\", \"Occhiali: live\" e \"Occhiali: casa\" anche dalla schermata di blocco"
                 setSound(null, null)
                 enableVibration(false)
                 setShowBadge(false)

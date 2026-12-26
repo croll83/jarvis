@@ -66,6 +66,7 @@ fun GlassesSettingsScreen(resumeTick: Int, onWizard: () -> Unit, onClose: () -> 
     var controls by remember { mutableStateOf(prefs.glassesControls) }
     var cameraOn by remember { mutableStateOf(prefs.cameraEnabled) }
     var lensFromJarvis by remember { mutableStateOf(prefs.lensFromJarvis) }
+    var home by remember { mutableStateOf(prefs.home) }
     // Tenuto qui: chiudere il gruppo non perde quello che si sta scrivendo né interrompe una richiesta
     val remote = rememberRemoteForm(resumeTick)
 
@@ -77,7 +78,7 @@ fun GlassesSettingsScreen(resumeTick: Int, onWizard: () -> Unit, onClose: () -> 
             summary = "Pulsante rapido: ${tileMode.label()}. Hey Meta: ${voiceMode.label()}",
         ) {
             StartGroup(
-                tileMode, { tileMode = it; prefs.tileMode = it },
+                home, tileMode, { tileMode = it; prefs.tileMode = it },
                 voiceMode, { voiceMode = it; prefs.voiceLaunchMode = it },
             )
         }
@@ -99,8 +100,18 @@ fun GlassesSettingsScreen(resumeTick: Int, onWizard: () -> Unit, onClose: () -> 
 
         CollapsibleGroup(
             "Lente",
-            summary = "Contenuti ${onOff(lensFromJarvis, "accesi", "spenti")}, spegnimento automatico",
-        ) { LensGroup(lensFromJarvis) { lensFromJarvis = it; prefs.lensFromJarvis = it } }
+            summary = "Casa ${onOff(home, "accesa", "spenta")}, contenuti ${onOff(lensFromJarvis, "accesi", "spenti")}",
+        ) {
+            SwitchRow(
+                title = "Casa sugli occhiali",
+                subtitle = "Il menu della casa sulla lente: luci, scenari e letture. Si apre con uno swipe a destra nella live " +
+                    "o sulla mappa, dal pulsante rapido, dalla notifica o dalle impostazioni di Jarvis. Swipe su e giù scorre, " +
+                    "pinch sceglie, a sinistra si torna indietro. Spento: spariscono ingressi e swipe.",
+                checked = home,
+                onChange = { home = it; GlassesLink.setHome(it); tileMode = prefs.tileMode },
+            )
+            LensGroup(lensFromJarvis) { lensFromJarvis = it; prefs.lensFromJarvis = it }
+        }
 
         CollapsibleGroup("Telecomando", summary = remoteSummary()) { RemoteSettingsSection(resumeTick, remote) }
 
@@ -115,7 +126,11 @@ fun GlassesSettingsScreen(resumeTick: Int, onWizard: () -> Unit, onClose: () -> 
 
 private fun onOff(on: Boolean, yes: String, no: String) = if (on) yes else no
 
-private fun GlassesLink.Mode.label() = if (this == GlassesLink.Mode.LIVE) "Live" else "Parla"
+private fun GlassesLink.Mode.label() = when (this) {
+    GlassesLink.Mode.LIVE -> "Live"
+    GlassesLink.Mode.TURN -> "Parla"
+    GlassesLink.Mode.HOME -> "Casa"
+}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -191,18 +206,22 @@ private fun StatusGroup(onWizard: () -> Unit) {
 
 @Composable
 private fun StartGroup(
-    tileMode: GlassesLink.Mode, onTileMode: (GlassesLink.Mode) -> Unit,
+    home: Boolean, tileMode: GlassesLink.Mode, onTileMode: (GlassesLink.Mode) -> Unit,
     voiceMode: GlassesLink.Mode, onVoiceMode: (GlassesLink.Mode) -> Unit,
 ) {
     GroupLabel("Pulsante rapido \"Jarvis occhiali\"")
-    Hint("Cosa fa nelle Impostazioni rapide di Android. Se Jarvis sta già ascoltando o parlando, lo ferma.")
+    Hint(
+        "Cosa fa nelle Impostazioni rapide di Android. Se Jarvis sta già ascoltando o parlando, lo ferma" +
+            (if (home) " (Casa invece si apre sopra)." else ".")
+    )
     for (m in GlassesLink.Mode.values()) {
+        if (m == GlassesLink.Mode.HOME && !home) continue
         ChoiceRow(
             title = m.label(),
-            subtitle = if (m == GlassesLink.Mode.LIVE) {
-                "Conversazione continua; se Jarvis non può aprirla, una domanda sola"
-            } else {
-                "Una domanda sola, come il tocco sul volto"
+            subtitle = when (m) {
+                GlassesLink.Mode.LIVE -> "Conversazione continua; se Jarvis non può aprirla, una domanda sola"
+                GlassesLink.Mode.TURN -> "Una domanda sola, come il tocco sul volto"
+                GlassesLink.Mode.HOME -> "Il menu della casa sulla lente, senza microfono"
             },
             selected = tileMode == m,
             onSelect = { onTileMode(m) },
@@ -216,7 +235,7 @@ private fun StartGroup(
             "Jarvis). Se Jarvis non parte da solo, accendi \"Mostra sopra altre app\" (qui sotto, in Telecomando) o " +
             "tocca la notifica \"premi Live\"."
     )
-    for (m in GlassesLink.Mode.values()) {
+    for (m in GlassesLink.VOICE_MODES) {
         ChoiceRow(
             title = m.label(),
             subtitle = if (m == GlassesLink.Mode.LIVE) "Conversazione continua, con la fotocamera pronta" else "Una domanda sola",
@@ -340,6 +359,7 @@ private fun ColumnScope.GlassesDevSection(resumeTick: Int) {
     var glassesId by remember(resumeTick) { mutableStateOf(config.glassesDeviceId) }
     var idSaved by remember { mutableStateOf(false) }
     var hfp by remember { mutableStateOf(prefs.hfpRoute) }
+    var homeProva by remember { mutableStateOf(prefs.homeProva) }
     var restored by remember { mutableStateOf(false) }
 
     GroupLabel("Stato tecnico")
@@ -385,17 +405,26 @@ private fun ColumnScope.GlassesDevSection(resumeTick: Int) {
         checked = hfp,
         onChange = { hfp = it; restored = false; prefs.hfpRoute = it; RemoteControl.refreshState() },
     )
+    SwitchRow(
+        title = "Casa di prova",
+        subtitle = "Il menu Casa sulla lente con due case inventate: stessi gesti e stessi ingressi, nessuna rete e nessun " +
+            "comando vero. Ogni titolo comincia con PROVA. Spenta (consigliato) = la casa vera.",
+        checked = homeProva,
+        onChange = { homeProva = it; restored = false; GlassesLink.setHomeProva(it) },
+    )
 
     Spacer(Modifier.height(8.dp))
     OutlinedButton(onClick = {
         hfp = true
         prefs.hfpRoute = true
+        homeProva = false
+        GlassesLink.setHomeProva(false)
         RemoteControl.refreshState()
         restored = true
     }, modifier = Modifier.heightIn(min = 48.dp)) { Text("Ripristina i valori consigliati") }
     Hint(
-        if (restored) "Fatto: HFP acceso. Il device_id resta com'è."
-        else "HFP acceso; il device_id non si tocca."
+        if (restored) "Fatto: HFP acceso, Casa di prova spenta. Il device_id resta com'è."
+        else "HFP acceso, Casa di prova spenta; il device_id non si tocca."
     )
 }
 

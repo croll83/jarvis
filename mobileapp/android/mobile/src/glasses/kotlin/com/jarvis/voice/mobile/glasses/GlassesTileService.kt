@@ -19,6 +19,7 @@ import kotlinx.coroutines.launch
 /**
  * Tile "Jarvis occhiali" nelle Impostazioni rapide. Un tocco avvia la live (o il turno classico,
  * da impostazioni) sugli occhiali; con una live o un turno in corso vale come un tap (li chiude).
+ * Da impostazioni può invece aprire il menu Casa sulla lente, che non tocca turno e live.
  *
  * Con il foreground service già attivo e con il microfono parte subito; altrimenti apre l'app,
  * perché Android concede il microfono a un service avviato da un'app visibile, e l'ingresso parte
@@ -82,7 +83,11 @@ class GlassesTileService : TileService() {
                 live -> "Live in corso"
                 busy -> "In ascolto"
                 ss == GlassesSession.Status.RECONNECTING -> "Riaggancio..."
-                else -> if (GlassesLink.prefs.tileMode == GlassesLink.Mode.LIVE) "Avvia live" else "Parla"
+                else -> when (GlassesLink.prefs.tileMode) {
+                    GlassesLink.Mode.LIVE -> "Avvia live"
+                    GlassesLink.Mode.TURN -> "Parla"
+                    GlassesLink.Mode.HOME -> "Apri Casa"
+                }
             }
         }
         tile.updateTile()

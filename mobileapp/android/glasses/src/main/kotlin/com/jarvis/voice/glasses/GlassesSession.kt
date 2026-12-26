@@ -1028,10 +1028,11 @@ class GlassesSession(private val scope: CoroutineScope) {
                 flexBox(direction = Direction.COLUMN, gap = 8) {
                     card.items.forEachIndexed { i, voce ->
                         val tap = { onItemTapped?.invoke(card, i); Unit }
+                        val icona = card.itemIcons.getOrNull(i)?.let { homeIcon(it) }
                         if (i == card.focus) {
-                            button(voce, style = ButtonStyle.PRIMARY, onClick = tap, actionRole = ActionRole.PRIMARY)
+                            button(voce, style = ButtonStyle.PRIMARY, iconName = icona, onClick = tap, actionRole = ActionRole.PRIMARY)
                         } else {
-                            button(voce, style = ButtonStyle.SECONDARY, onClick = tap)
+                            button(voce, style = ButtonStyle.SECONDARY, iconName = icona, onClick = tap)
                         }
                     }
                 }
@@ -1052,7 +1053,16 @@ class GlassesSession(private val scope: CoroutineScope) {
                             button(yesLabel, style = ButtonStyle.SECONDARY, iconName = IconName.CHECKMARK, onClick = yes)
                         }
                     }
-                    choices -> button(close, style = ButtonStyle.SECONDARY, iconName = IconName.X, onClick = { onCloseTapped?.invoke(card) })
+                    choices -> {
+                        val icona = if (card.backLabel) IconName.ARROW_LEFT else IconName.X
+                        // Menu Casa: anche il tasto in fondo prende il fuoco
+                        if (card.focus == card.items.size) {
+                            button(close, style = ButtonStyle.PRIMARY, iconName = icona,
+                                onClick = { onCloseTapped?.invoke(card) }, actionRole = ActionRole.PRIMARY)
+                        } else {
+                            button(close, style = ButtonStyle.SECONDARY, iconName = icona, onClick = { onCloseTapped?.invoke(card) })
+                        }
+                    }
                     card.actionLabel.isNotEmpty() -> {
                         button(
                             card.actionLabel,
@@ -1170,9 +1180,14 @@ class GlassesSession(private val scope: CoroutineScope) {
     private fun LensCard.headerIcon(): IconName? {
         if (iconKey.isNotEmpty()) {
             LensContent.ICONS[iconKey]?.let { n -> runCatching { IconName.valueOf(n) }.getOrNull() }?.let { return it }
+            if (HomeCards.isHome(tag)) homeIcon(iconKey)?.let { return it }
         }
         return icon.iconName()
     }
+
+    /** Icona del menu Casa dalla chiave di [LensContent.HOME_ICONS]. */
+    private fun homeIcon(key: String): IconName? =
+        LensContent.HOME_ICONS[key]?.let { n -> runCatching { IconName.valueOf(n) }.getOrNull() }
 
     private fun LensCard.actionIconName(): IconName = when (actionLabel) {
         LensStatus.ACTION_MUTE -> IconName.SPEECH_BUBBLE_OFF

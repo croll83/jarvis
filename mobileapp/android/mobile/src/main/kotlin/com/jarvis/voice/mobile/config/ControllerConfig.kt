@@ -25,3 +25,17 @@ interface ControllerConfig {
 
     fun cacheLiveOnWake(deviceId: String, enabled: Boolean) {}
 }
+
+/**
+ * Base HTTP dell'orchestrator dall'indirizzo scritto nelle impostazioni. Tollerante sullo schema:
+ * accetta ws://, wss://, http(s):// o solo host:porta. Senza percorso né barra finale aggiunti.
+ */
+fun httpBaseUrl(url: String): String {
+    val raw = url.trim()
+    return when {
+        raw.startsWith("ws://") -> "http://" + raw.removePrefix("ws://")
+        raw.startsWith("wss://") -> "https://" + raw.removePrefix("wss://")
+        raw.startsWith("http://") || raw.startsWith("https://") -> raw
+        else -> "http://$raw"
+    }
+}

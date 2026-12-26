@@ -41,7 +41,7 @@ data class LensCard(
     val items: List<String> = emptyList(),
     /** Lista con scelta: le voci sono pulsanti e il tocco ne sceglie una. */
     val selectable: Boolean = false,
-    /** Pulsante col fuoco (ActionRole.PRIMARY): voce della lista, oppure [ConfirmFocus]. */
+    /** Pulsante col fuoco (ActionRole.PRIMARY): voce della lista (`items.size` = tasto in fondo), oppure [ConfirmFocus]. */
     val focus: Int = 0,
     /** Immagine (JPEG o PNG) del contenuto, decodificata e scalata a 320 px al momento del disegno. */
     val imageJpeg: ByteArray? = null,
@@ -70,6 +70,15 @@ data class LensCard(
      * 300 px): per le misure del ritmo, separate fra piccola e piena. Il renderer non lo usa.
      */
     val navSmall: Boolean = false,
+    /** Icona di ogni voce di [items], chiavi di [LensContent.HOME_ICONS]; vuota o mancante = nessuna (menu Casa). */
+    val itemIcons: List<String> = emptyList(),
+    /**
+     * Cosa fa ogni voce di [items] (menu Casa): non si disegna, serve a sapere quale riga e quale
+     * operazione erano sulla lente al momento del tocco.
+     */
+    val itemKeys: List<String> = emptyList(),
+    /** Il tasto in fondo a una lista torna indietro (freccia) invece di chiudere. */
+    val backLabel: Boolean = false,
 ) {
     /**
      * [NAV] e [NAV_STRIP] non passano da [LensEmphasis] (a 1 Hz il lampeggio sarebbe uno
@@ -79,6 +88,11 @@ data class LensCard(
 
     /** Card di navigazione: [Kind.NAV] o [Kind.NAV_STRIP]. */
     val isNav: Boolean get() = kind == Kind.NAV || kind == Kind.NAV_STRIP
+
+    companion object {
+        /** Tag delle card del menu Casa: `casa:<pagina>`, `casa:conf:<id>` (vedi [HomeCards]). */
+        const val HOME_TAG_PREFIX = "casa:"
+    }
 }
 
 /** Stato di Jarvis (stesso controller del telefono) tradotto in una card per la lente. */

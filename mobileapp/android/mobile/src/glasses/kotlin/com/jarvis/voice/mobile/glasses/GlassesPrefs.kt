@@ -42,10 +42,10 @@ class GlassesPrefs(context: Context) {
 
     fun setConfirmed(check: String, v: Boolean) = prefs.edit().putBoolean(KEY_CHECK_PREFIX + check, v).apply()
 
-    /** Cosa avvia il tile e l'ingresso principale: sessione live (default) o turno classico. */
+    /** Cosa avvia il tile e l'ingresso principale: sessione live (default), turno classico o menu Casa. */
     var tileMode: GlassesLink.Mode
         get() = runCatching { GlassesLink.Mode.valueOf(prefs.getString(KEY_TILE_MODE, null) ?: "") }
-            .getOrDefault(GlassesLink.Mode.LIVE)
+            .getOrNull()?.takeIf { it != GlassesLink.Mode.HOME || home } ?: GlassesLink.Mode.LIVE
         set(v) = prefs.edit().putString(KEY_TILE_MODE, v.name).apply()
 
     /**
@@ -54,8 +54,8 @@ class GlassesPrefs(context: Context) {
      * la fotocamera pronta) o turno classico.
      */
     var voiceLaunchMode: GlassesLink.Mode
-        get() = runCatching { GlassesLink.Mode.valueOf(prefs.getString(KEY_VOICE_LAUNCH_MODE, null) ?: "") }
-            .getOrDefault(GlassesLink.Mode.LIVE)
+        get() = GlassesLink.VOICE_MODES.firstOrNull { it.name == prefs.getString(KEY_VOICE_LAUNCH_MODE, null) }
+            ?: GlassesLink.Mode.LIVE
         set(v) = prefs.edit().putString(KEY_VOICE_LAUNCH_MODE, v.name).apply()
 
     /**
@@ -123,6 +123,24 @@ class GlassesPrefs(context: Context) {
     var phoneLocation: Boolean
         get() = prefs.getBoolean(KEY_PHONE_LOCATION, true)
         set(v) = prefs.edit().putBoolean(KEY_PHONE_LOCATION, v).apply()
+
+    /**
+     * "Casa sugli occhiali" (DESIGN-casa-occhiali.md): menu della casa sulla lente. Spento = spariscono
+     * gli ingressi e lo swipe a destra torna quello di prima.
+     */
+    var home: Boolean
+        get() = prefs.getBoolean(KEY_HOME, true)
+        set(v) = prefs.edit().putBoolean(KEY_HOME, v).apply()
+
+    /** "Casa di prova" (area Sviluppo): il menu Casa con due case inventate, senza rete. */
+    var homeProva: Boolean
+        get() = DevOptions.or(false) { prefs.getBoolean(KEY_HOME_PROVA, false) }
+        set(v) = prefs.edit().putBoolean(KEY_HOME_PROVA, v).apply()
+
+    /** Aperture del menu Casa in cui mostrare ancora il suggerimento sui gesti. */
+    var homeHints: Int
+        get() = prefs.getInt(KEY_HOME_HINTS, HOME_HINTS)
+        set(v) = prefs.edit().putInt(KEY_HOME_HINTS, v).apply()
 
     /** Secondi in cui una scheda mostrata da Gemini nella live resta sulla lente senza novità. */
     var lensContentS: Int
@@ -214,6 +232,10 @@ class GlassesPrefs(context: Context) {
         private const val KEY_CAMERA_READY = "camera_ready_in_live"
         private const val KEY_LENS_FROM_JARVIS = "lens_from_jarvis"
         private const val KEY_NAV_VOICE = "nav_voice"
+        private const val KEY_HOME = "home_menu"
+        private const val KEY_HOME_PROVA = "home_prova"
+        private const val KEY_HOME_HINTS = "home_hints"
+        private const val HOME_HINTS = 5
         private const val KEY_LENS_CONTENT_S = "lens_content_s"
         private const val KEY_PHONE_LOCATION = "phone_location"
         private const val KEY_REMOTE_ENABLED = "remote_enabled"

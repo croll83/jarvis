@@ -26,10 +26,14 @@ class PendingStart<M : Any>(
         pending = mode to clock()
     }
 
-    /** Ingresso in attesa da avviare adesso (null = nessuno, o scaduto); lo toglie dall'attesa. */
+    /**
+     * Ingresso in attesa da avviare adesso (null = nessuno, o scaduto); lo toglie dall'attesa. Se
+     * [ready] dice che non è ancora il momento resta in attesa.
+     */
     @Synchronized
-    fun take(): M? {
+    fun take(ready: (M) -> Boolean = { true }): M? {
         val (mode, at) = pending ?: return null
+        if (!ready(mode)) return null
         pending = null
         val now = clock()
         if (now - at >= ttlMs) return null

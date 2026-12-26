@@ -226,4 +226,41 @@ class GlassesControlsTest {
         // Una card sopra: decide la card
         assertEquals(null, GlassesControls.decideNavBack(LensLayer.CONTENT, busy = false, live = false, dark = true))
     }
+
+    // ── menu Casa ──
+
+    @Test fun destraInLiveApreCasaSoloAllUltimaPagina() {
+        fun decide(enabled: Boolean, page: Int, pages: Int, since: Long = 60_000) = GlassesControls.decide(
+            nav(Direction.RIGHT), true, HeadState.LISTENING, homeSwipe = GlassesControls.homeSwipe(enabled, page, pages, since),
+        )
+        assertEquals(Action.OPEN_HOME, decide(true, 0, 1))
+        assertEquals(Action.PAGE_NEXT, decide(true, 1, 3))
+        assertEquals(Action.OPEN_HOME, decide(true, 2, 3))
+        // appena arrivati all'ultima pagina: uno swipe di troppo non apre la casa
+        assertEquals(Action.PAGE_NEXT, decide(true, 2, 3, since = 400))
+        assertEquals(Action.OPEN_HOME, decide(true, 2, 3, since = GlassesControls.HOME_AFTER_PAGE_MS))
+        // interruttore spento: come prima
+        assertEquals(Action.PAGE_NEXT, decide(false, 0, 1))
+    }
+
+    @Test fun gliAltriVersiEIlRiposoNonCambiano() {
+        for (d in listOf(Direction.UP, Direction.DOWN, Direction.LEFT)) {
+            assertEquals(
+                GlassesControls.decide(nav(d), true, HeadState.LISTENING),
+                GlassesControls.decide(nav(d), true, HeadState.LISTENING, homeSwipe = true),
+            )
+        }
+        assertEquals(Action.PAGE_NEXT, GlassesControls.decide(nav(Direction.RIGHT), false, HeadState.IDLE, homeSwipe = true))
+        assertEquals(Action.PAGE_NEXT, GlassesControls.decide(nav(Direction.RIGHT), false, HeadState.SPEAKING, homeSwipe = true))
+    }
+
+    @Test fun destraSullaMappaApreCasa() {
+        for (l in listOf(LensLayer.NAV, LensLayer.MANEUVER)) {
+            assertEquals(Action.OPEN_HOME, GlassesControls.decideNavSwipe(Direction.RIGHT, l, busy = false, ready = true, home = true))
+            assertEquals(Action.NONE, GlassesControls.decideNavSwipe(Direction.LEFT, l, busy = false, ready = true, home = true))
+            assertEquals(Action.ASK_STOP_NAV, GlassesControls.decideNavSwipe(Direction.DOWN, l, busy = false, ready = true, home = true))
+            assertEquals(Action.NONE, GlassesControls.decideNavSwipe(Direction.RIGHT, l, busy = false, ready = true))
+        }
+        assertEquals(null, GlassesControls.decideNavSwipe(Direction.RIGHT, LensLayer.LIVE, busy = true, ready = true, home = true))
+    }
 }

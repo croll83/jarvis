@@ -53,4 +53,14 @@ class PendingStartTest {
     @Test fun noPending_neverEcho() {
         assertFalse(gate().notificationIsEcho(busy = true))
     }
+
+    /** Il menu Casa non vuole il microfono: parte appena c'è il service; una live resta in attesa. */
+    @Test fun ready_keepsWhatCannotStartYet() {
+        val g = gate()
+        g.park(GlassesLink.Mode.LIVE)
+        assertNull(g.take { it == GlassesLink.Mode.HOME })
+        assertEquals(GlassesLink.Mode.LIVE, g.take())
+        g.park(GlassesLink.Mode.HOME)
+        assertEquals(GlassesLink.Mode.HOME, g.take { it == GlassesLink.Mode.HOME })
+    }
 }

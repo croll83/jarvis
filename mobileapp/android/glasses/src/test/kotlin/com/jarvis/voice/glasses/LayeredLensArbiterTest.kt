@@ -416,4 +416,33 @@ class LayeredLensArbiterTest {
         // Preferenza spenta: tratto lungo = niente sulla lente
         assertNull(LayeredLensArbiter().decide(input(nav = kept().copy(keepDark = false))).card)
     }
+
+    // ── menu Casa: un contenuto con scelta, l'arbitro non lo conosce ──
+
+    private val menu = HomeCards.list("s.rossa", "Sala Rossa", "", listOf(HomeCards.Row("r1:off", "Lume · accesa")), 0, 0, false)
+
+    @Test fun menuCasa_copreLiveEMappa_laManovraLoCopre() {
+        val a = LayeredLensArbiter()
+        assertEquals(LensLayer.CONTENT, a.decide(input(content = menu, choose = true, live = live)).layer)
+        val fuori = a.decide(input(nav = far(), content = menu, choose = true, live = live))
+        assertEquals(menu, fuori.card)
+        val dentro = a.decide(input(now = t0 + 1_000, nav = near(), content = menu, choose = true, live = live))
+        assertEquals(full, dentro.card)
+        assertTrue(dentro.contentDeferred)
+        assertEquals(menu, a.decide(input(now = t0 + 2_000, nav = far(), content = menu, choose = true, live = live)).card)
+    }
+
+    @Test fun menuCasa_nonScadeConLaNavigazione() {
+        val a = LayeredLensArbiter()
+        for (i in 0..50) assertEquals(menu, a.decide(input(now = t0 + i * 1_000L, nav = far(), content = menu, choose = true)).card)
+        assertFalse(a.isContentRetired(menu.tag))
+    }
+
+    @Test fun menuCasa_sottoConfermaDellaLiveEAvviso() {
+        val a = LayeredLensArbiter()
+        assertEquals(confirm, a.decide(input(confirm = confirm, content = menu, choose = true, live = live)).card)
+        assertEquals(alert, a.decide(input(alert = alert, content = menu, choose = true, live = live)).card)
+        assertEquals(LensLayer.CONFIRM, a.decide(input(nav = far(), confirm = confirm, content = menu, choose = true)).layer)
+        assertEquals(LensLayer.ALERT, a.decide(input(nav = far(), alert = alert, content = menu, choose = true)).layer)
+    }
 }
