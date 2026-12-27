@@ -273,7 +273,7 @@ Contro i doppi invii, due livelli:
    e nonce nuovi; se la prima era arrivata, il servizio risponde con il suo esito senza
    un secondo messaggio al telefono. Riprova è un'intenzione nuova (`once` nuovo). Oltre
    20 s dall'invio non si ripete più: la pagina può restare ferma sotto la sessione della
-   lente, e al ritorno riaprirebbe un menu o una live già chiusi.
+   lente, e al ritorno riaprirebbe un menu o una live già chiusi: dice "Esito non ricevuto".
 
 **Uscita dopo l'esito (0.6.3).** Una Web App a un'icona non serve più dopo l'invio, e
 restava sulla lente finché Marco non la chiudeva a mano (Back due volte: menu del

@@ -16,6 +16,8 @@ var CLOSE_MS = 1500;
 var IDLE_MS = 20000;
 // oltre, un comando rimasto senza risposta non si ripete più da solo
 var RETRY_MS = 20000;
+// risposta più lenta di così: niente misura dell'orologio
+var SKEW_MS = 4000;
 var enc = new TextEncoder();
 
 function b64u(buf) {
@@ -196,8 +198,9 @@ async function post(path, body, headers, ms) {
     var res = await fetch(path, { method: 'POST', headers: h, body: body, signal: ctl.signal,
       cache: 'no-store', credentials: 'omit' });
     var t1 = Date.now(), d = Date.parse(res.headers.get('Date') || '');
-    // Date ha la risoluzione del secondo: se ne prende il centro
-    if (!isNaN(d)) setSkew(d + 500 - (t0 + t1) / 2);
+    // Date ha la risoluzione del secondo: se ne prende il centro. Una risposta lenta (casa, pagina
+    // ferma sotto la lente) non dice quando è partita: sposterebbe l'orologio
+    if (!isNaN(d) && t1 - t0 < SKEW_MS) setSkew(d + 500 - (t0 + t1) / 2);
     var data = null;
     try { data = await res.json(); } catch (e) { /* non JSON */ }
     // 401 "ts": firma buona ma orario fuori finestra; "now" = ora del servizio
@@ -245,7 +248,7 @@ async function act(cmd) {
   markSet(LAST, { t: t0, cmd: cmd });
   if (mine) markSet(cmd, { t: t0, txt: '' });
   say(cmd === 'stop' ? 'Inviato' : 'Inviato, sveglio il telefono');
-  var txt, ok = false;
+  var txt, ok = false, late = false;
   try {
     var r;
     try { r = await sendCmd(cmd, false, once); } catch (e) {
@@ -253,7 +256,8 @@ async function act(cmd) {
       say('Rete instabile, riprovo');
       await sleep(1000);
       // pagina rimasta ferma sotto la lente (menu Casa aperto a lungo): adesso lo riaprirebbe
-      if (Date.now() - t0 > RETRY_MS) throw e;
+      late = Date.now() - t0 > RETRY_MS;
+      if (late) throw e;
       r = await sendCmd(cmd, false, once);
     }
     if (r.status === 200 && r.data) {
@@ -261,7 +265,7 @@ async function act(cmd) {
       ok = !!r.data.ok;
       txt = ok ? DONE[cmd] : (REASONS[cmd + ':' + r.data.reason] || REASONS[r.data.reason] || 'Errore');
     } else txt = failText(r);
-  } catch (e) { txt = 'Rete non disponibile'; }
+  } catch (e) { txt = late ? 'Esito non ricevuto' : 'Rete non disponibile'; }
   say(txt);
   if (mine) markSet(cmd, { t: Date.now(), txt: txt });
   busy = false;
