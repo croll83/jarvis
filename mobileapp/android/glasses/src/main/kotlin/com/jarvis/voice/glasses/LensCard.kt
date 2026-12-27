@@ -47,7 +47,7 @@ data class LensCard(
     val imageJpeg: ByteArray? = null,
     /** Chi ha prodotto la card: req_id dello strumento, id del contenuto, id della conferma, turno della live. */
     val tag: String = "",
-    /** Icona del contenuto, valore di [LensContent.ICONS]; vuoto = [icon]. */
+    /** Icona del contenuto, valore di [LensContent.ICONS] (menu Casa: nome di `IconName`); vuoto = [icon]. */
     val iconKey: String = "",
     /**
      * Fotogramma della navigazione, solo per [Kind.NAV] (600x600 o 600x520 col tasto, anche per
@@ -70,13 +70,15 @@ data class LensCard(
      * 300 px): per le misure del ritmo, separate fra piccola e piena. Il renderer non lo usa.
      */
     val navSmall: Boolean = false,
-    /** Icona di ogni voce di [items], chiavi di [LensContent.HOME_ICONS]; vuota o mancante = nessuna (menu Casa). */
+    /** Icona di ogni voce di [items], nomi di `IconName`; vuota o mancante = nessuna (menu Casa). */
     val itemIcons: List<String> = emptyList(),
     /**
      * Cosa fa ogni voce di [items] (menu Casa): non si disegna, serve a sapere quale riga e quale
      * operazione erano sulla lente al momento del tocco.
      */
     val itemKeys: List<String> = emptyList(),
+    /** Voci spente (menu Casa): pulsante col solo bordo. Mancante = no. */
+    val itemOff: List<Boolean> = emptyList(),
     /** Il tasto in fondo a una lista torna indietro (freccia) invece di chiudere. */
     val backLabel: Boolean = false,
 ) {

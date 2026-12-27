@@ -1032,7 +1032,8 @@ class GlassesSession(private val scope: CoroutineScope) {
                         if (i == card.focus) {
                             button(voce, style = ButtonStyle.PRIMARY, iconName = icona, onClick = tap, actionRole = ActionRole.PRIMARY)
                         } else {
-                            button(voce, style = ButtonStyle.SECONDARY, iconName = icona, onClick = tap)
+                            val stile = if (card.itemOff.getOrNull(i) == true) ButtonStyle.OUTLINE else ButtonStyle.SECONDARY
+                            button(voce, style = stile, iconName = icona, onClick = tap)
                         }
                     }
                 }
@@ -1043,7 +1044,7 @@ class GlassesSession(private val scope: CoroutineScope) {
                     card.kind == LensCard.Kind.CONFIRM -> {
                         val no = { onConfirmTapped?.invoke(card, false); Unit }
                         val yes = { onConfirmTapped?.invoke(card, true); Unit }
-                        // "Conferma" per le conferme dell'hub, "Ferma" per la domanda della navigazione
+                        // "Conferma" per le conferme dell'hub, "Ferma" per la domanda della navigazione, "Chiudi" per il menu Casa
                         val yesLabel = card.actionLabel.ifEmpty { "Conferma" }
                         if (card.focus == ConfirmFocus.CONFIRM) {
                             button("Annulla", style = ButtonStyle.SECONDARY, iconName = IconName.X, onClick = no)
@@ -1185,9 +1186,8 @@ class GlassesSession(private val scope: CoroutineScope) {
         return icon.iconName()
     }
 
-    /** Icona del menu Casa dalla chiave di [LensContent.HOME_ICONS]. */
-    private fun homeIcon(key: String): IconName? =
-        LensContent.HOME_ICONS[key]?.let { n -> runCatching { IconName.valueOf(n) }.getOrNull() }
+    /** Icona del menu Casa dal nome di `IconName` ([HomeIcons], [HomeCards]). */
+    private fun homeIcon(name: String): IconName? = runCatching { IconName.valueOf(name) }.getOrNull()
 
     private fun LensCard.actionIconName(): IconName = when (actionLabel) {
         LensStatus.ACTION_MUTE -> IconName.SPEECH_BUBBLE_OFF

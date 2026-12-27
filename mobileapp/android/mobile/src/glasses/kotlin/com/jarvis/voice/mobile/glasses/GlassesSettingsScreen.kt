@@ -106,7 +106,7 @@ fun GlassesSettingsScreen(resumeTick: Int, onWizard: () -> Unit, onClose: () -> 
                 title = "Casa sugli occhiali",
                 subtitle = "Il menu della casa sulla lente: luci, scenari e letture. Si apre con uno swipe a destra nella live " +
                     "o sulla mappa, dal pulsante rapido, dalla notifica o dalle impostazioni di Jarvis. Swipe su e giù scorre, " +
-                    "pinch sceglie, a sinistra si torna indietro. Spento: spariscono ingressi e swipe.",
+                    "pinch sceglie, a sinistra si torna indietro e dal menu principale chiede se chiudere. Spento: spariscono ingressi e swipe.",
                 checked = home,
                 onChange = { home = it; GlassesLink.setHome(it); tileMode = prefs.tileMode },
             )
@@ -408,10 +408,13 @@ private fun ColumnScope.GlassesDevSection(resumeTick: Int) {
     SwitchRow(
         title = "Casa di prova",
         subtitle = "Il menu Casa sulla lente con due case inventate: stessi gesti e stessi ingressi, nessuna rete e nessun " +
-            "comando vero. Ogni titolo comincia con PROVA. Spenta (consigliato) = la casa vera.",
+            "comando vero. Ogni titolo comincia con PROVA. Dal menu principale, a sinistra chiede se chiudere: pinch chiude, " +
+            "ancora a sinistra va su Annulla. Spenta (consigliato) = la casa vera.",
         checked = homeProva,
         onChange = { homeProva = it; restored = false; GlassesLink.setHomeProva(it) },
     )
+    ExportLogButton()
+    Hint("Gesti e tempi del menu Casa, navigazione e lente dell'ultimo uso, senza nomi, indirizzi né coordinate.")
 
     Spacer(Modifier.height(8.dp))
     OutlinedButton(onClick = {

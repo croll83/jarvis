@@ -66,7 +66,12 @@ class HomeApi(
                     r.code == 204 -> Vista.Uguale
                     r.code == 200 -> HomeVista.parse(JSONObject(r.body?.string().orEmpty()))?.let { Vista.Ok(it) }
                         ?: Vista.Errore("versione", "Aggiorna Jarvis")
-                    else -> errore(r.code, r.body?.string()).let { (c, t) -> Vista.Errore(c, t) }
+                    else -> {
+                        val corpo = r.body?.string()
+                        val (codice, testo) = errore(r.code, corpo)
+                        val o = oggetto(corpo)
+                        Vista.Errore(codice, testo, HomeVista.case(o), o.optString("qui"))
+                    }
                 }
             }
         } catch (e: IOException) {
@@ -117,7 +122,7 @@ class HomeApi(
 
     /** Codice e testo di un errore: il testo lo scrive il server, qui i ripieghi se non c'è. */
     private fun errore(http: Int, corpo: String?): Pair<String, String> {
-        val o = try { JSONObject(corpo.orEmpty()) } catch (e: JSONException) { JSONObject() }
+        val o = oggetto(corpo)
         val codice = o.optString("errore")
         val testo = o.optString("testo")
         return when {
@@ -127,6 +132,9 @@ class HomeApi(
             else -> GENERICO to "Jarvis non risponde ($http)"
         }
     }
+
+    private fun oggetto(corpo: String?): JSONObject =
+        try { JSONObject(corpo.orEmpty()) } catch (e: JSONException) { JSONObject() }
 
     companion object {
         const val VISTA_MS = 4_000L

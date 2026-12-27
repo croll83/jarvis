@@ -1,6 +1,5 @@
 package com.jarvis.voice.mobile.glasses.nav.ui
 
-import android.content.Intent
 import android.graphics.Bitmap
 import android.os.SystemClock
 import androidx.compose.foundation.Image
@@ -28,6 +27,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.jarvis.voice.mobile.glasses.ExportLogButton
 import com.jarvis.voice.mobile.glasses.GlassesLink
 import com.jarvis.voice.mobile.glasses.nav.GeoPoint
 import com.jarvis.voice.mobile.glasses.nav.GoogleNavEngine
@@ -38,7 +38,6 @@ import com.jarvis.voice.mobile.glasses.nav.NavFavoriteType
 import com.jarvis.voice.mobile.glasses.nav.NavFix
 import com.jarvis.voice.mobile.glasses.nav.NavFrameMode
 import com.jarvis.voice.mobile.glasses.nav.NavMapStyle
-import com.jarvis.voice.mobile.glasses.nav.NavMetrics
 import com.jarvis.voice.mobile.glasses.nav.NavModeRule
 import com.jarvis.voice.mobile.glasses.nav.NavPrefs
 import com.jarvis.voice.mobile.glasses.nav.NavQuota
@@ -127,14 +126,8 @@ internal fun NavDevSection(hasKey: Boolean) {
     LensPreview(prefs)
 
     DevTitle("Log")
-    Note("Una riga JarvisNav ogni 10 secondi durante la navigazione, senza coordinate.")
-    OutlinedButton(onClick = {
-        val text = NavMetrics.lines().joinToString("\n").ifEmpty { "Nessuna riga JarvisNav ancora" }
-        val send = Intent(Intent.ACTION_SEND).setType("text/plain")
-            .putExtra(Intent.EXTRA_SUBJECT, "JarvisNav")
-            .putExtra(Intent.EXTRA_TEXT, text)
-        ctx.startActivity(Intent.createChooser(send, "Esporta il log della navigazione"))
-    }) { Text("Esporta log") }
+    Note("Una riga JarvisNav ogni 10 secondi durante la navigazione, senza coordinate, e il menu Casa. È lo stesso log delle impostazioni occhiali.")
+    ExportLogButton()
 
     DevTitle("Valori consigliati")
     Note("Lente spenta fra le svolte, collegamento veloce, fotogramma ridotto e audio Bluetooth accesi, microfono muto e \"Simula\" nella scheda spenti, velocità x1.")

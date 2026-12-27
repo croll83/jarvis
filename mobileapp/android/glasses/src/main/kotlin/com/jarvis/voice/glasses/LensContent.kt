@@ -126,20 +126,6 @@ data class LensContent(
             "persona" to "PERSON",
         )
 
-        /** Icone delle righe e delle pagine del menu Casa. Fuori da [ICONS], che è il contratto di Hermes. */
-        val HOME_ICONS: Map<String, String> = linkedMapOf(
-            HomeCards.ICON_HOME to "HOUSE",
-            HomeCards.ICON_PAGE to "CARET_RIGHT",
-            HomeCards.ICON_LIGHT to "LIGHT_BULB",
-            HomeCards.ICON_HEATER to "CAMPFIRE",
-            HomeCards.ICON_SCENE to "STAR",
-            HomeCards.ICON_CLOSED to "PADLOCK_CLOSED",
-            HomeCards.ICON_OPEN to "PADLOCK_OPEN",
-            HomeCards.ICON_READING to "I_CIRCLE",
-            HomeCards.ICON_WARNING to "EXCLAMATION_TRIANGLE",
-            HomeCards.ICON_BUSY to "CLOCK",
-        )
-
         private val KEYS = setOf("v", "kind", "title", "body", "items", "icon", "image", "ttl_s", "nav")
         /** Chiavi vietate con `kind:"nav"` (3.3.1). */
         private val NAV_FORBIDDEN = setOf("title", "body", "items", "icon", "image")

@@ -309,10 +309,14 @@ class ScreenshotTest(private val size: Size) {
         assumeTrue(size == Size.COVER)
         val banco = BancoCasa()
         var senzaRete = false
+        var spenta = false
         val prova = HomeProva({ banco.t }, {})
         val fonte = object : HomeSource by prova {
             override fun vista(casa: String?, rev: String?) =
-                if (senzaRete) HomeSource.Vista.SenzaRete else prova.vista(casa, rev)
+                if (senzaRete) HomeSource.Vista.SenzaRete
+                else prova.vista(casa, rev).let {
+                    if (spenta && it is HomeSource.Vista.Ok) HomeSource.Vista.Errore("ha_offline", "Casa non raggiungibile", it.vista.case, it.vista.qui) else it
+                }
         }
         val menu = HomeMenuFlow(object : HomeMenuFlow.Env by banco {
             override fun source() = fonte
@@ -346,12 +350,18 @@ class ScreenshotTest(private val size: Size) {
         su(); su(); foto("31-lente-casa-tasto-indietro")
         pinch(); giu(2); pinch(); giu(); foto("32-lente-casa-stufa-e-non-disponibile")
         menu.onNav(Direction.LEFT); menu.onNav(Direction.LEFT); menu.onNav(Direction.LEFT)
-        giu(2); pinch(); foto("33-lente-casa-varco")
+        menu.onNav(Direction.LEFT); banco.avanti(1_100); foto("40-lente-casa-chiudere")
+        menu.onNav(Direction.LEFT); banco.avanti(1_100); pinch()
+        pinch(); giu(2); pinch(); pinch(); foto("41-lente-casa-icone")
+        menu.onNav(Direction.LEFT); menu.onNav(Direction.LEFT); menu.onNav(Direction.LEFT); su()
+        giu(3); pinch(); foto("33-lente-casa-varco")
         pinch(); foto("34-lente-casa-conferma")
         pinch(); foto("35-lente-casa-inviato")
         senzaRete = true
         banco.avanti(9_000); foto("36-lente-casa-senza-rete")
         menu.forget(); menu.open("test", lensOn = false); banco.avanti(1_100); foto("37-lente-casa-errore")
+        senzaRete = false; spenta = true
+        banco.avanti(3_000); foto("42-lente-casa-spenta-altra-casa")
     }
 
     private var menuInProva: HomeMenuFlow? = null
@@ -370,6 +380,8 @@ class ScreenshotTest(private val size: Size) {
         compose.onNodeWithText("Casa di prova").performClick()
         settle()
         assertTrue(prefs.homeProva)
+        scrollTo("Esporta log")
+        settle()
         shoot("38-occhiali-casa-di-prova")
         scrollTo("Ripristina i valori consigliati")
         compose.onNodeWithText("Ripristina i valori consigliati").performClick()
