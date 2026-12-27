@@ -206,6 +206,8 @@ object GlassesLink {
     private const val HOME_SEND_GAP_MS = 120L
     /** Card del menu Casa non arrivata sulla lente: si riprova dopo. */
     private const val HOME_RETRY_MS = 500L
+    /** CPU sveglia dall'ultima card del menu Casa: più del minuto senza gesti dopo cui si chiude. */
+    private const val HOME_WAKE_MS = 120_000L
     /** Un ingresso arrivato prima del service (app appena aperta dal tile) vale per questo tempo. */
     private const val PENDING_START_TTL_MS = 15_000L
     /** Ingresso della notifica subito dopo l'avvio di quello in attesa: stessa intenzione. */
@@ -608,6 +610,15 @@ object GlassesLink {
     private val navEndWake: PowerManager.WakeLock by lazy {
         (appCtx.getSystemService(Context.POWER_SERVICE) as PowerManager)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "jarvis:nav-end")
+            .also { it.setReferenceCounted(false) }
+    }
+    /**
+     * CPU sveglia finché il menu Casa è aperto: dal telecomando si apre a telefono bloccato e senza
+     * audio, e a CPU ferma la chiusura dopo un minuto, le letture e i comandi resterebbero indietro.
+     */
+    private val homeWake: PowerManager.WakeLock by lazy {
+        (appCtx.getSystemService(Context.POWER_SERVICE) as PowerManager)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "jarvis:casa")
             .also { it.setReferenceCounted(false) }
     }
     private val navDarkMeter = NavDarkMeter()
@@ -2318,6 +2329,8 @@ object GlassesLink {
     /** Da [HomeMenuFlow]: card del menu nello slot (null = via). Thread qualsiasi. */
     fun setHomeCard(card: LensCard?) {
         homeCard = card
+        // Si rinnova a ogni card; la scadenza vale solo se la chiusura non arrivasse
+        runCatching { if (card != null) homeWake.acquire(HOME_WAKE_MS) else if (homeWake.isHeld) homeWake.release() }
         refreshWide()
         refreshLensContentActive()
         lensKick.trySend(Unit)

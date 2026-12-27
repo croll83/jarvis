@@ -31,14 +31,16 @@ class RemoteHome(private val env: Env) {
         val until = env.now() + waitMs
         if (!waitFor(until) { env.usable() }) return RemoteReason.GLASSES_DISCONNECTED
         val mine = !env.active()
-        if (!env.open()) return RemoteReason.LENS_FAILED
+        if (!env.open()) return failed()
         // Chiuso da altri mentre si apriva (Stop, medio, una live che parte): inutile aspettare
         waitFor(until) { env.onLens() || !env.active() }
         if (env.onLens()) return null
         // Alla pagina si dice "non aperto": il menu non deve comparire da solo più tardi
         if (mine && env.active()) env.close("mai arrivato sulla lente (telecomando)")
-        return if (env.connected()) RemoteReason.LENS_FAILED else RemoteReason.GLASSES_DISCONNECTED
+        return failed()
     }
+
+    private fun failed(): String = if (env.connected()) RemoteReason.LENS_FAILED else RemoteReason.GLASSES_DISCONNECTED
 
     private fun waitFor(until: Long, ok: () -> Boolean): Boolean {
         while (!ok()) {

@@ -100,4 +100,10 @@ class RemoteHomeTest {
         assertEquals(RemoteReason.LENS_FAILED, open())
         assertEquals(listOf("open@1000"), env.calls)
     }
+
+    @Test fun `apertura rifiutata perche gli occhiali si sono scollegati`() {
+        env.openOk = false
+        env.link = false
+        assertEquals(RemoteReason.GLASSES_DISCONNECTED, open())
+    }
 }
