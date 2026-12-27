@@ -45,6 +45,9 @@ object RemoteIntents {
     fun service(context: Context, cmd: RemotePush.Cmd, meta: PushMeta?, tapped: Boolean, fromWatch: Boolean = false): Intent =
         fill(Intent(context, JarvisForegroundService::class.java).setAction(ACTION_REMOTE_CMD), cmd, meta, tapped, fromWatch)
 
+    /** Comando che non usa il microfono (`casa`): il service non lo prende, o lo lascia subito. */
+    fun withoutMic(i: Intent): Boolean = i.action == ACTION_REMOTE_CMD && i.getStringExtra(EXTRA_CMD) == RemoteCmd.CASA.wire
+
     fun parse(i: Intent?): Parsed? {
         if (i == null) return null
         val id = i.getStringExtra(EXTRA_ID)?.takeIf { it.isNotEmpty() && it.length <= RemotePushGate.MAX_ID_LEN } ?: return null
@@ -115,8 +118,10 @@ class WakeActivity : ComponentActivity() {
         }
         // Solo dopo l'avvio: la chiusura non deve precedere il comando al service
         lifecycleScope.launch {
-            combine(GlassesLink.attached, GlassesLink.micArmed) { a, m -> a && m }.first { it }
-            Log.i(TAG, "foreground service con il microfono: chiudo")
+            // Per il menu Casa basta il service: il microfono non serve e non arriva
+            val noMic = p?.cmd?.cmd == RemoteCmd.CASA
+            combine(GlassesLink.attached, GlassesLink.micArmed) { a, m -> a && (m || noMic) }.first { it }
+            Log.i(TAG, "foreground service pronto: chiudo")
             finishNow()
         }
     }

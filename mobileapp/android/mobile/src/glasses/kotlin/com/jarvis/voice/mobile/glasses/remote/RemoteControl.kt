@@ -72,6 +72,8 @@ import java.util.concurrent.TimeUnit
  *    microfono da [WakeActivity] ("Mostra sopra altre app"), oppure diventa la notifica "tocca
  *    per parlare" ([RemoteWake]); poi [RemoteDispatcher] chiama [GlassesLink.start] come la
  *    notifica di Jarvis e manda l'ack in HTTP ([RemoteApi], porta privata in Tailscale);
+ *  - il comando `casa` apre il menu Casa sulla lente senza microfono: il service nasce direttamente
+ *    da FCM con il tipo connectedDevice, e a menu chiuso si ferma dopo [NO_TURN_GRACE_MS];
  *  - il foreground service avviato dal telecomando resta acceso per la "finestra calda" dopo
  *    l'ultimo turno, poi si ferma da solo; avviato dall'app resta acceso finché Jarvis è in
  *    primo piano, poi torna anche lui alla finestra calda (niente servizio né notifica permanenti);
@@ -377,6 +379,12 @@ object RemoteControl {
             ackFromPush(RemoteAck.fail(cmd.id, RemoteReason.DISABLED, meta))
             return
         }
+        if (cmd.cmd == RemoteCmd.CASA && !prefs.home) {
+            // Si sa già: inutile accendere il service
+            showNotice("Casa sugli occhiali è spenta nelle impostazioni: comando ignorato.")
+            ackFromPush(RemoteAck.fail(cmd.id, RemoteReason.HOME_OFF, meta))
+            return
+        }
         pendingMeta[cmd.id] = meta
         val outcome = wake.handle(cmd)
         pendingMeta.remove(cmd.id)
@@ -387,13 +395,28 @@ object RemoteControl {
     private val pendingMeta = java.util.concurrent.ConcurrentHashMap<String, PushMeta>()
 
     private object WakeEnv : RemoteWake.Env {
-        override fun serviceReady() = GlassesLink.attached.value && GlassesLink.micArmed.value
+        override fun serviceReady(cmd: RemoteCmd) =
+            GlassesLink.attached.value && (cmd == RemoteCmd.CASA || GlassesLink.micArmed.value)
         override fun canDrawOverlays() = Settings.canDrawOverlays(appCtx)
         override fun dispatchWarm(cmd: RemotePush.Cmd) {
             val fromWatch = watchSinks.containsKey(cmd.id)
             // La notifica del service c'è già, ma non è nuova: un avviso breve per FCM (V7)
-            if (!fromWatch) showNotice(if (cmd.cmd == RemoteCmd.LIVE) "Live dagli occhiali." else "Turno dagli occhiali.")
+            if (!fromWatch) showNotice(
+                when (cmd.cmd) {
+                    RemoteCmd.LIVE -> "Live dagli occhiali."
+                    RemoteCmd.CASA -> "Casa dagli occhiali."
+                    else -> "Turno dagli occhiali."
+                }
+            )
             dispatcher.dispatch(cmd, pendingMeta[cmd.id], requireRemoteOn = !fromWatch)
+        }
+        override fun startService(cmd: RemotePush.Cmd): Boolean = try {
+            ContextCompat.startForegroundService(appCtx, RemoteIntents.service(appCtx, cmd, pendingMeta[cmd.id], tapped = false))
+            true
+        } catch (e: RuntimeException) {
+            // ForegroundServiceStartNotAllowedException (messaggio declassato) o SecurityException
+            Log.w(TAG, "cmd ${cmd.id}: foreground service non avviato da FCM: ${e.javaClass.simpleName} ${e.message}")
+            false
         }
         override fun startWakeActivity(cmd: RemotePush.Cmd): Boolean = try {
             appCtx.startActivity(WakeActivity.intent(appCtx, cmd, pendingMeta[cmd.id], fromWatch = watchSinks.containsKey(cmd.id)))
@@ -874,7 +897,7 @@ object RemoteControl {
     /**
      * Ripiego (TELECOMANDO.md, 11.6): notifica ad alta importanza; il tocco (o "Parla") avvia il
      * foreground service con il comando, e un service avviato dal tocco di una notifica ha il
-     * microfono. Vale anche oltre la scadenza: è un gesto di Marco. Sparisce dopo un minuto.
+     * microfono (che `casa` lascia subito). Vale anche oltre la scadenza: è un gesto di Marco. Sparisce dopo un minuto.
      */
     private fun showTapNotification(cmd: RemotePush.Cmd): Boolean {
         ensureChannels()
@@ -887,8 +910,12 @@ object RemoteControl {
             RemoteIntents.service(appCtx, cmd, pendingMeta[cmd.id], tapped = true, fromWatch = watchSinks.containsKey(cmd.id)),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
-        val live = cmd.cmd == RemoteCmd.LIVE
-        val action = NotificationCompat.Action.Builder(R.drawable.ic_glasses, if (live) "Live" else "Parla", pi)
+        val label = when (cmd.cmd) {
+            RemoteCmd.LIVE -> "Live"
+            RemoteCmd.CASA -> "Casa"
+            else -> "Parla"
+        }
+        val action = NotificationCompat.Action.Builder(R.drawable.ic_glasses, label, pi)
             .setAuthenticationRequired(false)
             .build()
         return notify(
@@ -897,8 +924,11 @@ object RemoteControl {
                 .setSmallIcon(R.drawable.ic_glasses)
                 // "premi": da bloccato vale solo il pulsante (setAuthenticationRequired false), il
                 // tocco sul corpo di solito fa chiedere lo sblocco a One UI
-                .setContentTitle(if (live) "Jarvis: premi Live" else "Jarvis: premi Parla")
-                .setContentText("Comando dagli occhiali. Android non lascia accendere il microfono senza un gesto sul telefono.")
+                .setContentTitle("Jarvis: premi $label")
+                .setContentText(
+                    if (cmd.cmd == RemoteCmd.CASA) "Comando dagli occhiali. Android non ha lasciato aprire il menu senza un gesto sul telefono."
+                    else "Comando dagli occhiali. Android non lascia accendere il microfono senza un gesto sul telefono."
+                )
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setCategory(NotificationCompat.CATEGORY_MESSAGE)
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
@@ -1064,11 +1094,25 @@ object RemoteControl {
             GlassesSdk.devices.value.values.map { it.link },
         )
         override fun busy() = GlassesLink.isBusy()
-        override fun start(cmd: RemoteCmd, fromWebApp: Boolean): Boolean = GlassesLink.start(
-            if (cmd == RemoteCmd.LIVE) GlassesLink.Mode.LIVE else GlassesLink.Mode.TURN,
+        override fun start(cmd: RemoteCmd, fromWebApp: Boolean): Boolean {
+            val mode = when (cmd) {
+                RemoteCmd.ASK -> GlassesLink.Mode.TURN
+                RemoteCmd.LIVE -> GlassesLink.Mode.LIVE
+                // Hanno la loro strada nel dispatcher: qui non devono mai accendere il microfono
+                RemoteCmd.CASA, RemoteCmd.STOP -> return false
+            }
             // Web App "Jarvis Live" (telecomando); il pulsante dell'orologio vale come un tocco
-            via = if (fromWebApp) LiveWake.VIA_WEBAPP else LiveWake.VIA_TAP,
-        )
+            return GlassesLink.start(mode, via = if (fromWebApp) LiveWake.VIA_WEBAPP else LiveWake.VIA_TAP)
+        }
+        override fun openHome(waitMs: Long): String? {
+            // Finché si aspetta la lente la finestra calda non ferma il service
+            _lensShowBusy.update { it + 1 }
+            return try {
+                GlassesLink.openHomeAndWait("telecomando", waitMs)
+            } finally {
+                _lensShowBusy.update { (it - 1).coerceAtLeast(0) }
+            }
+        }
         override fun stop() = GlassesLink.closeFromLens()
     }
 

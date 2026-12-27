@@ -46,6 +46,11 @@ class RemoteDispatcher(
          * [fromWebApp] = comando delle Web App (telecomando), false = pulsante dell'orologio.
          */
         fun start(cmd: RemoteCmd, fromWebApp: Boolean): Boolean
+        /**
+         * Apre il menu Casa e aspetta che sia sulla lente, al più [waitMs] ([RemoteHome]).
+         * Bloccante, fuori dal thread principale. null = aperto, altrimenti uno di [RemoteReason].
+         */
+        fun openHome(waitMs: Long): String?
         /** Chiude turno o live e la lente (come "Chiudi" sulla card). */
         fun stop()
     }
@@ -65,6 +70,7 @@ class RemoteDispatcher(
         /** false per i comandi dell'orologio: l'interruttore "Telecomando attivo" vale per le Web App. */
         requireRemoteOn: Boolean = true,
     ) {
+        if (cmd.cmd == RemoteCmd.CASA) return openHome(cmd, meta, tapped, checkGlasses, requireRemoteOn)
         runOnMain {
             val result = execute(cmd, tapped, checkGlasses, requireRemoteOn)
             if (tapped) return@runOnMain
@@ -87,6 +93,34 @@ class RemoteDispatcher(
                             target.stop()
                         }
                     }
+                }
+            }
+        }
+    }
+
+    /**
+     * `casa`: niente microfono e niente "occupato", il menu si apre sopra una live, un turno o la
+     * mappa. L'ack parte quando il menu è davvero sulla lente. Un `keep:false` o un ack perso non
+     * lo chiudono: non c'è un microfono acceso di nascosto, e Marco il menu lo vede.
+     */
+    private fun openHome(cmd: RemotePush.Cmd, meta: PushMeta?, tapped: Boolean, checkGlasses: Boolean, requireRemoteOn: Boolean) {
+        runOnMain {
+            val left = cmd.exp - clock()
+            val no = when {
+                !tapped && left <= 0 -> RemoteReason.EXPIRED
+                requireRemoteOn && !target.remoteOn() -> RemoteReason.DISABLED
+                checkGlasses && target.glasses() == RemoteState.GLASSES_DISCONNECTED -> RemoteReason.GLASSES_DISCONNECTED
+                else -> null
+            }
+            runIo {
+                val reason = no ?: target.openHome(if (tapped) HOME_TAPPED_MS else left + HOME_AFTER_EXP_MS)
+                if (reason == null) Log.i(TAG, "cmd ${cmd.id} casa: menu sulla lente" + if (tapped) " (dalla notifica)" else "")
+                else Log.w(TAG, "cmd ${cmd.id} casa: $reason")
+                if (!tapped) {
+                    ack.send(
+                        if (reason == null) RemoteAck.ok(cmd.id, RemoteAck.RESULT_STARTED, meta)
+                        else RemoteAck.fail(cmd.id, reason, meta)
+                    )
                 }
             }
         }
@@ -125,6 +159,13 @@ class RemoteDispatcher(
 
     companion object {
         private const val TAG = "RemoteDispatcher"
+        /**
+         * Attesa della lente per `casa` oltre `exp` (4 s dall'invio): 10 s in tutto, meno dei 12
+         * che aspetta il servizio (CASA_ACK_TIMEOUT_S).
+         */
+        const val HOME_AFTER_EXP_MS = 6_000L
+        /** Dalla notifica nessuno aspetta l'ack: stessa attesa, contata dal tocco. */
+        const val HOME_TAPPED_MS = 10_000L
     }
 }
 

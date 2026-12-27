@@ -438,3 +438,13 @@ Dopo la prima prova della Casa di prova sulla lente ("funziona"). Telefono e oro
 - **Luci spente** col solo bordo (`ButtonStyle.OUTLINE`), accese piene: lo stato resta scritto. [NON VERIFICATO] quanto si vede sulla lente.
 - **Esporta log** anche in Impostazioni occhiali, Sviluppo, sotto Casa di prova: lo stesso registro e lo stesso tasto (`ExportLogButton`) della navigazione.
 - **Immagini**: `LensPreview` disegna ogni icona con la mdi più vicina (`IconeLente.kt`); il disegno vero lo fanno gli occhiali.
+
+## 0.10.2 (versionCode 25): Casa dal telecomando
+
+Comando `casa` di glasses-remote (pulsante "Casa" della Web App del telecomando, dopo Live): apre il menu Casa con il telefono in tasca, senza passare dalla live. Telefono e orologio passano a 0.10.2 (versionCode 25). Build e test JVM, niente ancora su telefono e occhiali; il cablaggio in `GlassesLink`, `RemoteControl` e `JarvisForegroundService` non ha test JVM.
+
+- **Risveglio senza microfono** (`RemoteWake.Path.DIRECT`): service spento = nasce direttamente dal messaggio FCM con il tipo connectedDevice, come per i contenuti della lente, senza `WakeActivity` e senza accendere lo schermo. Se Android rifiuta (messaggio declassato a priorità normale) si prova `WakeActivity`, poi la notifica "Jarvis: premi Casa". In questi due casi Android dà anche il microfono: `JarvisForegroundService.dropMic` lo lascia subito. Service già acceso, anche disarmato: si usa quello, nessun riarmo.
+- **Mai "occupato"**: durante una live, un turno o la mappa il menu si apre sopra e sotto non si chiude niente. A menu chiuso il service nato per lui si ferma dopo 15 s; se prima c'era stato un turno vale la finestra calda di sempre.
+- **Esito vero** (`RemoteHome`): l'ack parte quando la card del menu è sulla lente (o il menu è aperto dietro una manovra, un avviso o una conferma). Da freddo si aspetta che il DAT veda gli occhiali. Attesa massima 10 s dall'invio, meno dei 12 del servizio; oltre, il menu si chiude, così non compare da solo più tardi. Motivi nuovi: `home_off` ("Casa sugli occhiali" spenta), `lens_failed` (occhiali collegati, lente non aperta). Un `keep:false` o un ack perso non chiudono il menu.
+- **Menu già aperto**: ok, si rinnova solo il suo tempo.
+- **Compatibilità**: un'app più vecchia risponde `unknown_cmd` e mostra "Comando non riconosciuto: aggiorna Jarvis"; la pagina dice di aggiornare. L'orologio non manda `casa`.

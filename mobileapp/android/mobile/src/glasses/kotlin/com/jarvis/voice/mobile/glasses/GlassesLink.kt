@@ -82,6 +82,7 @@ import com.jarvis.voice.mobile.glasses.nav.NavState
 import com.jarvis.voice.mobile.glasses.nav.NavTravelMode
 import com.jarvis.voice.mobile.glasses.nav.navStatesWithId
 import com.jarvis.voice.mobile.glasses.remote.RemoteDiary
+import com.jarvis.voice.mobile.glasses.remote.RemoteHome
 import com.jarvis.voice.mobile.live.LocalLiveAudio
 import com.jarvis.voice.mobile.service.JarvisForegroundService
 import com.jarvis.voice.mobile.ws.JarvisController
@@ -2286,6 +2287,20 @@ object GlassesLink {
         lensKick.trySend(Unit)
         return true
     }
+
+    /** Come [openHome], ma aspetta il menu sulla lente ([RemoteHome]). Mai dal thread principale. */
+    fun openHomeAndWait(via: String, waitMs: Long): String? = RemoteHome(object : RemoteHome.Env {
+        override fun now() = SystemClock.elapsedRealtime()
+        override fun sleep(ms: Long) = Thread.sleep(ms)
+        override fun enabled() = prefs.home
+        override fun usable() = lensUsable()
+        override fun connected() = GlassesSdk.devices.value.values.any { it.link == GlassesLinkState.CONNECTED }
+        override fun active() = homeFlow.active()
+        override fun onLens() = homeFlow.active() && session.status.value == GlassesSession.Status.READY &&
+            (homeSeen() != null || homeCovered())
+        override fun open() = openHome(via)
+        override fun close(why: String) = homeFlow.close(why)
+    }).open(waitMs)
 
     /** Interruttore "Casa sugli occhiali". */
     fun setHome(enabled: Boolean) {

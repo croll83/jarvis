@@ -91,6 +91,10 @@ class JarvisForegroundService : LifecycleService() {
         firstStart = false
         // Contenuto per la lente (fase 4, da FCM a telefono bloccato): niente microfono da riprendere
         val lensShow = intent?.action == ACTION_LENS_SHOW
+        // Comando che non usa il microfono ("Casa" del telecomando): nemmeno qui un riarmo, e se il
+        // service è nato adesso per lui e Android gli ha dato il microfono lo si lascia
+        val noMic = intent != null && GlassesBridgeProvider.bridge.startsWithoutMic(intent)
+        if (noMic && fresh && micArmed) dropMic()
         // Riarmo anche con il microfono già preso se manca la posizione appena diventata possibile
         // (glasses: permesso concesso dopo l'avvio), ma solo dal riarmo chiesto con l'app visibile
         // (ACTION_REARM): da telecomando o FCM a telefono bloccato fallirebbe e basta, e il
@@ -98,7 +102,7 @@ class JarvisForegroundService : LifecycleService() {
         // Riarmo anche per togliere il tipo location rimasto dopo la navigazione (0.7.3: prima la
         // richiesta del bridge a fine navigazione non faceva niente con il microfono già preso)
         val rearmWanted = !micArmed || (intent?.action == ACTION_REARM && (lacksLocation() || extraLocation()))
-        if (intent != null && !lensShow && rearmWanted && !rearm() && !micArmed && !fresh &&
+        if (intent != null && !lensShow && !noMic && rearmWanted && !rearm() && !micArmed && !fresh &&
             GlassesBridgeProvider.bridge.onRearmFailed(this, intent)
         ) {
             // Service vivo e disarmato, riarmo rifiutato (azione della notifica da bloccato): si
@@ -230,6 +234,23 @@ class JarvisForegroundService : LifecycleService() {
             }
         }
         return false
+    }
+
+    /** Lascia il microfono e tiene solo connectedDevice; se Android rifiuta il service resta com'è. */
+    private fun dropMic() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        val type = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+        try {
+            startForeground(NOTIF_ID, buildNotification(), type)
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "microfono non lasciato: ${e.message}")
+            return
+        }
+        fgsType = type
+        micArmed = false
+        GlassesBridgeProvider.bridge.onForegroundType(this, type)
+        GlassesBridgeProvider.bridge.onMicArmed(this, false)
+        Log.i(TAG, "microfono lasciato: il comando usa solo la lente")
     }
 
     /**

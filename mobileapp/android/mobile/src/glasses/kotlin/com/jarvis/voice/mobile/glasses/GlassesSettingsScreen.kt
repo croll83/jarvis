@@ -105,7 +105,7 @@ fun GlassesSettingsScreen(resumeTick: Int, onWizard: () -> Unit, onClose: () -> 
             SwitchRow(
                 title = "Casa sugli occhiali",
                 subtitle = "Il menu della casa sulla lente: luci, scenari e letture. Si apre con uno swipe a destra nella live " +
-                    "o sulla mappa, dal pulsante rapido, dalla notifica o dalle impostazioni di Jarvis. Swipe su e giù scorre, " +
+                    "o sulla mappa, dal telecomando, dal pulsante rapido, dalla notifica o dalle impostazioni di Jarvis. Swipe su e giù scorre, " +
                     "pinch sceglie, a sinistra si torna indietro e dal menu principale chiede se chiudere. Spento: spariscono ingressi e swipe.",
                 checked = home,
                 onChange = { home = it; GlassesLink.setHome(it); tileMode = prefs.tileMode },

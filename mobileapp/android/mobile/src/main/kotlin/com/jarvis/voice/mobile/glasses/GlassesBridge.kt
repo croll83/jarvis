@@ -86,6 +86,12 @@ interface GlassesBridge {
     fun onRearmFailed(context: Context, intent: Intent): Boolean = false
 
     /**
+     * [intent] vuole il service ma non il microfono (glasses: "Casa" del telecomando): niente
+     * riarmo, e un service nato per lui lascia il microfono se l'ha avuto. Standard: mai.
+     */
+    fun startsWithoutMic(intent: Intent): Boolean = false
+
+    /**
      * Sta per partire un turno o una live del telefono (tap sul volto, auto_tap): un turno o una
      * live degli occhiali in corso si chiude, un solo microfono e una sola modalità audio.
      */
