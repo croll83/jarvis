@@ -19,6 +19,8 @@ data class HomeVista(
     val home: List<String>,
     val pagine: Map<String, Pagina>,
     val righe: Map<String, Riga>,
+    /** Casa predefinita: quella dove si trova Marco adesso. Vuota = il server non la dice. */
+    val qui: String = "",
 ) {
     data class Casa(val id: String, val nome: String)
 
@@ -28,6 +30,8 @@ data class HomeVista(
         val righe: List<String>,
         val stato: String,
         val testata: String,
+        /** Nome mdi di Home Assistant, senza "mdi:"; vuoto = ripiego. */
+        val icona: String = "",
     )
 
     /** [TOG] accende e spegne, [RUN] avvia, [POR] porta motorizzata, [VAL] sola lettura. */
@@ -41,7 +45,7 @@ data class HomeVista(
         val accesa: Boolean,
         /** Comandabile adesso (l'entità risponde). */
         val ok: Boolean,
-        /** Facoltativo: "stufa" cambia l'icona dell'acceso. */
+        /** Nome mdi di Home Assistant, senza "mdi:"; vuoto = ripiego per tipo. */
         val icona: String = "",
     )
 
@@ -73,19 +77,21 @@ data class HomeVista(
                     pagine = p.optJSONArray("p").testi().filter { it in ids },
                     righe = p.optJSONArray("r").testi().filter { it in righe },
                     stato = p.optString("s"),
-                    testata = p.optString("m"),
+                    testata = p.optString("m"), icona = p.optString("ic"),
                 )
             }
-            val case = o.optJSONArray("case")?.let { a ->
-                (0 until a.length()).mapNotNull { a.optJSONObject(it) }.map { Casa(it.optString("id"), it.optString("nome")) }
-            }.orEmpty().filter { it.id.isNotEmpty() }
             return HomeVista(
                 rev = o.optString("rev"), casa = casa, nome = o.optString("nome").ifEmpty { "Casa" },
-                online = o.optBoolean("online", true), case = case,
+                online = o.optBoolean("online", true), case = case(o),
                 home = o.optJSONArray("home").testi().filter { it == ACCESE || it in ids },
-                pagine = pagine, righe = righe,
+                pagine = pagine, righe = righe, qui = o.optString("qui"),
             )
         }
+
+        /** Elenco delle case: nella vista e anche negli errori, così da una casa spenta si passa all'altra. */
+        fun case(o: JSONObject): List<Casa> = o.optJSONArray("case")?.let { a ->
+            (0 until a.length()).mapNotNull { a.optJSONObject(it) }.map { Casa(it.optString("id"), it.optString("nome")) }
+        }.orEmpty().filter { it.id.isNotEmpty() }
 
         private fun JSONArray?.testi(): List<String> =
             if (this == null) emptyList() else (0 until length()).mapNotNull { opt(it) as? String }
@@ -102,8 +108,13 @@ interface HomeSource {
     sealed interface Vista {
         data class Ok(val vista: HomeVista) : Vista
         data object Uguale : Vista
-        /** Il server ha risposto no: [codice] della 5.7, [testo] già pronto per la lente. */
-        data class Errore(val codice: String, val testo: String) : Vista
+        /**
+         * Il server ha risposto no: [codice] della 5.7, [testo] già pronto per la lente. [case] e
+         * [qui] come nella vista, se il server li dà.
+         */
+        data class Errore(
+            val codice: String, val testo: String, val case: List<HomeVista.Casa> = emptyList(), val qui: String = "",
+        ) : Vista
         /** Rete assente, scadenza, risposta illeggibile. */
         data object SenzaRete : Vista
     }

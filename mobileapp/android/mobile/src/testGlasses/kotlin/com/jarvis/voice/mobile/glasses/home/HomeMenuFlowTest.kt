@@ -97,20 +97,103 @@ class HomeMenuFlowTest {
         b.pinch(); fermo()
         assertEquals("Casa A", card().title)
         assertTrue(f.active())
-        sinistra(); fermo()
-        assertFalse(f.active())
-        assertNull(b.slot)
     }
 
-    @Test fun `alla radice chiudono anche doppio tocco, Chiudi e medio`() {
-        apri(); f.onDoubleTap(); assertFalse(f.active())
-        b.avanti(400_000)
+    // ── chiusura dalla radice ──
+
+    private fun chiediChiusura() {
+        apri(); sinistra(); fermo()
+        assertEquals("casa:conf:chiudi", card().tag)
+    }
+
+    @Test fun `sinistra alla radice chiede, il pinch chiude`() {
+        chiediChiusura()
+        assertEquals(HomeCards.CLOSE_QUESTION, card().title)
+        assertEquals("Chiudi", card().actionLabel)
+        assertEquals(HomeCards.HINT_CLOSE, card().meta)
+        assertEquals(ConfirmFocus.CONFIRM, card().focus)
+        assertTrue(f.confirming())
+        b.pinch()                    // 350 ms dalla comparsa: troppo presto
+        assertTrue(f.active())
+        fermo(); b.pinch(); fermo()
+        assertFalse(f.active())
+        assertNull(b.slot)
+        assertEquals(1, b.echi)
+        assertTrue("nessuna chiamata al server", b.conferme.isEmpty() && b.azioni.isEmpty())
+    }
+
+    @Test fun `swipe ripetuti a sinistra non chiudono mai`() {
+        chiediChiusura()
+        repeat(6) { sinistra(); fermo() }
+        assertEquals(ConfirmFocus.CANCEL, card().focus)
+        assertTrue(f.active())
+        destra(); fermo()
+        assertEquals(ConfirmFocus.CONFIRM, card().focus)
+        sinistra(); fermo(); b.pinch(); fermo()
+        assertEquals("casa:radice", card().tag)
+        assertTrue(b.conferme.isEmpty())
+    }
+
+    @Test fun `domanda di chiusura - doppio tocco e tempo scaduto riportano alla radice dov'era`() {
+        apri(); giu(2); fermo()
+        f.onDoubleTap(); fermo()
+        assertEquals("casa:conf:chiudi", card().tag)
+        f.onDoubleTap(); fermo()
+        assertEquals("casa:radice", card().tag)
+        assertEquals("Scenari", voce())
+        assertFalse(card().meta.contains(HomeMenuFlow.ANNULLATO))
+        sinistra(); b.avanti(HomeMenuFlow.CHIUSURA_MS - 100)
+        assertTrue(f.confirming())
+        b.avanti(400)
+        assertFalse(f.confirming())
+        assertEquals("Scenari", voce())
+        assertTrue(b.conferme.isEmpty())
+    }
+
+    @Test fun `secondo pinch su Annulla col fuoco su Chiudi non chiude`() {
+        apri(); su(); fermo()
+        assertEquals("Chiudi", voce())
+        sinistra(); b.avanti(1_000); sinistra(); fermo()
+        b.pinch(); b.avanti(300); b.pinch(); b.avanti(300)
+        assertTrue(f.active())
+        assertEquals("casa:radice", card().tag)
+        b.avanti(600); b.pinch()
+        assertFalse(f.active())
+    }
+
+    @Test fun `una conferma della casa arrivata sopra la domanda di chiusura vince`() {
+        b.esitoAzione = { _, _ -> Esito.Conferma("k1", "Avviare Scenario 1?", 30) }
+        b.reteMs = 1_000
+        f.open("test"); b.avanti(1_500)
+        giu(2); fermo(); b.pinch(); fermo()
+        b.pinch(); b.avanti(200)
+        sinistra(); sinistra(); fermo()
+        assertEquals("casa:conf:chiudi", card().tag)
+        b.avanti(700)
+        assertEquals("casa:conf:k1", card().tag)
+        b.pinch(); b.avanti(100)
+        assertTrue("k1 appena comparsa", b.conferme.isEmpty() && f.active())
+    }
+
+    @Test fun `domanda di chiusura con i tasti nativi`() {
+        b.comandi = false
+        chiediChiusura()
+        assertEquals(HomeCards.HINT_CLOSE_NO_CONTROLS, card().meta)
+        fermo(); f.onConfirmButton(card(), true)
+        assertFalse(f.active())
+    }
+
+    @Test fun `alla radice chiudono subito Chiudi e medio`() {
         apri(); su(); fermo(); b.pinch(); assertFalse(f.active())
         b.avanti(400_000)
         apri(); assertTrue(f.onWearerClose()); assertFalse(f.active())
         assertFalse(f.onWearerClose())
         // Ogni chiusura segna l'eco: un secondo pinch non deve spegnere il microfono della live
-        assertEquals(3, b.echi)
+        assertEquals(2, b.echi)
+        b.avanti(400_000)
+        chiediChiusura(); f.onWearerClose(); fermo()
+        assertFalse(f.active())
+        assertTrue(b.conferme.isEmpty())
     }
 
     @Test fun `destra non agisce mai su una riga che comanda`() {
@@ -464,6 +547,113 @@ class HomeMenuFlowTest {
         assertEquals(null to null, b.letture.last())
     }
 
+    @Test fun `chiusura voluta - si riparte dalla radice della casa predefinita`() {
+        fun nellAltra() { apri(); su(); su(); fermo(); b.pinch(); fermo(); assertEquals("Casa B", card().title) }
+        nellAltra()
+        su(); fermo(); b.pinch(); fermo()                          // tasto Chiudi
+        apri(); assertEquals("Casa A", card().title)
+        assertEquals(null to null, b.letture.last { it.second == null })
+        f.close("test"); b.avanti(400_000)
+        nellAltra()
+        sinistra(); b.avanti(1_000); b.pinch(); fermo()             // "Chiudere Casa?"
+        assertFalse(f.active())
+        apri(); assertEquals("Casa A", card().title)
+        f.close("test"); b.avanti(400_000)
+        nellAltra()
+        f.onWearerClose(); fermo()                                  // medio: riprende
+        apri(); assertEquals("Casa B", card().title)
+    }
+
+    @Test fun `posizione cambiata - la memoria non vale, si parte dalla casa nuova`() {
+        apriSala(); f.onWearerClose(); fermo()
+        b.viste["casa_a"] = CaseFinte.vista(rev = "r7", qui = "casa_b")
+        b.viste["casa_b"] = CaseFinte.vista("casa_b", rev = "r8", qui = "casa_b")
+        apri(); fermo()
+        assertEquals("casa:radice", card().tag)
+        assertEquals("Casa B", card().title)
+        assertEquals("Casa A", card().run { su(); su(); fermo(); voce() })
+        // Riaprendo senza altri spostamenti la memoria vale di nuovo
+        b.pinch(); fermo()
+        assertEquals("Casa A", card().title)
+        f.onWearerClose(); fermo(); apri()
+        assertEquals("Casa A", card().title)
+    }
+
+    @Test fun `posizione cambiata a menu aperto - si resta dove si è`() {
+        apriSala()
+        b.aggiorna(CaseFinte.vista(rev = "r7", qui = "casa_b"))
+        b.avanti(2_500)
+        assertEquals("casa:s.rossa", card().tag)
+        assertEquals("Casa A · Sala Rossa", card().title)
+        // e alla riapertura si va in quella nuova
+        b.viste["casa_b"] = CaseFinte.vista("casa_b", rev = "r8", qui = "casa_b")
+        f.onWearerClose(); fermo(); apri(); fermo()
+        assertEquals("Casa B", card().title)
+    }
+
+    @Test fun `server che non dice la casa predefinita - come prima`() {
+        b.viste["casa_a"] = CaseFinte.vista(qui = ""); b.viste["casa_b"] = CaseFinte.vista("casa_b", qui = "")
+        apriSala(); f.onWearerClose(); fermo(); apri()
+        assertEquals("casa:s.rossa", card().tag)
+    }
+
+    @Test fun `casa predefinita spenta - dall'errore si passa all'altra`() {
+        b.risposta = { casa, _ ->
+            if (casa == "casa_b") Vista.Ok(CaseFinte.vista("casa_b"))
+            else Vista.Errore("ha_offline", "Casa non raggiungibile", CaseFinte.case, "casa_a")
+        }
+        apri()
+        assertEquals("casa:errore", card().tag)
+        assertEquals("Casa A", card().title)
+        assertEquals(listOf("Riprova", "Casa B"), card().items)
+        giu(); fermo(); b.pinch(); fermo()
+        assertEquals("casa:radice", card().tag)
+        assertEquals("Casa B", card().title)
+        // Senza elenco nell'errore valgono le case dell'ultima vista
+        b.risposta = { casa, _ -> if (casa == "casa_b") Vista.Ok(CaseFinte.vista("casa_b")) else Vista.Errore("ha_offline", "Casa non raggiungibile") }
+        su(); su(); fermo(); b.pinch(); fermo()
+        assertEquals(listOf("Riprova", "Casa B"), card().items)
+        su(); fermo(); assertEquals("Chiudi", voce())
+    }
+
+    // ── icone ──
+
+    @Test fun `icone - dalla mdi, dal ripiego, e quelle di stato vincono`() {
+        val v = CaseFinte.vista(faretti = true)
+        b.aggiorna(v.copy(
+            home = v.home + "preferiti",
+            pagine = v.pagine + ("s.rossa" to v.pagine.getValue("s.rossa").copy(icona = "sofa")) +
+                ("preferiti" to HomeVista.Pagina("Preferiti", emptyList(), listOf("s1", "s2", "p1"), "", "")) +
+                ("varchi" to HomeVista.Pagina("Varchi", emptyList(), listOf("p1", "s2"), "", "", "car")),
+            righe = v.righe + ("l1" to v.righe.getValue("l1").copy(icona = "pine-tree")) +
+                ("l3" to v.righe.getValue("l3").copy(icona = "mai-vista")) +
+                ("l4" to v.righe.getValue("l4").copy(icona = "bed")) +
+                ("s1" to v.righe.getValue("s1").copy(icona = "weather-sunny")) +
+                ("s2" to v.righe.getValue("s1").copy(titolo = "Cancello finto", icona = "car")) +
+                ("p1" to v.righe.getValue("p1").copy(icona = "car", stato = "aperta")),
+        ))
+        apri()
+        assertEquals(listOf("LIGHT_BULB", "NINE_SQUARES_GRID", "PALETTE", "PADLOCK_CLOSED"), card().itemIcons)
+        giu(5); fermo(); b.pinch(); fermo()
+        assertEquals("STAR", card().iconKey)
+        // Un varco ha il lucchetto anche fra i preferiti
+        assertEquals(listOf("CIRCLE_8_RAYS_LARGE", "PADLOCK_CLOSED", "PADLOCK_OPEN"), card().itemIcons)
+        sinistra(); su(); su(); su(); su(); fermo()
+        assertEquals("Stanze", voce())
+        b.pinch(); fermo(); b.pinch(); fermo()
+        assertEquals(listOf("COFFEE_CUP"), card().itemIcons)
+        b.pinch(); fermo()
+        assertEquals("COFFEE_CUP", card().iconKey)
+        assertEquals(listOf("TREE", "LIGHT_BULB", "LIGHT_BULB", HomeCards.ICON_WARNING), card().itemIcons)
+        assertEquals(listOf(false, false, true, false), card().itemOff)
+        // Spenta: stessa icona, cambia solo il bordo; in corso l'orologio
+        b.pinch()
+        assertEquals(HomeCards.ICON_BUSY, b.slot!!.itemIcons.first())
+        b.avanti(400)
+        assertEquals("TREE", b.slot!!.itemIcons.first())
+        assertTrue(b.slot!!.itemOff.first())
+    }
+
     @Test fun `righe ferme finché non arriva la vista nuova`() {
         apriSala(); f.close("test"); b.avanti(1_000)
         b.reteMs = 3_000
@@ -622,11 +812,11 @@ class HomeMenuFlowTest {
 
     @Test fun `nei log niente titoli, stanze né case`() {
         chiedi(); fermo(); b.pinch(); fermo(); sinistra(); fermo()
-        su(); fermo(); sinistra(); fermo()
+        su(); fermo(); sinistra(); b.avanti(1_000); b.pinch(); fermo()
         assertNotNull(b.log.firstOrNull { it.startsWith("card conferma") })
         val vietate = listOf("Casa A", "Casa B", "casa_a", "casa_b", "Sala", "rossa", "Ala", "nord", "Lume", "Scenario", "Stanze", "Serbatoio")
         for (l in b.log) for (v in vietate) assertFalse("$l contiene $v", v in l)
-        assertTrue(b.log.last().startsWith("chiuso: sinistra"))
+        assertTrue(b.log.last { !it.startsWith("card") }, b.log.last().startsWith("chiuso: conferma"))
     }
 
     // ── revisione ──

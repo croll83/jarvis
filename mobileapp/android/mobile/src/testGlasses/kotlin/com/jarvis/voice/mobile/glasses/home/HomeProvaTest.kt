@@ -1,6 +1,7 @@
 package com.jarvis.voice.mobile.glasses.home
 
 import com.jarvis.voice.glasses.HomeCards
+import com.jarvis.voice.glasses.HomeIcons
 import com.jarvis.voice.mobile.glasses.home.HomeSource.Esito
 import com.jarvis.voice.mobile.glasses.home.HomeSource.Vista
 import org.junit.Assert.assertEquals
@@ -25,6 +26,13 @@ class HomeProvaTest {
             for (p in v.pagine.values) { assertTrue(p.pagine.all { it in v.pagine }); assertTrue(p.righe.all { it in v.righe }) }
         }
         assertTrue(casa.vista("casa_z", null) is Vista.Errore)
+    }
+
+    @Test fun `icone varie, tutte conosciute e con un disegno per le immagini`() {
+        val nomi = listOf(vista(), vista("casa_b")).flatMap { v -> v.righe.values.map { it.icona } + v.pagine.values.map { it.icona } }.filter { it.isNotEmpty() }
+        for (n in nomi) assertTrue(n, HomeIcons.of(n, "").isNotEmpty())
+        assertTrue(nomi.map { HomeIcons.of(it, "") }.toSet().size >= 15)
+        for (n in HomeIcons.TABLE.keys) assertTrue(n, n in ICONE_LENTE)
     }
 
     @Test fun `luce - fatto subito, stato nuovo dopo un poco`() {

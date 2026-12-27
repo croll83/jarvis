@@ -31,15 +31,15 @@ class HomeApiTest {
     private val esempio = """{
       "v": 1, "rev": "5b1e09c2aa41", "casa": "casa_a", "nome": "Casa A", "online": true, "eta_s": 0,
       "case": [{"id": "casa_a", "nome": "Casa A"}, {"id": "casa_b", "nome": "Casa B"}],
-      "home": ["accese", "stanze", "scenari", "mai_vista"],
+      "qui": "casa_b", "home": ["accese", "stanze", "scenari", "mai_vista"],
       "pagine": {
         "stanze": {"t": "Stanze", "p": ["z.nord", "z.assente"]},
         "z.nord": {"t": "Ala Nord", "su": "stanze", "p": ["s.rossa"], "s": "1 accesa"},
-        "s.rossa": {"t": "Sala Rossa", "su": "z.nord", "s": "1 accesa", "m": "21,4° · 45%", "r": ["c1", "x1", "x2"]},
+        "s.rossa": {"t": "Sala Rossa", "su": "z.nord", "s": "1 accesa", "m": "21,4° · 45%", "ic": "sofa", "r": ["c1", "x1", "x2"]},
         "scenari": {"t": "Scenari", "r": ["b1"]}
       },
       "righe": {
-        "c1": {"t": "Lume", "k": "tog", "z": "Sala Rossa", "s": "accesa", "on": true, "ok": true},
+        "c1": {"t": "Lume", "k": "tog", "ic": "floor-lamp", "z": "Sala Rossa", "s": "accesa", "on": true, "ok": true},
         "b1": {"t": "Scenario 1", "k": "run", "s": "", "ok": true},
         "x1": {"t": "Tipo nuovo", "k": "liv", "s": "3", "ok": true}
       }
@@ -55,6 +55,10 @@ class HomeApiTest {
         assertEquals(listOf("c1"), v.pagine.getValue("s.rossa").righe)
         assertEquals("21,4° · 45%", v.pagine.getValue("s.rossa").testata)
         assertTrue(v.righe.getValue("c1").accesa)
+        assertEquals("casa_b", v.qui)
+        assertEquals("sofa", v.pagine.getValue("s.rossa").icona)
+        assertEquals("", v.pagine.getValue("z.nord").icona)
+        assertEquals("floor-lamp", v.righe.getValue("c1").icona)
         val r = server.takeRequest()
         assertEquals("/api/casa/vista?casa=casa_a&rev=abc", r.path)
         assertEquals("Bearer tok123", r.getHeader("Authorization"))
@@ -75,6 +79,9 @@ class HomeApiTest {
         assertEquals(Vista.Errore("versione", "Aggiorna Jarvis"), api.vista(null, null))
         server.enqueue(json("""{"errore":"export_assente","testo":"Apri una volta la dashboard"}""", 503))
         assertEquals(Vista.Errore("export_assente", "Apri una volta la dashboard"), api.vista(null, null))
+        // Con l'elenco delle case: da una casa spenta si passa all'altra
+        server.enqueue(json("""{"errore":"ha_offline","testo":"Casa non raggiungibile","qui":"casa_a","case":[{"id":"casa_a","nome":"Casa A"},{"id":"casa_b","nome":"Casa B"}]}""", 503))
+        assertEquals(Vista.Errore("ha_offline", "Casa non raggiungibile", CaseFinte.case, "casa_a"), api.vista("casa_a", null))
         server.enqueue(json("""{"errore":"auth","testo":"Non autorizzato"}""", 401))
         assertEquals(Vista.Errore("auth", "Non autorizzato"), api.vista(null, null))
         // Orchestrator di prima: il 404 di FastAPI non ha il campo errore

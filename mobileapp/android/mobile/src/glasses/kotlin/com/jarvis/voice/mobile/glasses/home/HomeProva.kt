@@ -10,7 +10,7 @@ import com.jarvis.voice.mobile.glasses.home.HomeVista.Tipo
  * "Casa di prova" (area Sviluppo): due case inventate in memoria, nessuna rete, nessun comando
  * vero. Serve a provare sulla lente gesti, card e protezioni prima che ci sia il server. Risponde
  * come il server (5.3, 5.4 e 5.5 di DESIGN-casa-occhiali.md): attese realistiche, stato nuovo solo
- * [RITARDO_CASA_MS] dopo il comando, conferma obbligatoria per scenari e varchi.
+ * [RITARDO_CASA_MS] dopo il comando, conferma obbligatoria per scenari e varchi, nomi mdi per le icone.
  */
 class HomeProva(
     private val now: () -> Long,
@@ -19,9 +19,9 @@ class HomeProva(
 
     private class Luce(val titolo: String, val stanza: String, val icona: String = "", val risponde: Boolean = true, var accesa: Boolean = false)
 
-    private class Stanza(val titolo: String, val zona: String, val testata: String, val luci: List<Luce>)
+    private class Stanza(val titolo: String, val zona: String, val testata: String, val icona: String, val luci: List<Luce>)
 
-    private class CasaFinta(val id: String, val nome: String, val attesaMs: Long, val stanze: List<Stanza>, val scenari: List<String>) {
+    private class CasaFinta(val id: String, val nome: String, val attesaMs: Long, val stanze: List<Stanza>, val scenari: List<Pair<String, String>>) {
         val luci: Map<String, Luce> = stanze.flatMap { it.luci }.withIndex().associate { (i, l) -> "$id-l$i" to l }
         var portaAperta = false
         /** Fine del movimento della porta, 0 = ferma. */
@@ -30,31 +30,34 @@ class HomeProva(
 
     private class Sospesa(val id: String, val casa: String, val riga: String, val op: String, val scade: Long)
 
-    private fun stanza(titolo: String, zona: String, testata: String, vararg luci: Pair<String, Boolean>) =
-        Stanza(titolo, zona, testata, luci.map { (t, on) -> Luce(t, titolo, accesa = on) })
+    /** [luci] = nome e icona; con "!" davanti è accesa. */
+    private fun stanza(titolo: String, zona: String, testata: String, icona: String, vararg luci: Pair<String, String>) =
+        Stanza(titolo, zona, testata, icona, luci.map { (t, ic) -> Luce(t.removePrefix("!"), titolo, ic, accesa = t.startsWith("!")) })
 
     private val case = listOf(
         CasaFinta(
             "casa_a", "Casa A", attesaMs = 150,
             stanze = listOf(
-                stanza("Sala Rossa", "Ala Nord", "21,4° · 45%", "Lume" to true, "Faretti" to false, "Applique" to false, "Piantana" to true),
-                stanza("Biblioteca", "Ala Nord", "20,8°", "Scaffali" to false, "Scrivania" to true),
-                Stanza("Officina", "Ala Nord", "", listOf(Luce("Neon", "Officina"), Luce("Stufa di prova", "Officina", icona = "stufa"), Luce("Banco", "Officina", risponde = false))),
-                stanza("Torre", "Ala Sud", "19,5°", "Lanterna" to false),
-                stanza("Soffitta", "Ala Sud", "", "Lampadina" to false, "Abbaino" to false),
-                stanza("Serra", "Fuori", "", "Vasi" to true, "Vialetto" to false, "Fontana" to false, "Pergolato di prova col nome lungo" to false, "Muretto" to false, "Lampioncini" to false),
+                stanza("Sala Rossa", "Ala Nord", "21,4° · 45%", "sofa", "!Lume" to "lamp", "Abete" to "pine-tree", "Specchio" to "mirror", "!Piantana" to "floor-lamp"),
+                stanza("Biblioteca", "Ala Nord", "20,8°", "bookshelf", "Scaffali" to "bookshelf", "!Scrivania" to "desk"),
+                Stanza("Officina", "Ala Nord", "", "tools", listOf(
+                    Luce("Neon", "Officina"), Luce("Stufa di prova", "Officina", "radiator"), Luce("Banco", "Officina", "hammer", risponde = false),
+                )),
+                stanza("Torre", "Ala Sud", "19,5°", "stairs", "Lanterna" to "coach-lamp"),
+                stanza("Soffitta", "Ala Sud", "", "bed", "Lampadina" to "lightbulb", "Abbaino" to "weather-night"),
+                stanza("Serra", "Fuori", "", "flower", "!Vasi" to "flower", "Vialetto" to "car", "Fontana" to "fountain", "Pergolato di prova col nome lungo" to "silverware-fork-knife", "Muretto" to "led-strip-variant", "Lampioncini" to "outdoor-lamp"),
             ),
-            scenari = listOf("Scenario 1", "Scenario 2"),
+            scenari = listOf("Scenario 1" to "weather-sunny", "Scenario 2" to "home-export-outline"),
         ),
         CasaFinta(
             "casa_b", "Casa B", attesaMs = 350,
             stanze = listOf(
-                stanza("Sala Blu", "Piano 1", "22,1°", "Lampadario" to true, "Specchiera" to false),
-                stanza("Palestra", "Piano 1", "", "Barra" to false),
-                stanza("Cantina", "Piano 0", "", "Botti" to false, "Scala" to false),
-                stanza("Portico", "Piano 0", "", "Colonne" to false),
+                stanza("Sala Blu", "Piano 1", "22,1°", "silverware-fork-knife", "!Lampadario" to "chandelier", "Specchiera" to "mirror"),
+                stanza("Palestra", "Piano 1", "", "dumbbell", "Barra" to "led-strip"),
+                stanza("Cantina", "Piano 0", "", "bottle-wine", "Botti" to "glass-wine", "Scala" to "stairs"),
+                stanza("Portico", "Piano 0", "", "pool", "Colonne" to "wall-sconce"),
             ),
-            scenari = listOf("Scenario 3"),
+            scenari = listOf("Scenario 3" to "weather-night"),
         ),
     ).associateBy { it.id }
 
@@ -111,7 +114,7 @@ class HomeProva(
     }
 
     private fun scenario(c: CasaFinta, riga: String): String? =
-        c.scenari.withIndex().firstOrNull { (i, _) -> "${c.id}-s$i" == riga }?.value
+        c.scenari.withIndex().firstOrNull { (i, _) -> "${c.id}-s$i" == riga }?.value?.first
 
     private fun dopo(ms: Long, block: () -> Unit) { inArrivo += (now() + ms) to block }
 
@@ -127,14 +130,14 @@ class HomeProva(
             l.titolo, Tipo.TOG, l.stanza, if (!l.risponde) "n.d." else if (l.accesa) "accesa" else "spenta",
             accesa = l.risponde && l.accesa, ok = l.risponde, icona = l.icona,
         )
-        c.scenari.forEachIndexed { i, t -> righe["${c.id}-s$i"] = Riga(t, Tipo.RUN, "", "", accesa = false, ok = true) }
+        c.scenari.forEachIndexed { i, (t, ic) -> righe["${c.id}-s$i"] = Riga(t, Tipo.RUN, "", "", accesa = false, ok = true, icona = ic) }
         val porta = when {
             c.portaFino > 0 -> if (c.portaAperta) "si chiude" else "si apre"
             c.portaAperta -> "aperta"
             else -> "chiusa"
         }
         righe[c.id + PORTA] = Riga("Varco finto", Tipo.POR, "", porta, accesa = false, ok = true)
-        righe["${c.id}-v"] = Riga("Serbatoio", Tipo.VAL, "", "683 L", accesa = false, ok = true)
+        righe["${c.id}-v"] = Riga("Serbatoio", Tipo.VAL, "", "683 L", accesa = false, ok = true, icona = "water")
 
         fun accese(ids: List<String>) = ids.count { righe.getValue(it).accesa }.let { if (it == 0) "" else if (it == 1) "1 accesa" else "$it accese" }
         val pagine = LinkedHashMap<String, Pagina>()
@@ -142,21 +145,22 @@ class HomeProva(
         pagine["stanze"] = Pagina("Stanze", zone.map { "z.$it" }, emptyList(), "", "")
         for (z in zone) {
             val qui = c.stanze.filter { it.zona == z }
-            pagine["z.$z"] = Pagina(z, qui.map { "s.${it.titolo}" }, emptyList(), accese(c.luci.filter { it.value.stanza in qui.map { s -> s.titolo } }.keys.toList()), "")
-            for (s in qui) c.luci.filter { it.value.stanza == s.titolo }.keys.toList().let { pagine["s.${s.titolo}"] = Pagina(s.titolo, emptyList(), it, accese(it), s.testata) }
+            pagine["z.$z"] = Pagina(z, qui.map { "s.${it.titolo}" }, emptyList(), accese(c.luci.filter { it.value.stanza in qui.map { s -> s.titolo } }.keys.toList()), "", ZONE[z].orEmpty())
+            for (s in qui) c.luci.filter { it.value.stanza == s.titolo }.keys.toList().let { pagine["s.${s.titolo}"] = Pagina(s.titolo, emptyList(), it, accese(it), s.testata, s.icona) }
         }
         pagine["scenari"] = Pagina("Scenari", emptyList(), c.scenari.indices.map { "${c.id}-s$it" }, "", "")
         pagine["varchi"] = Pagina("Varchi", emptyList(), listOf(c.id + PORTA), "", "")
         pagine["letture"] = Pagina("Letture", emptyList(), listOf("${c.id}-v"), "", "")
         val v = HomeVista(
             rev = "", casa = c.id, nome = c.nome, online = true, case = case.values.map { HomeVista.Casa(it.id, it.nome) },
-            home = listOf(HomeVista.ACCESE, "stanze", "scenari", "varchi", "letture"), pagine = pagine, righe = righe,
+            home = listOf(HomeVista.ACCESE, "stanze", "scenari", "varchi", "letture"), pagine = pagine, righe = righe, qui = "casa_a",
         )
         return v.copy(rev = Integer.toHexString(v.hashCode()))
     }
 
     companion object {
         private const val PORTA = "-porta"
+        private val ZONE = mapOf("Ala Nord" to "home-floor-1", "Ala Sud" to "home-floor-2", "Fuori" to "tree", "Piano 1" to "home-floor-1", "Piano 0" to "home-floor-0")
         /** Fra il sì del comando e lo stato nuovo nella casa. */
         const val RITARDO_CASA_MS = 600L
         const val PORTA_MS = 6_000L

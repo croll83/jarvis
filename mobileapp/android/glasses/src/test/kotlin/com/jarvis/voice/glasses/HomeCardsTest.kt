@@ -1,6 +1,5 @@
 package com.jarvis.voice.glasses
 
-import com.meta.wearable.dat.display.views.IconName
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -53,16 +52,17 @@ class HomeCardsTest {
 
     @Test fun nessunaCardSenzaTasti() {
         val tutte = listOf(
-            HomeCards.loading("Casa"), HomeCards.error("Casa", "Senza rete", 0),
+            HomeCards.loading("Casa"), HomeCards.error("Casa", "Senza rete", emptyList(), 0),
             HomeCards.list("radice", "Casa A", "", emptyList(), 0, 0, true),
             HomeCards.confirm("k1", "Aprire il Varco 1?", "Casa A", ConfirmFocus.INITIAL, true),
+            HomeCards.confirmClose("chiudi", HomeCards.CLOSE_QUESTION, ConfirmFocus.INITIAL, true),
         )
         for (c in tutte) {
             assertTrue(LensStatus.closeLabelOf(c).isNotEmpty())
             assertTrue(HomeCards.isHome(c))
         }
-        assertEquals(listOf("Riprova"), HomeCards.error("Casa", "Senza rete", 0).items)
-        assertEquals("Senza rete", HomeCards.error("Casa", "Senza rete", 0).meta)
+        assertEquals(listOf("Riprova"), HomeCards.error("Casa", "Senza rete", emptyList(), 0).items)
+        assertEquals("Senza rete", HomeCards.error("Casa", "Senza rete", emptyList(), 0).meta)
         // carico: il fuoco è su Chiudi
         assertEquals(0, HomeCards.loading("Casa").focus)
         assertEquals(0, HomeCards.loading("Casa").items.size)
@@ -76,10 +76,20 @@ class HomeCardsTest {
         assertEquals(ConfirmFocus.CONFIRM, c.focus)
     }
 
-    @Test fun iconeNellSdkEFuoriDalContrattoDiHermes() {
-        for ((k, n) in LensContent.HOME_ICONS) IconName.valueOf(n).also { assertEquals(k, n, it.name) }
-        assertFalse(LensContent.ICONS.containsKey(HomeCards.ICON_HEATER))
-        assertFalse(LensContent.ICONS.containsKey(HomeCards.ICON_PAGE))
+    @Test fun domandaDiChiusura() {
+        val c = HomeCards.confirmClose("chiudi", HomeCards.CLOSE_QUESTION, ConfirmFocus.INITIAL, true)
+        assertEquals("casa:conf:chiudi", c.tag)
+        assertEquals("Chiudi", c.actionLabel)
+        assertEquals(ConfirmFocus.CONFIRM, c.focus)
+        val radice = HomeCards.list("radice", "Casa A", "", rows(4), 0, 0, true)
+        assertFalse(LensEmphasis.needsFlash(radice, c, novelty = true, userScroll = false))
+    }
+
+    @Test fun lineaSpentaSoloSullaRigaSpenta() {
+        val r = listOf(HomeCards.Row("a|off", "Lume", "TREE"), HomeCards.Row("b|on", "Neon", "TREE", off = true))
+        val c = HomeCards.list("s.rossa", "Sala Rossa", "", r, 0, 0, false)
+        assertEquals(listOf("TREE", "TREE"), c.itemIcons)
+        assertEquals(listOf(false, true), c.itemOff)
     }
 
     /** Cambia solo il META o il fuoco: nessun fotogramma vuoto in mezzo. */

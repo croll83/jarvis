@@ -13,9 +13,10 @@ object HomeCards {
     /**
      * Una riga. [key] = cosa fa un pinch qui (id della riga e operazione, lo decide chi gestisce il
      * menu): finisce in [LensCard.itemKeys] e dice cosa c'era davvero sulla lente al momento del
-     * tocco. [icon] = chiave di [LensContent.HOME_ICONS], vuota = nessuna icona.
+     * tocco. [icon] = nome di un `IconName` del DAT, vuota = nessuna icona. [off] = luce spenta: il
+     * pulsante ha solo il bordo, così le accese risaltano senza che cambi l'icona.
      */
-    data class Row(val key: String, val label: String, val icon: String = "")
+    data class Row(val key: String, val label: String, val icon: String = "", val off: Boolean = false)
 
     const val LABEL_MAX = 34
     const val NAME_MAX = 22
@@ -26,9 +27,12 @@ object HomeCards {
     const val CLOSE = "Chiudi"
     const val BACK = "Indietro"
     const val RETRY = "Riprova"
-    const val HINT = "Pinch sceglie, sinistra indietro"
+    const val HINT = "Pinch apre, sinistra torna o esce"
     const val HINT_CONFIRM = "Pinch conferma, sinistra no"
     const val HINT_CONFIRM_NO_CONTROLS = "Tocca Conferma o Annulla"
+    const val CLOSE_QUESTION = "Chiudere Casa?"
+    const val HINT_CLOSE = "Pinch chiude, sinistra no"
+    const val HINT_CLOSE_NO_CONTROLS = "Tocca Chiudi o Annulla"
     const val LOADING = "Leggo la casa…"
 
     /** Pagine speciali del tag: non sono pagine della vista. */
@@ -72,6 +76,7 @@ object HomeCards {
             iconKey = icon,
             itemIcons = seen.map { it.icon },
             itemKeys = seen.map { it.key },
+            itemOff = seen.map { it.off },
             backLabel = !root,
         )
     }
@@ -87,24 +92,37 @@ object HomeCards {
         tag = confirmTag(id),
     )
 
+    /** Domanda prima di chiudere il menu dalla radice: Annulla e Chiudi. */
+    fun confirmClose(id: String, title: String, focus: Int, controls: Boolean): LensCard = LensCard(
+        title = title,
+        meta = if (controls) HINT_CLOSE else HINT_CLOSE_NO_CONTROLS,
+        kind = LensCard.Kind.CONFIRM,
+        focus = focus,
+        tag = confirmTag(id),
+        iconKey = ICON_HOME,
+        actionLabel = CLOSE,
+    )
+
     fun loading(title: String): LensCard =
         list(PAGE_LOADING, title, LOADING, emptyList(), focus = 0, first = 0, root = true, icon = ICON_HOME)
 
-    /** Errore senza niente da mostrare: Riprova e Chiudi. */
-    fun error(title: String, text: String, focus: Int): LensCard =
-        list(PAGE_ERROR, title, text, listOf(Row(KEY_RETRY, RETRY)), focus, first = 0, root = true, icon = ICON_WARNING)
+    /** Errore senza niente da mostrare: Riprova, le altre case se si conoscono ([houses]) e Chiudi. */
+    fun error(title: String, text: String, houses: List<Row>, focus: Int): LensCard =
+        list(PAGE_ERROR, title, text, listOf(Row(KEY_RETRY, RETRY, ICON_RETRY)) + houses, focus, first = 0, root = true, icon = ICON_WARNING)
 
     const val KEY_RETRY = "riprova"
 
-    // Chiavi delle icone, vedi LensContent.HOME_ICONS
-    const val ICON_HOME = "casa"
-    const val ICON_PAGE = "pagina"
-    const val ICON_LIGHT = "luce"
-    const val ICON_HEATER = "stufa"
-    const val ICON_SCENE = "scenario"
-    const val ICON_CLOSED = "chiuso"
-    const val ICON_OPEN = "aperto"
-    const val ICON_READING = "lettura"
-    const val ICON_WARNING = "attenzione"
-    const val ICON_BUSY = "attesa"
+    // Icone fisse (nomi di IconName): quelle di stato, e i ripieghi se HomeIcons non conosce la mdi
+    const val ICON_HOME = "HOUSE"
+    const val ICON_PAGE = "CARET_RIGHT"
+    const val ICON_ROOMS = "NINE_SQUARES_GRID"
+    const val ICON_FAVORITES = "STAR"
+    const val ICON_LIGHT = "LIGHT_BULB"
+    const val ICON_SCENE = "PALETTE"
+    const val ICON_CLOSED = "PADLOCK_CLOSED"
+    const val ICON_OPEN = "PADLOCK_OPEN"
+    const val ICON_READING = "I_CIRCLE"
+    const val ICON_WARNING = "EXCLAMATION_TRIANGLE"
+    const val ICON_BUSY = "CLOCK"
+    const val ICON_RETRY = "TWO_ARROWS_CLOCKWISE"
 }

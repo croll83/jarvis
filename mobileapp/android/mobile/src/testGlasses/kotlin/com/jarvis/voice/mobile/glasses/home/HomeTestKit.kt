@@ -16,7 +16,7 @@ internal object CaseFinte {
 
     fun vista(
         casa: String = "casa_a", rev: String = "r1", online: Boolean = true,
-        lume: Boolean = true, faretti: Boolean = false, porta: String = "chiusa",
+        lume: Boolean = true, faretti: Boolean = false, porta: String = "chiusa", qui: String = "casa_a",
     ) = HomeVista(
         rev = rev, casa = casa, nome = if (casa == "casa_a") "Casa A" else "Casa B", online = online, case = case,
         home = listOf("accese", "stanze", "scenari", "varchi", "letture"),
@@ -39,6 +39,7 @@ internal object CaseFinte {
             "p1" to Riga("Varco 1", Tipo.POR, "", porta, false, porta != "n.d."),
             "v1" to Riga("Serbatoio", Tipo.VAL, "", "683 L", false, true),
         ),
+        qui = qui,
     )
 }
 

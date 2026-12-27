@@ -4,6 +4,7 @@ import com.jarvis.voice.glasses.ConfirmFocus
 import com.jarvis.voice.glasses.GlassesInput.Direction
 import com.jarvis.voice.glasses.HomeCards
 import com.jarvis.voice.glasses.HomeFocus
+import com.jarvis.voice.glasses.HomeIcons
 import com.jarvis.voice.glasses.LensCard
 import com.jarvis.voice.mobile.glasses.home.HomeSource.Esito
 import com.jarvis.voice.mobile.glasses.home.HomeSource.Vista
@@ -53,12 +54,14 @@ class HomeMenuFlow(private val env: Env) {
     }
 
     /** Voce disegnata: [id] stabile, [op] = cosa fa il pinch adesso (vuota = niente). */
-    private class Voce(val id: String, val op: String, val etichetta: String, val icona: String) {
+    private class Voce(val id: String, val op: String, val etichetta: String, val icona: String, val spenta: Boolean = false) {
         val chiave: String get() = "$id|$op"
         val agisce: Boolean get() = op.isNotEmpty() && op != APRI_PAGINA && op != CAMBIA_CASA
     }
 
+    /** Domanda aperta: del server, oppure "Chiudere Casa?" ([chiude]), che il server non conosce. */
     private class Conferma(val id: String, val testo: String, val riga: String, val op: String, val limite: Long) {
+        val chiude: Boolean get() = id == CHIUSURA
         var fuoco = ConfirmFocus.INITIAL
         var vistaA = 0L
         var scade = 0L
@@ -85,6 +88,11 @@ class HomeMenuFlow(private val env: Env) {
     private var casa: String? = null
     /** Casa dove si trova Marco: quella che il server sceglie da solo. */
     private var casaQui: String? = null
+    /** [casaQui] alla prima risposta dell'ultima apertura: se riaprendo è un'altra, la memoria non vale. */
+    private var quiAperta: String? = null
+    /** Si aspetta la prima risposta dopo un'apertura. */
+    private var appenaAperto = false
+    private var ripreso = false
     private var pila = mutableListOf(Posto(RADICE))
     private val viste = HashMap<String, Pair<HomeVista, Long>>()
     private var vista: HomeVista? = null
@@ -111,6 +119,8 @@ class HomeMenuFlow(private val env: Env) {
 
     private var fuocoErrore = 0
     private var testoErrore = ""
+    /** Case conosciute quando la vista è un errore. */
+    private var caseErrore = emptyList<HomeVista.Casa>()
     private var pubblicata: LensCard? = null
     /** Pagina davvero sulla lente e da quando: le righe che agiscono si armano dopo [ARMO_MS]. */
     private var paginaVista: String? = null
@@ -142,19 +152,23 @@ class HomeMenuFlow(private val env: Env) {
         ignorati = 0
         apertoA = now
         gestoA = now
-        val ripreso = chiusoA > 0 && now - chiusoA < MEMORIA_MS && casa != null
+        ripreso = chiusoA > 0 && now - chiusoA < MEMORIA_MS && casa != null
         if (!ripreso) {
             casa = null
             pila = mutableListOf(Posto(RADICE))
         }
+        appenaAperto = true
         suggerisci = env.hint()
         env.log("aperto via $via${if (ripreso) ", riprende da ${tipo(pila.last().pagina)}" else ""}")
         entra(if (lensOn) CARICO_MS else 0L)
         controlla(giro)
     }
 
-    /** Chiude il menu. La posizione resta in memoria per [MEMORIA_MS], una conferma aperta no. */
-    fun close(perche: String) = synchronized(lock) {
+    /**
+     * Chiude il menu. La posizione resta in memoria per [MEMORIA_MS], una conferma aperta no. Dopo
+     * una chiusura [voluta] (tasto Chiudi, "Chiudere Casa?") invece si riparte dalla casa predefinita.
+     */
+    fun close(perche: String, voluta: Boolean = false) = synchronized(lock) {
         if (stato == Stato.CHIUSO) return@synchronized
         conferma?.let { rispondi(it, false) }
         conferma = null
@@ -162,7 +176,7 @@ class HomeMenuFlow(private val env: Env) {
         nuovoGiro()
         val now = env.now()
         // Una casa mai letta (spenta, senza rete) non si ricorda: riaprendo si sarebbe ancora lì
-        chiusoA = if (vista == null) 0L else now
+        chiusoA = if (voluta || vista == null) 0L else now
         pubblicata = null
         paginaVista = null
         pulisci()
@@ -178,6 +192,7 @@ class HomeMenuFlow(private val env: Env) {
         chiusoA = 0
         casa = null
         casaQui = null
+        quiAperta = null
         vista = null
         viste.clear()
         pila = mutableListOf(Posto(RADICE))
@@ -204,7 +219,7 @@ class HomeMenuFlow(private val env: Env) {
                 disegna()
             }
             Stato.ERRORE -> when (d) {
-                Direction.UP, Direction.DOWN -> { fuocoErrore = 1 - fuocoErrore; disegna() }
+                Direction.UP, Direction.DOWN -> { fuocoErrore = HomeFocus.onNav(fuocoErrore, d, 1 + altreCase().size); disegna() }
                 Direction.LEFT -> close("sinistra")
                 Direction.RIGHT -> {}
             }
@@ -254,7 +269,7 @@ class HomeMenuFlow(private val env: Env) {
             val id = card.itemKeys.getOrNull(index)?.substringBeforeLast('|')
             val i = if (index >= card.items.size) voci.size else voci.indexOfFirst { it.id == id }
             if (i >= 0) { fuoco(voci, i); disegna() }
-        } else if (stato == Stato.ERRORE) fuocoErrore = index.coerceIn(0, 1)
+        } else if (stato == Stato.ERRORE) fuocoErrore = index.coerceIn(0, 1 + altreCase().size)
         onSelect(miraDa(card.copy(focus = index)), "tasto")
     }
 
@@ -318,7 +333,10 @@ class HomeMenuFlow(private val env: Env) {
             }
         }
         if (card.tag != HomeCards.tag(paginaOra())) return m(no = "sulla lente c'è ancora la pagina di prima")
-        if (card.focus >= card.items.size) return m(fondo = true)
+        if (card.focus >= card.items.size) {
+            // Secondo pinch su Annulla di "Chiudere Casa?" col fuoco rimasto su Chiudi
+            return m(fondo = true, no = if (stato == Stato.PAGINA && pila.size == 1 && now < riarmoA) "eco della conferma" else null)
+        }
         val chiave = card.itemKeys.getOrNull(card.focus).orEmpty()
         if (stato != Stato.PAGINA) return m(chiave)
         val op = chiave.substringAfterLast('|')
@@ -347,13 +365,21 @@ class HomeMenuFlow(private val env: Env) {
                 if (si != ConfirmFocus.onSelect(c.fuoco)) return "la lente era indietro"
                 risolvi(c, si, "tocco")
             }
-            Stato.ERRORE -> if (m.fondo) close("tasto") else {
-                env.log("riprova")
-                entra(CARICO_MS)
+            Stato.ERRORE -> when {
+                m.fondo -> close("tasto", voluta = true)
+                m.chiave.endsWith("|$CAMBIA_CASA") -> apri(m.chiave)
+                else -> {
+                    env.log("riprova")
+                    entra(CARICO_MS)
+                }
             }
-            Stato.CARICO -> if (m.fondo) close("tasto")
+            Stato.CARICO -> if (m.fondo) close("tasto", voluta = true)
             Stato.PAGINA -> {
-                if (m.fondo) { indietro("tasto"); return null }
+                if (m.fondo) {
+                    // "Chiudi" alla radice è già esplicito: niente domanda
+                    if (pila.size <= 1) close("tasto", voluta = true) else indietro("tasto")
+                    return null
+                }
                 val op = m.chiave.substringAfterLast('|')
                 if (op == APRI_PAGINA || op == CAMBIA_CASA) { apri(m.chiave); return null }
                 val riga = m.chiave.substringBeforeLast('|')
@@ -382,19 +408,33 @@ class HomeMenuFlow(private val env: Env) {
             CAMBIA_CASA -> {
                 if (id == casa) return
                 env.log("cambia casa")
-                nuovoGiro()
-                casa = id
-                pila = mutableListOf(Posto(RADICE))
-                pulisci()
-                entra(CARICO_MS)
-                controlla(giro)
+                vai(id)
             }
         }
     }
 
+    /** Alla radice di un'altra casa. */
+    private fun vai(id: String) {
+        nuovoGiro()
+        appenaAperto = false
+        casa = id
+        pila = mutableListOf(Posto(RADICE))
+        pulisci()
+        entra(CARICO_MS)
+        controlla(giro)
+    }
+
+    /** Sinistra e doppio tocco: una pagina indietro; alla radice si chiede prima di chiudere. */
     private fun indietro(gesto: String) {
-        if (stato != Stato.PAGINA || pila.size <= 1) { close(gesto); return }
-        pila.removeAt(pila.size - 1)
+        if (stato != Stato.PAGINA) { close(gesto); return }
+        if (pila.size > 1) pila.removeAt(pila.size - 1) else {
+            env.log("chiede se chiudere ($gesto)")
+            val c = Conferma(CHIUSURA, HomeCards.CLOSE_QUESTION, "", "", Long.MAX_VALUE)
+            c.scade = env.now() + CHIUSURA_MS
+            conferma = c
+            stato = Stato.CONFERMA
+            scadeConferma(giro, c)
+        }
         disegna()
     }
 
@@ -460,12 +500,15 @@ class HomeMenuFlow(private val env: Env) {
 
     /** Risposta alla conferma: si torna alla lista, che si riarma dopo [ConfirmFocus.ECHO_MS]. */
     private fun risolvi(c: Conferma, si: Boolean, come: String) {
-        env.log("conferma ${if (si) "sì" else "no"} ($come) riga=${c.riga}")
+        env.log("conferma ${if (si) "sì" else "no"} ($come) ${if (c.chiude) "chiusura" else "riga=${c.riga}"}")
         conferma = null
         stato = Stato.PAGINA
         riarmoA = env.now() + ConfirmFocus.ECHO_MS
+        if (c.chiude && si) { close("conferma", voluta = true); return }
         env.echo()
-        if (si) {
+        if (c.chiude) {
+            // Si resta alla radice, dov'era
+        } else if (si) {
             val g = giro
             val f = fonte ?: return
             val t0 = env.now()
@@ -483,6 +526,7 @@ class HomeMenuFlow(private val env: Env) {
     }
 
     private fun rispondi(c: Conferma, si: Boolean) {
+        if (c.chiude) return
         val f = fonte ?: return
         env.io { f.conferma(c.id, si) }
     }
@@ -546,7 +590,7 @@ class HomeMenuFlow(private val env: Env) {
         when (r) {
             is Vista.Ok -> {
                 if (!fresca) env.log("vista in ${now - lettureA} ms, online=${r.vista.online}")
-                if (chiesta == null) casaQui = r.vista.casa
+                if (spostato(r.vista.qui.ifEmpty { if (chiesta == null) r.vista.casa else "" })) return
                 casa = r.vista.casa
                 vista = r.vista
                 viste[r.vista.casa] = r.vista to now
@@ -560,17 +604,38 @@ class HomeMenuFlow(private val env: Env) {
             }
             is Vista.Errore -> {
                 env.log("vista: errore ${r.codice}")
+                if (spostato(r.qui)) return
                 if (r.codice == "casa") casa = null
+                // Un server di prima non le dà: valgono quelle dell'ultima vista
+                caseErrore = r.case.ifEmpty { viste.values.firstOrNull()?.first?.case.orEmpty() }
                 guasta(r.testo)
             }
             Vista.SenzaRete -> {
                 fallite++
                 env.log("vista: senza rete ($fallite)")
+                caseErrore = emptyList()
                 if (vista == null || fallite >= FALLITE_MAX) guasta(SENZA_RETE)
             }
         }
         disegna()
         if (rileggi) leggi() else prossima()
+    }
+
+    /**
+     * Prende nota della casa predefinita [qui]. true = il menu ha ripreso la posizione di prima ma
+     * intanto Marco è altrove: si riparte dalla sua casa.
+     */
+    private fun spostato(qui: String): Boolean {
+        if (qui.isEmpty()) return false
+        casaQui = qui
+        if (!appenaAperto) return false
+        appenaAperto = false
+        val prima = quiAperta
+        quiAperta = qui
+        if (!ripreso || prima == null || prima == qui) return false
+        env.log("posizione cambiata: riparte dalla casa predefinita")
+        vai(qui)
+        return true
     }
 
     private fun buona() {
@@ -646,7 +711,7 @@ class HomeMenuFlow(private val env: Env) {
                 if (id != HomeVista.ACCESE) voceDiPagina(id, v)
                 else {
                     val n = accese(v).size
-                    Voce(id, APRI_PAGINA, HomeCards.label("Accese", if (n == 0) "nessuna" else "$n"), HomeCards.ICON_PAGE)
+                    Voce(id, APRI_PAGINA, HomeCards.label("Accese", if (n == 0) "nessuna" else "$n"), HomeCards.ICON_LIGHT)
                 }
             } + v.case.filter { it.id != v.casa }.map { Voce(it.id, CAMBIA_CASA, HomeCards.label(it.nome, ""), HomeCards.ICON_HOME) }
             HomeVista.ACCESE -> p.congelate.orEmpty().mapNotNull { id -> v.righe[id]?.let { voceDiRiga(id, it, p.pagina, v) } }
@@ -658,7 +723,7 @@ class HomeMenuFlow(private val env: Env) {
 
     private fun voceDiPagina(id: String, v: HomeVista): Voce {
         val p = v.pagine.getValue(id)
-        return Voce(id, APRI_PAGINA, HomeCards.label(p.titolo, p.stato), HomeCards.ICON_PAGE)
+        return Voce(id, APRI_PAGINA, HomeCards.label(p.titolo, p.stato), icona(id, HomeCards.ICON_PAGE))
     }
 
     private fun voceDiRiga(id: String, r: HomeVista.Riga, pagina: String, v: HomeVista): Voce {
@@ -679,14 +744,16 @@ class HomeMenuFlow(private val env: Env) {
             r.tipo == Tipo.POR -> when (r.stato) { "chiusa" -> APRI; "aperta" -> CHIUDI; else -> "" }
             else -> ""
         }
+        // L'icona dice cos'è e non cambia con lo stato, tranne attenzione e lucchetti
         val icona = when {
             !r.ok && v.online -> HomeCards.ICON_WARNING
-            r.tipo == Tipo.TOG -> if (!on) "" else if (r.icona == HomeCards.ICON_HEATER) HomeCards.ICON_HEATER else HomeCards.ICON_LIGHT
-            r.tipo == Tipo.RUN -> if (pagina == VARCHI) HomeCards.ICON_CLOSED else HomeCards.ICON_SCENE
             r.tipo == Tipo.POR -> if (r.stato == "chiusa") HomeCards.ICON_CLOSED else HomeCards.ICON_OPEN
-            else -> HomeCards.ICON_READING
+            r.tipo == Tipo.RUN && v.pagine[VARCHI]?.righe.orEmpty().contains(id) -> HomeCards.ICON_CLOSED
+            r.tipo == Tipo.TOG -> HomeIcons.of(r.icona, HomeCards.ICON_LIGHT)
+            r.tipo == Tipo.RUN -> HomeIcons.of(r.icona, HomeCards.ICON_SCENE)
+            else -> HomeIcons.of(r.icona, HomeCards.ICON_READING)
         }
-        return Voce(id, op, HomeCards.label(r.titolo, testo), icona)
+        return Voce(id, op, HomeCards.label(r.titolo, testo), icona, spenta = r.tipo == Tipo.TOG && r.ok && !on)
     }
 
     /** Stato della riga: quello chiesto da poco vale più di una lettura ancora vecchia. */
@@ -724,9 +791,12 @@ class HomeMenuFlow(private val env: Env) {
     private fun card(): LensCard? = when (stato) {
         Stato.CHIUSO -> null
         Stato.CARICO -> HomeCards.loading(titolo(nomeCasa()))
-        Stato.ERRORE -> HomeCards.error(titolo(nomeCasa()), testoErrore, fuocoErrore)
+        Stato.ERRORE -> HomeCards.error(
+            titolo(nomeCasa()), testoErrore, altreCase().map { HomeCards.Row("${it.id}|$CAMBIA_CASA", HomeCards.label(it.nome, ""), HomeCards.ICON_HOME) }, fuocoErrore,
+        )
         Stato.CONFERMA -> conferma?.let {
-            HomeCards.confirm(it.id, titolo(it.testo), nomeCasa(), it.fuoco, env.controls())
+            if (it.chiude) HomeCards.confirmClose(it.id, titolo(it.testo), it.fuoco, env.controls())
+            else HomeCards.confirm(it.id, titolo(it.testo), nomeCasa(), it.fuoco, env.controls())
         }
         Stato.PAGINA -> vista?.let { v ->
             val p = pila.last()
@@ -735,15 +805,21 @@ class HomeMenuFlow(private val env: Env) {
             fuoco(voci, i)
             p.prima = HomeFocus.first(p.prima, i, voci.size)
             HomeCards.list(
-                p.pagina, titoloPagina(p, v), testata(p, v, voci), voci.map { HomeCards.Row(it.chiave, it.etichetta, it.icona) },
-                i, p.prima, root = pila.size == 1, icon = icona(p.pagina),
+                p.pagina, titoloPagina(p, v), testata(p, v, voci), voci.map { HomeCards.Row(it.chiave, it.etichetta, it.icona, it.spenta) },
+                i, p.prima, root = pila.size == 1, icon = icona(p.pagina, HomeCards.ICON_HOME),
             )
         }
     }
 
-    private fun nomeCasa(): String =
-        casa?.let { id -> viste[id]?.first?.nome ?: viste.values.firstNotNullOfOrNull { (v, _) -> v.case.firstOrNull { it.id == id }?.nome } }
-            ?: "Casa"
+    /** Casa di cui parla la card; in errore, se la scelta era del server, è quella predefinita. */
+    private fun casaOra(): String? = casa ?: casaQui.takeIf { stato == Stato.ERRORE }
+
+    /** Nella card d'errore: le case che non sono quella che non risponde. */
+    private fun altreCase(): List<HomeVista.Casa> = caseErrore.filter { it.id != casaOra() }
+
+    private fun nomeCasa(): String = casaOra()?.let { id ->
+        viste[id]?.first?.nome ?: (caseErrore + viste.values.flatMap { it.first.case }).firstOrNull { it.id == id }?.nome
+    } ?: "Casa"
 
     private fun titolo(t: String): String = if (env.prova()) "PROVA · $t" else t
 
@@ -763,12 +839,21 @@ class HomeMenuFlow(private val env: Env) {
         else -> v.pagine[p.pagina]?.testata.orEmpty()
     }
 
-    private fun icona(pagina: String): String = when (pagina) {
+    /** Icona di una pagina, uguale nella riga che la apre e nel suo titolo, tranne il ripiego [altrimenti]. */
+    private fun icona(pagina: String, altrimenti: String): String = when (pagina) {
+        RADICE -> HomeCards.ICON_HOME
         HomeVista.ACCESE -> HomeCards.ICON_LIGHT
-        "preferiti", "scenari" -> HomeCards.ICON_SCENE
         VARCHI -> HomeCards.ICON_CLOSED
-        "letture" -> HomeCards.ICON_READING
-        else -> HomeCards.ICON_HOME
+        else -> HomeIcons.of(
+            vista?.pagine?.get(pagina)?.icona.orEmpty(),
+            when (pagina) {
+                "stanze" -> HomeCards.ICON_ROOMS
+                "preferiti" -> HomeCards.ICON_FAVORITES
+                "scenari" -> HomeCards.ICON_SCENE
+                "letture" -> HomeCards.ICON_READING
+                else -> altrimenti
+            },
+        )
     }
 
     private fun avvisa(testo: String) {
@@ -818,6 +903,7 @@ class HomeMenuFlow(private val env: Env) {
         private const val VARCHI = "varchi"
         private const val FONDO = "fondo"
         private const val CONFERMA_PAGINA = "conf:"
+        private const val CHIUSURA = "chiudi"
         private const val APRI_PAGINA = "pagina"
         private const val CAMBIA_CASA = "cambia"
         private const val SI = "si"
@@ -854,5 +940,7 @@ class HomeMenuFlow(private val env: Env) {
         const val MESSAGGIO_MS = 4_000L
         const val FERMO_MS = 60_000L
         const val CONFERMA_MS = 25_000L
+        /** "Chiudere Casa?" senza risposta: si torna alla radice. */
+        const val CHIUSURA_MS = 10_000L
     }
 }
