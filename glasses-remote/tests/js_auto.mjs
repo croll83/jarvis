@@ -48,7 +48,7 @@ function makeCtx({ cmd, replies = [], local, session, hidden = false, search = '
     const r = replies.shift() || { status: 200, body: { ok: true, result: 'status', state: {} } };
     if (r.after) ctx.__shift += r.after;  // tempo passato con la pagina ferma
     if (r.throw) throw new TypeError('Failed to fetch');
-    return { status: r.status, headers: { get: () => null }, json: async () => r.body };
+    return { status: r.status, headers: { get: (n) => (n === 'Date' && r.date) || null }, json: async () => r.body };
   };
   // timer veri solo per le attese brevi (nuovo tentativo dopo 1 s); quelli lunghi
   // (polling, uscita) restano in `timers` e partono solo se il test li chiama
@@ -435,10 +435,24 @@ const local = memStore({ 'jr.dev': dev });
   const late = makeCtx({ cmd: 'casa', replies: [{ throw: true, after: 180_000 }], local: memStore({ 'jr.dev': dev }) });
   await settle();
   if (sent(late.calls).length !== 1) fail('ferma sotto la lente: comando ripetuto');
-  if (late.els.status.textContent !== 'Rete non disponibile') fail(`ferma sotto la lente: "${late.els.status.textContent}"`);
+  if (late.els.status.textContent !== 'Esito non ricevuto') fail(`ferma sotto la lente: "${late.els.status.textContent}"`);
   const soon = makeCtx({ cmd: 'casa', replies: [{ throw: true, after: 15_000 }, started()], local: memStore({ 'jr.dev': dev }) });
   await settle();
   const c = sent(soon.calls);
   if (c.length !== 2 || c[0].once !== c[1].once) fail('scadenza della pagina: nuovo tentativo sbagliato');
+}
+
+// 22) la risposta di casa arriva dopo secondi: l'ora del servizio nell'intestazione Date è quella
+//     della fine, e misurata a metà strada sposterebbe l'orologio. Una risposta rapida lo corregge
+{
+  const at = (after, off) => ({ ...started(), after, date: new Date(Date.now() + after + off).toUTCString() });
+  const slow = memStore({ 'jr.dev': dev });
+  makeCtx({ cmd: 'casa', replies: [at(9_000, 0)], local: slow });
+  await settle();
+  if (Math.abs(Number(slow.getItem('jr.skew'))) > 2_000) fail(`orologio spostato da una risposta lenta: ${slow.getItem('jr.skew')}`);
+  const fast = memStore({ 'jr.dev': dev });
+  makeCtx({ cmd: 'casa', replies: [at(0, 30_000)], local: fast });
+  await settle();
+  if (Math.abs(Number(fast.getItem('jr.skew')) - 30_000) > 2_000) fail(`orologio non corretto: ${fast.getItem('jr.skew')}`);
 }
 console.log('ok');
