@@ -6,7 +6,7 @@ var DEV_KEY = 'jr.dev';
 var SKEW_KEY = 'jr.skew';
 // marcatore dell'ultimo invio di ogni comando: niente secondo invio automatico entro
 // AUTO_MS (Restart, ricarica, cache), solo con Riprova. Non vale dopo un altro comando,
-// per lo stop, e con l'esito già arrivato se il telefono è di nuovo a riposo (README).
+// per stop e casa, e con l'esito già arrivato se il telefono è di nuovo a riposo (README).
 var MARK_KEY = 'jr.auto.';
 var LAST = 'last';
 var AUTO_MS = 20000;
@@ -14,6 +14,8 @@ var AUTO_MS = 20000;
 // la lente); altri esiti: nera dopo IDLE_MS senza input. ?resta: sempre accesa.
 var CLOSE_MS = 1500;
 var IDLE_MS = 20000;
+// oltre, un comando rimasto senza risposta non si ripete più da solo
+var RETRY_MS = 20000;
 var enc = new TextEncoder();
 
 function b64u(buf) {
@@ -52,16 +54,20 @@ var REASONS = {
   mic_denied: 'Microfono negato sul telefono', notifications_off: 'Notifiche di Jarvis spente sul telefono',
   glasses_disconnected: 'Occhiali non collegati al telefono',
   busy: 'Jarvis è già attivo', disabled: 'Telecomando spento', rate: 'Piano, riprova tra poco',
-  phone_error: 'Errore sul telefono', expired: 'Comando scaduto, riprova'
+  phone_error: 'Errore sul telefono', expired: 'Comando scaduto, riprova',
+  unknown_cmd: 'Aggiorna Jarvis sul telefono',
+  home_off: 'Casa sugli occhiali è spenta nelle impostazioni di Jarvis',
+  lens_failed: 'La lente non si è aperta: forse è occupata, riprova',
+  'casa:tap_needed': 'Premi Casa nella notifica sul telefono'
 };
-var DONE = { ask: 'Parla pure', live: 'Live avviata', stop: 'Fermato' };
+var DONE = { ask: 'Parla pure', live: 'Live avviata', casa: 'Casa aperta', stop: 'Fermato' };
 
 function $(id) { return document.getElementById(id); }
 function show(id, on) { var e = $(id); if (e) e.hidden = !on; }
 function autoCmd() {
   var b = typeof document !== 'undefined' && document.body;
   var c = b && b.getAttribute ? b.getAttribute('data-cmd') : '';
-  return c === 'ask' || c === 'live' || c === 'stop' ? c : '';
+  return ['ask', 'live', 'casa', 'stop'].indexOf(c) >= 0 ? c : '';
 }
 function say(t) { $('status').textContent = t; }
 function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
@@ -170,6 +176,7 @@ function render() {
   var ok = !!dev && !needPair;
   show('ask', ok);
   show('live', ok);
+  show('casa', ok);
   show('retry', ok);
   show('stop', ok && active && AUTO !== 'stop');
   show('pair', !ok);
@@ -180,8 +187,8 @@ function render() {
   }
 }
 
-async function post(path, body, headers) {
-  var ctl = new AbortController(), to = setTimeout(() => ctl.abort(), 10000);
+async function post(path, body, headers, ms) {
+  var ctl = new AbortController(), to = setTimeout(() => ctl.abort(), ms || 10000);
   var h = { 'Content-Type': 'application/json' };
   for (var k in headers || {}) h[k] = headers[k];
   var t0 = Date.now();
@@ -208,7 +215,9 @@ async function sendCmd(cmd, retried, once) {
   var nonce = b64u(crypto.getRandomValues(new Uint8Array(16)));
   var sig = await signCmd(dev.key, ts, nonce, body);
   var r = await post('/api/v1/cmd', body,
-    { 'X-JR-Device': dev.id, 'X-JR-Ts': ts, 'X-JR-Nonce': nonce, 'X-JR-Sig': sig });
+    { 'X-JR-Device': dev.id, 'X-JR-Ts': ts, 'X-JR-Nonce': nonce, 'X-JR-Sig': sig },
+    // casa: il servizio risponde quando il menu è sulla lente, al più dopo 12 s
+    cmd === 'casa' ? 15000 : 0);
   if (r.status === 401) {
     var tsErr = r.data && r.data.err === 'ts';
     // orologio: un solo nuovo tentativo con lo scarto corretto
@@ -222,6 +231,7 @@ async function sendCmd(cmd, retried, once) {
 function failText(r) {
   if (r.status === 401 && r.data && r.data.err === 'ts') return 'Orologio non allineato, riprova';
   if (r.status === 401) return 'Chiave non valida: abbina di nuovo';
+  if (r.status === 400) return 'Comando non ancora attivo sul servizio';
   if (r.status === 429) return 'Troppe richieste, aspetta un momento';
   return 'Errore ' + r.status;
 }
@@ -242,12 +252,14 @@ async function act(cmd) {
       // rete: stessa intenzione con firma e nonce nuovi, il telefono la riceve una volta
       say('Rete instabile, riprovo');
       await sleep(1000);
+      // pagina rimasta ferma sotto la lente (menu Casa aperto a lungo): adesso lo riaprirebbe
+      if (Date.now() - t0 > RETRY_MS) throw e;
       r = await sendCmd(cmd, false, once);
     }
     if (r.status === 200 && r.data) {
       if (r.data.state) state = r.data.state;
       ok = !!r.data.ok;
-      txt = ok ? DONE[cmd] : (REASONS[r.data.reason] || 'Errore');
+      txt = ok ? DONE[cmd] : (REASONS[cmd + ':' + r.data.reason] || REASONS[r.data.reason] || 'Errore');
     } else txt = failText(r);
   } catch (e) { txt = 'Rete non disponibile'; }
   say(txt);
@@ -260,9 +272,10 @@ async function act(cmd) {
   armAway(ok ? CLOSE_MS : IDLE_MS, ok);
 }
 
-// Invio di AUTO negli ultimi AUTO_MS e nessun altro comando dopo (lo stop non si blocca mai)
+// Invio di AUTO negli ultimi AUTO_MS e nessun altro comando dopo. Stop e casa non si
+// bloccano mai: ripeterli non fa danni (a menu aperto il telefono risponde solo ok)
 function recentlySent() {
-  if (AUTO === 'stop') return null;
+  if (AUTO === 'stop' || AUTO === 'casa') return null;
   var m = markGet(AUTO), age = m ? Date.now() - m.t : Infinity;
   if (!(age >= 0 && age < AUTO_MS)) return null;
   var last = markGet(LAST);
@@ -383,7 +396,7 @@ async function pair() {
 
 async function init() {
   if (!window.crypto || !crypto.subtle) { say('Browser senza WebCrypto'); return; }
-  ['ask', 'live', 'stop'].forEach((c) => { if ($(c)) $(c).addEventListener('click', () => act(c)); });
+  ['ask', 'live', 'casa', 'stop'].forEach((c) => { if ($(c)) $(c).addEventListener('click', () => act(c)); });
   if ($('retry')) $('retry').addEventListener('click', () => act(AUTO));
   $('pair').addEventListener('click', pair);
   // Resume o ritorno dopo la lente: solo lo stato, mai un comando; nera resta nera

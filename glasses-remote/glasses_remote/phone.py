@@ -42,6 +42,9 @@ log = logging.getLogger("glasses_remote.phone")
 # WakeActivity, la creazione del foreground service e una richiesta HTTP in tailnet.
 CMD_TTL_MS = 4_000
 ACK_TIMEOUT_S = 6.0
+# `casa` conferma solo quando il menu è davvero sulla lente (sessione con gli occhiali compresa,
+# anche con l'app chiusa): il telefono rinuncia 6 s dopo `exp`, cioè a 10 s, e lo dice.
+CASA_ACK_TIMEOUT_S = 12.0
 PUSH_TTL_S = 10
 TEST_TTL_S = 10
 # lo stato mandato dal telefono vale solo mentre il suo FGS è acceso: oltre, `idle`
@@ -58,7 +61,11 @@ STATE_FIELDS: dict[str, tuple[str, ...]] = {
 }
 # motivi di rifiuto che il telefono può mandare nell'ack
 PHONE_REASONS = ("glasses_disconnected", "busy", "disabled", "expired", "tap_needed",
-                 "mic_denied", "notifications_off")
+                 "mic_denied", "notifications_off",
+                 # menu Casa: spento nell'app, lente non aperta (occupata o in ritardo)
+                 "home_off", "lens_failed",
+                 # comando che l'app non conosce ancora (app più vecchia del servizio)
+                 "unknown_cmd")
 ACK_RESULTS = ("started", "stopped")
 PRIORITIES = ("high", "normal")
 # FID (22 caratteri) o token di registrazione FCM (più lungo, con ':'), mai altro
@@ -94,6 +101,7 @@ class PhoneHub:
         self.alerts = alerts
         self.fcm = sender
         self.ack_timeout = ack_timeout
+        self.casa_ack_timeout = CASA_ACK_TIMEOUT_S
         self.cmd_ttl_ms = cmd_ttl_ms
         self.wall_ms = wall_ms
         self.clock = clock
@@ -189,7 +197,8 @@ class PhoneHub:
         task.add_done_callback(self._bg.discard)
 
     async def command(self, cmd: str, cid: str) -> dict[str, Any]:
-        """Manda un comando e aspetta l'ack per al massimo `ack_timeout` secondi in tutto."""
+        """Manda un comando e aspetta l'ack per al massimo `ack_timeout` secondi in tutto
+        (`casa_ack_timeout` per il menu Casa)."""
         if not self.registered:
             return {"ok": False, "reason": "no_phone"}
         if cmd == "stop" and self.known_idle():
@@ -206,14 +215,16 @@ class PhoneHub:
                                     deadline=start + self.cmd_ttl_ms / 1000)
             if sent != "sent" and not fut.done():
                 return {"ok": False, "reason": sent}
-            remaining = max(0.0, start + self.ack_timeout - self.clock())
+            wait = self.casa_ack_timeout if cmd == "casa" else self.ack_timeout
+            remaining = max(0.0, start + wait - self.clock())
             if not fut.done():
                 await asyncio.wait({fut}, timeout=remaining)
             # Se l'ack è arrivato, l'ha già avuto con keep:true. Altrimenti si annulla il
             # futuro: un ack in ritardo trova un futuro chiuso e riceve keep:false.
             if fut.done() and not fut.cancelled():
                 res = fut.result()
-                if res.get("ok"):
+                # il menu Casa non è un turno: la modalità resta quella detta dal telefono
+                if res.get("ok") and cmd != "casa":
                     self._note_mode("idle" if res.get("result") == "stopped"
                                     else "live" if cmd == "live" else "turn")
                 return res

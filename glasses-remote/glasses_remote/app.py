@@ -41,12 +41,12 @@ log = logging.getLogger("glasses_remote")
 
 MAX_BODY = 512
 PHONE_MAX_BODY = DIARY_MAX_BODY  # il limite per gli altri /phone/* (2048) lo tiene phone.py
-COMMANDS = ("ask", "live", "stop", "status")
+COMMANDS = ("ask", "live", "casa", "stop", "status")
 
 # Web App a un'icona per azione (GESTI-ATTIVAZIONE.md 1.3): una cartella per comando, con
 # il suo manifest e la sua icona; la pagina manda il comando appena si apre. Script e stile
 # restano quelli della radice (stessa origine, quindi anche la stessa chiave in localStorage).
-ACTION_APPS: dict[str, str] = {"chiedi": "ask", "live": "live", "stop": "stop"}
+ACTION_APPS: dict[str, str] = {"chiedi": "ask", "live": "live", "casa": "casa", "stop": "stop"}
 
 STATIC_FILES: dict[str, tuple[str, str]] = {
     "/": ("index.html", "text/html; charset=utf-8"),

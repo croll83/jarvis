@@ -643,7 +643,7 @@ async def test_pair_window_close(pub, phone_client):
 async def test_pair_start_limits(pub, remote, phone_client):
     await phone_post(phone_client, "/phone/pair/window", {"open": True})
     # 8 all'ora per IP: ogni Web App a un'icona può doversi abbinare per conto suo
-    # (storage isolato), 4 icone con un errore ciascuna; 10 all'ora in tutto
+    # (storage isolato), 5 icone con un errore ciascuna; 10 all'ora in tutto
     async def starts(ip, n):
         codes = []
         for _ in range(n):

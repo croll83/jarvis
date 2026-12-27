@@ -1,4 +1,4 @@
-"""Web App a un'icona per azione (/chiedi/, /live/, /stop/) e idempotenza con `once`."""
+"""Web App a un'icona per azione (/chiedi/, /live/, /casa/, /stop/) e idempotenza con `once`."""
 
 import asyncio
 import json
@@ -92,7 +92,7 @@ async def test_each_web_app_is_small(remote):
     for prefix in ["/", *(f"/{f}/" for f in ACTION_APPS)]:
         paths = [prefix, "/app.js", "/style.css", f"{prefix}icon.svg",
                  f"{prefix}.well-known/meta-wearables-manifest.json"]
-        assert sum(len(remote.static[p][0]) for p in paths) < 18 * 1024, prefix
+        assert sum(len(remote.static[p][0]) for p in paths) < 20 * 1024, prefix
 
 
 def _waf_get_paths(text):
@@ -106,6 +106,12 @@ def test_readme_waf_allowlist_matches_static_files():
     """L'espressione WAF del README elenca esattamente i GET serviti."""
     readme = (ROOT / "README.md").read_text()
     assert _waf_get_paths(readme) == set(STATIC_FILES)
+
+
+async def test_home_page_has_casa_button_after_live(pub):
+    html = await (await pub.get("/", headers={"Host": HOST})).text()
+    ids = re.findall(r'<button id="([a-z]+)"', html)
+    assert ids == ["ask", "live", "casa", "stop", "pair"]
 
 
 # ---- once: una sola esecuzione per intenzione -----------------------------------------

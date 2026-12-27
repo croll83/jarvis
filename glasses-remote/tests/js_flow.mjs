@@ -106,4 +106,25 @@ const settle = () => new Promise((r) => setTimeout(r, 300));
   await settle();
   if (els.status.textContent !== 'Apri Jarvis sul telefono') fail(`nessun telefono: "${els.status.textContent}"`);
 }
+
+// 5) pulsante Casa della pagina principale: comando `casa`, esito, pagina ancora accesa
+{
+  const store = { 'jr.dev': dev };
+  const state = { phone: 'registered', remote_on: true, seen_s: 5, mode: 'idle' };
+  const { calls, els } = makeCtx([{ status: 200, body: { ok: true, result: 'status', state } },
+    { status: 200, body: { ok: true, result: 'started', state } }], store);
+  await settle();
+  if (els.casa.hidden) fail('casa: pulsante nascosto');
+  els.casa.listeners.click();
+  await settle();
+  const sent = JSON.parse(calls[1].body);
+  if (sent.cmd !== 'casa' || !/^[A-Za-z0-9_-]{22}$/.test(sent.once || '')) fail(`casa: corpo ${calls[1].body}`);
+  if (els.status.textContent !== 'Casa aperta') fail(`casa: "${els.status.textContent}"`);
+  if (els.app && els.app.hidden) fail('casa: la pagina principale si è spenta');
+  if (!els.stop.hidden) fail('casa: Stop visibile senza turno');
+  // senza chiave il pulsante non c'è
+  const no = makeCtx([], {});
+  await settle();
+  if (!no.els.casa.hidden) fail('casa: visibile senza chiave');
+}
 console.log('ok');

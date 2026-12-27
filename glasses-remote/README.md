@@ -2,15 +2,16 @@
 
 Telecomando di Jarvis per il Meta Ray-Ban Display. Sugli occhiali c'è una Web App
 "Jarvis" (icona nella griglia delle app) con pulsanti grandi: **Chiedi** (un turno
-classico), **Live** (sessione live), **Stop**. Il pulsante arriva a questo servizio,
+classico), **Live** (sessione live), **Casa** (il menu della casa sulla lente, senza
+microfono), **Stop**. Il pulsante arriva a questo servizio,
 che sveglia l'app Android Jarvis (flavor `glasses`) sul telefono con un messaggio
 Firebase Cloud Messaging (FCM) ad alta priorità. Il telefono risponde (ack) al servizio
 in HTTP dentro Tailscale. Da lì l'app apre la sessione DAT e parla con orchestrator e
 hub come sempre. Niente connessione persistente né servizio sempre acceso sul
 telefono (TELECOMANDO.md, sezione 11).
 
-Accanto alla pagina con i pulsanti ci sono tre Web App a un'icona, una per azione
-(`/chiedi/`, `/live/`, `/stop/`, GESTI-ATTIVAZIONE.md 1.3): ognuna ha il suo manifest e
+Accanto alla pagina con i pulsanti ci sono quattro Web App a un'icona, una per azione
+(`/chiedi/`, `/live/`, `/casa/`, `/stop/`, GESTI-ATTIVAZIONE.md 1.3): ognuna ha il suo manifest e
 la sua icona nella griglia e manda il comando appena si apre (vedi "Web App a
 un'icona").
 
@@ -38,7 +39,7 @@ Un solo processo aiohttp, due porte:
 
 | Porta | Chi la raggiunge | Cosa serve |
 |:-|:-|:-|
-| 5011 | solo cloudflared (loopback) | `GET /`, `/app.js`, `/style.css`, `/icon.svg`, `/.well-known/meta-wearables-manifest.json` e, per ogni cartella `chiedi`, `live`, `stop`, `/<cartella>/`, `/<cartella>/icon.svg`, `/<cartella>/.well-known/meta-wearables-manifest.json`; `POST /api/pair/start`, `/api/pair/poll`, `/api/v1/cmd` |
+| 5011 | solo cloudflared (loopback) | `GET /`, `/app.js`, `/style.css`, `/icon.svg`, `/.well-known/meta-wearables-manifest.json` e, per ogni cartella `chiedi`, `live`, `casa`, `stop`, `/<cartella>/`, `/<cartella>/icon.svg`, `/<cartella>/.well-known/meta-wearables-manifest.json`; `POST /api/pair/start`, `/api/pair/poll`, `/api/v1/cmd` |
 | 5012 | solo la tailnet (`tailscale serve --tcp`) | `/phone/*` in HTTP con `Authorization: Bearer <PHONE_TOKEN>` (vedi "Canale del telefono") |
 | 5013 | solo l'orchestrator (loopback, rete dell'host); aperta solo con `SHOW_TOKEN` | `POST /svc/show` con `Authorization: Bearer <SHOW_TOKEN>` (vedi "Mostra sugli occhiali") |
 
@@ -52,7 +53,7 @@ Un solo processo aiohttp, due porte:
 | `glasses_remote/fcm.py` | invio FCM HTTP v1: JWT RS256 del service account, token OAuth in memoria rinnovato in background, errori, firma dei messaggi |
 | `glasses_remote/store.py` | `data/devices.json` e `data/phone.json` (0600, scrittura atomica, lock condiviso con la CLI) |
 | `glasses_remote/cli.py` | `list`, `revoke`, `disable`, `enable` |
-| `web/` | la Web App con i pulsanti e, in `chiedi/`, `live/`, `stop/`, le Web App a un'icona (stesso `app.js` e `style.css`; meno di 18 KB per apertura). Le pagine caricano `/app.js?v=<versione>`: Cloudflare tiene `/app.js` in cache per ore (`max-age=14400` visto il 13/12) con la query nella chiave, quindi a ogni modifica di `app.js` si cambia `?v=` in tutte e quattro le pagine (un test controlla che sia uguale ovunque) |
+| `web/` | la Web App con i pulsanti e, in `chiedi/`, `live/`, `casa/`, `stop/`, le Web App a un'icona (stesso `app.js` e `style.css`; meno di 20 KB per apertura). Le pagine caricano `/app.js?v=<versione>`: Cloudflare tiene `/app.js` in cache per ore (`max-age=14400` visto il 13/12) con la query nella chiave, quindi a ogni modifica di `app.js` si cambia `?v=` in tutte e cinque le pagine (un test controlla che sia uguale ovunque) |
 
 ## Sicurezza in breve
 
@@ -72,12 +73,17 @@ Un solo processo aiohttp, due porte:
   base64url, scelto dalla pagina a ogni apertura o tocco): un secondo comando dello
   stesso dispositivo con lo stesso `once` entro 120 s, sempre con firma e nonce nuovi,
   non arriva al telefono e riceve l'esito del primo (`"dup":true`).
-- **Comandi chiusi:** `ask`, `live`, `stop`, `status`. Un comando vale 4 s
+- **Comandi chiusi:** `ask`, `live`, `casa`, `stop`, `status`. Un comando vale 4 s
   sull'orologio del servizio (`exp`), il servizio aspetta l'ack 6 s (invio FCM
   compreso) e a un ack arrivato dopo risponde `{"keep":false}`: il telefono chiude il
   comando appena avviato, così un comando che la lente ha dato per fallito non lascia
   il microfono acceso. Nessuna coda. Si assume l'orologio di telefono e server
   allineato entro 1 s (NTP); il telefono rifiuta un `exp` più avanti di 15 s.
+- **`casa`** apre il menu Casa sulla lente (app 0.10.2): mai il microfono, mai `busy` (con
+  un turno, una live o la navigazione si apre sopra). L'ack positivo arriva quando il menu è
+  davvero sulla lente, quindi il servizio lo aspetta 12 s invece di 6; il telefono rinuncia 6 s
+  dopo `exp`, toglie il menu e manda il motivo. Un ack in ritardo non chiude il menu: non c'è
+  un microfono acceso e Marco lo vede. Non cambia `mode`.
 - **Messaggi FCM firmati.** Google vede solo il tipo, una parola di comando, un id
   casuale, un orario e una firma: niente testo, hostname o codici di abbinamento. La
   firma usa una chiave derivata da `PHONE_TOKEN`, che Google e il service account non
@@ -86,11 +92,11 @@ Un solo processo aiohttp, due porte:
 - **Limiti** (per IP, IPv6 per /64): 20 richieste al minuto su `pair/start` e `cmd`,
   40 al minuto su `pair/poll` (la pagina interroga ogni 2 s), 8 `pair/start` all'ora
   e 10 in tutto, contati solo a finestra aperta. 8 per IP perché ogni Web App a
-  un'icona può avere lo storage suo e chiedere il suo abbinamento: 4 icone (`/`,
-  `/chiedi/`, `/live/`, `/stop/`) con un tentativo sbagliato ciascuna. Dopo 5 errori di autenticazione in
+  un'icona può avere lo storage suo e chiedere il suo abbinamento: 5 icone (`/`,
+  `/chiedi/`, `/live/`, `/casa/`, `/stop/`), con qualche tentativo sbagliato. Dopo 5 errori di autenticazione in
   10 minuti l'IP è bloccato per un'ora, poi 2, 4, fino a 24 ore. Una firma valida con
   l'orario fuori finestra (orologio degli occhiali sfasato) non conta come errore.
-  Per dispositivo: un `ask`/`live` ogni 2 s, uno `status` al secondo; `stop` passa
+  Per dispositivo: un `ask`/`live`/`casa` ogni 2 s, uno `status` al secondo; `stop` passa
   sempre, anche a telecomando spento e subito dopo un `ask`. Se il telefono ha detto
   per ultimo di essere a riposo (`mode` `idle`) lo `stop` risponde `stopped` senza
   messaggio FCM; altrimenti ha un suo limite di uno ogni 2 s. Nessun blocco per
@@ -205,13 +211,17 @@ il suo via libera esplicito.
      (http.request.method eq "GET" and http.request.uri.path in {"/" "/app.js" "/style.css" "/icon.svg" "/.well-known/meta-wearables-manifest.json"
        "/chiedi/" "/chiedi/icon.svg" "/chiedi/.well-known/meta-wearables-manifest.json"
        "/live/" "/live/icon.svg" "/live/.well-known/meta-wearables-manifest.json"
+       "/casa/" "/casa/icon.svg" "/casa/.well-known/meta-wearables-manifest.json"
        "/stop/" "/stop/icon.svg" "/stop/.well-known/meta-wearables-manifest.json"})
      or (http.request.method eq "POST" and http.request.uri.path in {"/api/pair/start" "/api/pair/poll" "/api/v1/cmd"})
    ))
    ```
    Il test `test_readme_waf_allowlist_matches_static_files` controlla che questa lista
    coincida con quella del servizio: se cambia una, va cambiata l'altra (e la regola su
-   Cloudflare).
+   Cloudflare). La regola guarda metodo e percorso (`uri.path`, senza la query): cambiare
+   `?v=` di `app.js` non la tocca. La riga `/casa/` serve solo all'icona "Jarvis Casa", che è
+   facoltativa: con la regola di prima quell'icona riceve 403, il pulsante Casa della pagina
+   principale funziona lo stesso (stessa pagina, stesso `POST /api/v1/cmd`).
 3. Facoltativo: rate limiting sull'edge per `starts_with(http.request.uri.path, "/api/")`
    su quell'hostname. Il servizio ha comunque i suoi limiti.
 
@@ -219,7 +229,7 @@ il suo via libera esplicito.
 URL `https://<host>/` con la barra finale. Dopo un aggiornamento della pagina: menu
 universale degli occhiali, Restart. Le Web App a un'icona si aggiungono allo stesso
 modo, una per URL, sempre con la barra finale: `https://<host>/chiedi/`,
-`https://<host>/live/`, `https://<host>/stop/` (oppure con il link
+`https://<host>/live/`, `https://<host>/casa/`, `https://<host>/stop/` (oppure con il link
 `fb-viewapp://web_app_deep_link?appName=...&appUrl=...`). Poi si fissano in cima alla
 griglia.
 
@@ -227,8 +237,8 @@ griglia.
 
 Ogni cartella è una Web App indipendente: il Display cerca il manifest in
 `.well-known/` accanto alla cartella dell'URL di lancio, e l'icona `../icon.svg` si
-risolve in `/<cartella>/icon.svg`. Nomi: "Jarvis Chiedi", "Jarvis Live", "Jarvis Stop".
-La pagina ha `<body data-cmd="ask|live|stop">`, carica `/app.js` e `/style.css` della
+risolve in `/<cartella>/icon.svg`. Nomi: "Jarvis Chiedi", "Jarvis Live", "Jarvis Casa",
+"Jarvis Stop". La pagina ha `<body data-cmd="ask|live|casa|stop">`, carica `/app.js` e `/style.css` della
 radice e mostra solo lo stato, **Riprova** (manda di nuovo il comando), **Stop** se è
 in corso un turno o una live (non nella Web App Stop) e **Abbina** senza chiave.
 
@@ -241,8 +251,8 @@ Quando manda il comando:
   (`status`, senza svegliare il telefono): se il servizio dice `mode: idle` (turno o live
   finiti, anche con lo Stop di un'altra icona) manda il comando nuovo. Un invio rimasto
   senza esito (pagina chiusa durante l'invio) blocca sempre, senza leggere lo stato.
-  Live, Stop e di nuovo Live entro 20 s mandano tutti e tre; la Web App Stop manda
-  sempre (lo stop si può ripetere senza danni);
+  Live, Stop e di nuovo Live entro 20 s mandano tutti e tre; le Web App Stop e Casa mandano
+  sempre (si possono ripetere senza danni: a menu aperto il telefono risponde solo ok);
 - **mai** su Resume o quando la pagina torna visibile (`visibilitychange`): lì aggiorna
   solo lo stato. Il ritorno in primo piano non si distingue dal ritorno dopo la sessione
   della lente, e una live non voluta è peggio di un tocco su Riprova (che ha già il
@@ -261,12 +271,14 @@ Contro i doppi invii, due livelli:
 2. **`once` sul servizio**: la pagina sceglie un `once` per ogni intenzione. Dopo un
    errore di rete ripete la richiesta una volta, dopo 1 s, con lo stesso `once` e firma
    e nonce nuovi; se la prima era arrivata, il servizio risponde con il suo esito senza
-   un secondo messaggio al telefono. Riprova è un'intenzione nuova (`once` nuovo).
+   un secondo messaggio al telefono. Riprova è un'intenzione nuova (`once` nuovo). Oltre
+   20 s dall'invio non si ripete più: la pagina può restare ferma sotto la sessione della
+   lente, e al ritorno riaprirebbe un menu o una live già chiusi.
 
 **Uscita dopo l'esito (0.6.3).** Una Web App a un'icona non serve più dopo l'invio, e
 restava sulla lente finché Marco non la chiudeva a mano (Back due volte: menu del
 sistema, poi uscita). Ora:
-- **esito positivo** (`ok: true`: "Parla pure", "Live avviata", "Fermato"): il testo
+- **esito positivo** (`ok: true`: "Parla pure", "Live avviata", "Casa aperta", "Fermato"): il testo
   resta 1,5 s, poi la pagina chiama `window.close()` e diventa nera (`#app` nascosto,
   polling fermo). Il display è additivo: il nero non emette luce, quindi la lente resta
   spenta anche se l'host ignora la chiusura;
@@ -298,9 +310,9 @@ restare sulla home si avvia Jarvis dal telefono o dall'orologio; dalla Web App s
 i due Back appena compare l'esito.
 
 **Chiave per Web App.** `localStorage` sarebbe per origine, ma il runtime del Display
-lo isola per singola Web App (visto da Marco il 13/12): `/`, `/chiedi/`, `/live/` e
-`/stop/` hanno ognuna la sua chiave (`jr.dev`) e il suo abbinamento, e sono quattro
-dispositivi nella lista del telefono, revocabili uno per uno. Per questo il limite è
+lo isola per singola Web App (visto da Marco il 13/12): `/`, `/chiedi/`, `/live/`,
+`/casa/` e `/stop/` hanno ognuna la sua chiave (`jr.dev`) e il suo abbinamento, e sono
+dispositivi separati nella lista del telefono, revocabili uno per uno. Per questo il limite è
 di 8 `pair/start` all'ora per IP. Isolato anche il marcatore: il blocco dei 20 s di
 un'icona non vede i comandi delle altre, quindi, con l'esito già noto, vale solo se il
 telefono risulta ancora in un turno o in una live (Chiedi riaperta subito dopo un turno
@@ -327,7 +339,7 @@ Le chiavi non vengono mai stampate. Il log di accesso riporta l'IP reale
 Intestazioni `X-JR-Device` (22 caratteri base64url), `X-JR-Ts` (millisecondi epoch),
 `X-JR-Nonce` (16 byte, base64url), `X-JR-Sig` (base64url senza padding), corpo
 `{"cmd":"ask"}` oppure `{"cmd":"ask","once":"<16 byte base64url>"}` (`once` vale per
-`ask`, `live`, `stop`, non per `status`; altri campi danno 400). Controlli in
+`ask`, `live`, `casa`, `stop`, non per `status`; altri campi danno 400). Controlli in
 quest'ordine: limite per IP, dispositivo, firma (a tempo
 costante), orario, nonce, poi (tranne `stop`) telecomando acceso e limite per
 dispositivo. Ogni errore di autenticazione risponde 401 `{"err":"auth"}` senza
@@ -350,11 +362,15 @@ aspetta. Un `rate` non si ricorda: la stessa intenzione si può ripetere.
 - `no_phone`: nessuna registrazione FCM, oppure Google l'ha data per non valida
   (`UNREGISTERED`): la pagina dice "Apri Jarvis sul telefono";
 - `push_failed`: credenziali FCM assenti o sbagliate, errore di Google;
-- `phone_timeout`: nessun ack in 6 s;
+- `phone_timeout`: nessun ack in 6 s (12 s per `casa`);
 - `tap_needed`: il telefono ha mostrato la notifica "Tocca per parlare";
 - `mic_denied`: Android ha rifiutato il microfono e la notifica non si poteva mostrare;
 - `notifications_off`: servirebbe la notifica "Tocca per parlare", ma le notifiche di
   Jarvis (o il canale "Comandi del telecomando") sono spente;
+- `home_off`: "Casa sugli occhiali" è spenta nelle impostazioni dell'app (solo `casa`);
+- `lens_failed`: la lente non si è aperta in tempo, di solito perché è occupata (solo `casa`);
+- `unknown_cmd`: l'app non conosce il comando, va aggiornata (`casa` prima della 0.10.2). Al
+  contrario, un servizio che non conosce `casa` risponde 400 senza svegliare il telefono;
 - `glasses_disconnected`, `busy`, `disabled`, `rate`, `expired` (il telefono ha
   scartato un comando scaduto), `phone_error` (motivo sconosciuto dal telefono).
 
@@ -442,7 +458,7 @@ per il campo deprecato).
 
 | `t` | Priorità, ttl | `data` | Sul telefono |
 |:-|:-|:-|:-|
-| `cmd` | alta, 10 s | `v`, `cmd` (`ask`, `live`, `stop`), `id` (nonce della pagina), `exp` (ms epoch, ora + 4 s), `sig` | controllo di firma, `exp` e id già visti, poi il comando e l'ack |
+| `cmd` | alta, 10 s | `v`, `cmd` (`ask`, `live`, `casa`, `stop`), `id` (nonce della pagina), `exp` (ms epoch, ora + 4 s), `sig` | controllo di firma, `exp` e id già visti, poi il comando e l'ack |
 | `pair` | alta, 120 s | `v`, `id` = `pair_id`, `exp`, `sig` | notifica "Richiesta di abbinamento"; i dettagli da `GET /phone/pair/pending` |
 | `alert` | normale, 24 h, `collapse_key` `alert_<kind>` | `v`, `kind` (`bad_sig`, `pair_attempt`, `ip_blocked`), `n`, `id`, `exp`, `sig` | notifica di riepilogo a bassa importanza |
 | `test` | alta, 10 s | `v`, `id`, `exp`, `sig` | notifica "Telecomando: prova riuscita" e ack (risposta `keep:false`) |
