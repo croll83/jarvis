@@ -96,11 +96,6 @@ def _casa_corrente(dev) -> str:
     raise CasaErrore("casa")
 
 
-def _case() -> List[Dict[str, str]]:
-    return [{"id": loc.id, "nome": loc.name} for loc in get_all_locations()
-            if multi_ha.get_client(loc.id)]
-
-
 # ---- export ------------------------------------------------------------------------------
 class _CacheExport:
     def __init__(self):
@@ -163,6 +158,17 @@ async def _leggi_export(casa: str, attendi: bool = False) -> cl.Export:
     if c.export is None:
         raise CasaErrore(c.errore or "ha_offline")
     return c.export
+
+
+def _case() -> List[Dict[str, str]]:
+    """Le case fra cui scegliere, col nome dell'export (quello dei titoli) se è già stato letto,
+    altrimenti con quello della location."""
+    out = []
+    for loc in get_all_locations():
+        if multi_ha.get_client(loc.id):
+            c = _export.get(loc.id)
+            out.append({"id": loc.id, "nome": c.export.nome if c and c.export else loc.name})
+    return out
 
 
 # ---- stati -------------------------------------------------------------------------------
