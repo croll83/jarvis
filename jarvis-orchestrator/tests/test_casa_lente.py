@@ -195,13 +195,29 @@ class Vista(unittest.TestCase):
         self.assertEqual({k for k, r in v["righe"].items() if r.get("on")}, {LUCE, GRUPPO})
         self.assertEqual(v["righe"][LUCE], {"t": "Luce 1", "k": "tog", "z": "Stanza 1", "s": "accesa",
                                             "on": True, "ok": True})
-        # solo la riga climate dice all'app di usare l'icona della stufa
-        self.assertEqual({k: r["ic"] for k, r in v["righe"].items() if "ic" in r}, {CLIMA: "stufa"})
+        # senza icone nell'export solo la stufa ne ha una: per l'app una riga tog è una luce
+        self.assertEqual({k: r["ic"] for k, r in v["righe"].items() if "ic" in r}, {CLIMA: "fire"})
+        self.assertFalse(any("ic" in p for p in v["pagine"].values()))
         self.assertEqual(v["pagine"]["s.uno"], {"t": "Stanza 1", "su": "z.uno", "s": "1 accesa",
                                                     "m": "21,4° · 45%", "r": [LUCE, PROTETTA]})
         self.assertEqual(v["pagine"]["z.uno"]["s"], "1 accesa")
         self.assertNotIn("s", v["pagine"]["s.due"])
         self.assertNotIn("s", v["pagine"]["stanze"])
+
+    def test_icone(self):
+        e = copy.deepcopy(EXPORT)
+        e["righe"][LUCE]["ic"] = e["pagine"]["s.uno"]["ic"] = "led-strip-variant"
+        e["righe"][CLIMA]["ic"] = "radiator"
+        for st, online in ((None, True), (stati(esempio_luce="off"), True), (stati(esempio_luce=None), True), ({}, False)):
+            v = vista(st, e, online)
+            self.assertEqual((v["righe"][LUCE]["ic"], v["righe"][CLIMA]["ic"], v["pagine"]["s.uno"]["ic"]),
+                             ("led-strip-variant", "radiator", "led-strip-variant"))     # mai dagli stati
+        for ic in ("", "mdi:lamp", "Lamp", "lamp_1", "lamp\n", "x" * 41, 3, None, ["lamp"], {"lamp": 1}):
+            with self.subTest(ic=ic):
+                e["righe"][LUCE]["ic"] = e["pagine"]["s.uno"]["ic"] = ic
+                v = vista(export=e)
+                self.assertNotIn("ic", v["righe"][LUCE])       # la riga resta, senza icona
+                self.assertNotIn("ic", v["pagine"]["s.uno"])
 
     def test_altri_stati(self):
         for nome, valore, riga, atteso in (
@@ -724,11 +740,44 @@ class VistaHttp(ConHA):
 
     async def test_casa_predefinita(self):
         self.posizione = "casa_c"               # non collegata: vale la casa del device
-        self.errore(await self.vista(), 503, "ha_offline")      # casa_b, spenta
+        r = await self.vista()
+        self.errore(r, 503, "ha_offline")       # casa_b, spenta
+        self.assertEqual((r.json()["casa"], r.json()["qui"]), ("casa_b", "casa_b"))
         with mock.patch.object(api, "get_user_location", lambda uid: None), \
                 mock.patch.dict(api.multi_ha.clients):
             del api.multi_ha.clients["casa_b"]
-            self.assertEqual((await self.vista()).json()["casa"], "casa_a")
+            v = (await self.vista()).json()
+            self.assertEqual((v["casa"], v["qui"]), ("casa_a", "casa_a"))
+
+    async def test_posizione_cambiata(self):
+        v = (await self.vista()).json()
+        self.assertEqual((v["qui"], [c["id"] for c in v["case"]]), ("casa_a", ["casa_a", "casa_b"]))
+        self.posizione = "casa_b"
+        r = await self.vista(casa="casa_a", rev=v["rev"])       # non 204: l'app deve accorgersene
+        v = r.json()
+        self.assertEqual((r.status_code, v["casa"], v["qui"]), (200, "casa_a", "casa_b"))
+        self.assertEqual([c["id"] for c in v["case"]], ["casa_b", "casa_a"])     # prima la predefinita
+
+    async def test_errore_con_l_elenco_delle_case(self):
+        # server appena riavviato e casa predefinita spenta: l'altra si deve poter scegliere
+        self.posizione = "casa_b"
+        case = [{"id": "casa_b", "nome": "Casa B"}, {"id": "casa_a", "nome": "Casa A"}]
+        r = await self.vista()
+        self.assertEqual((r.status_code, r.json()), (503, {
+            "errore": "ha_offline", "testo": "Casa non raggiungibile", "casa": "casa_b", "case": case, "qui": "casa_b"}))
+        self.assertEqual((await self.vista(casa=r.json()["case"][1]["id"])).json()["casa"], "casa_a")
+        r = await self.vista(casa="casa_z")
+        self.errore(r, 404, "casa")
+        self.assertEqual((r.json()["case"], r.json()["qui"]), (case, "casa_b"))
+        self.ha.export = None
+        api._export.clear()
+        r = await self.vista(casa="casa_a")
+        self.errore(r, 503, "export_assente")
+        self.assertEqual(r.json()["case"], case)
+        with mock.patch.dict(api.multi_ha.clients, clear=True):      # nessuna casa collegata
+            r = await self.vista()
+            self.errore(r, 404, "casa")
+            self.assertEqual((r.json()["case"], r.json()["casa"], r.json()["qui"]), ([], "", ""))
 
     async def test_cache(self):
         await asyncio.gather(*(self.vista() for _ in range(5)))
@@ -809,6 +858,7 @@ class Autenticazione(ConHA):
             r = await self.client.request(metodo, f"/api/casa/{percorso}", headers=intest,
                                           params={"token": TOKEN, "device_id": DEV})
             self.errore(r, status, errore)
+            self.assertEqual(set(r.json()), {"errore", "testo"})       # a uno sconosciuto niente case
         self.assertEqual((self.ha.comandi, self.ha.letture_stati, self.ha.letture_export), ([], 0, 0))
 
     async def test_token(self):

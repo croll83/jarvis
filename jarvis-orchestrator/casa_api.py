@@ -4,8 +4,10 @@
 - POST /api/casa/azione    {gesto, casa, riga, op} -> fatto | conferma | incerto
 - POST /api/casa/conferma  {id, risposta: si|no}   -> fatto | incerto | annullato
 
-Errori: {"errore", "testo"}, tabella ERRORI di casa_lente.py. La logica e le regole di
-sicurezza stanno lì; qui autenticazione, lettura dell'export e degli stati, comando verso HA.
+Errori: {"errore", "testo"}, tabella ERRORI di casa_lente.py; quelli di /vista portano anche
+{"casa", "case", "qui"}, per passare a un'altra casa se questa non risponde. La logica e le regole
+di sicurezza stanno in casa_lente.py; qui autenticazione, lettura dell'export e degli stati,
+comando verso HA.
 
 Verso HA solo tre cose: una WebSocket propria e breve per l'export, GET /api/states, e
 POST /api/services fatto da un posto solo (_comanda, chiamata solo da _esegui).
@@ -86,14 +88,15 @@ def _client(casa: str):
     return client
 
 
-def _casa_corrente(dev) -> str:
-    """Posizione di Marco, altrimenti la casa del device, altrimenti la predefinita."""
+def _casa_qui(dev) -> Optional[str]:
+    """La posizione di Marco (quella di /location), altrimenti la casa del device, altrimenti
+    quella del server."""
     posizione = get_user_location(dev.forced_user_id)
     for casa in (posizione.location_id if posizione else None, dev.location_id,
                  get_default_location_id()):
         if casa and multi_ha.get_client(casa):
             return casa
-    raise CasaErrore("casa")
+    return None
 
 
 # ---- export ------------------------------------------------------------------------------
@@ -160,15 +163,15 @@ async def _leggi_export(casa: str, attendi: bool = False) -> cl.Export:
     return c.export
 
 
-def _case() -> List[Dict[str, str]]:
-    """Le case fra cui scegliere, col nome dell'export (quello dei titoli) se è già stato letto,
-    altrimenti con quello della location."""
+def _case(qui: Optional[str]) -> List[Dict[str, str]]:
+    """Le case fra cui scegliere, prima la predefinita, col nome dell'export (quello dei titoli)
+    se è già stato letto, altrimenti con quello della location."""
     out = []
     for loc in get_all_locations():
         if multi_ha.get_client(loc.id):
             c = _export.get(loc.id)
             out.append({"id": loc.id, "nome": c.export.nome if c and c.export else loc.name})
-    return out
+    return sorted(out, key=lambda c: c["id"] != qui)
 
 
 # ---- stati -------------------------------------------------------------------------------
@@ -318,11 +321,15 @@ async def _campi(request: Request, *nomi: str) -> Tuple[str, ...]:
 # ---- endpoint ----------------------------------------------------------------------------
 @router.get("/vista")
 async def casa_vista(casa: Optional[str] = None, rev: Optional[str] = None, dev=Depends(_device)):
-    """Il menu di una casa. Senza `casa` quella dove si trova Marco; con `rev` uguale 204."""
-    casa = casa or _casa_corrente(dev)
-    _client(casa)
-    export, (stati, online, eta_s) = await asyncio.gather(_leggi_export(casa), _leggi_stati(casa))
-    vista = cl.costruisci_vista(casa, export, stati, online, eta_s, _case())
+    """Il menu di una casa. Senza `casa` la predefinita; con `rev` uguale 204."""
+    qui = _casa_qui(dev)
+    casa = casa or qui or ""
+    try:
+        _client(casa)
+        export, (stati, online, eta_s) = await asyncio.gather(_leggi_export(casa), _leggi_stati(casa))
+    except CasaErrore as e:
+        raise CasaErrore(e.errore, casa=casa, case=_case(qui), qui=qui or "") from None
+    vista = cl.costruisci_vista(casa, export, stati, online, eta_s, _case(qui), qui)
     if rev == vista["rev"]:
         return Response(status_code=204)
     return JSONResponse(vista)
