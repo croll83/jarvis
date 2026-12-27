@@ -195,6 +195,8 @@ class Vista(unittest.TestCase):
         self.assertEqual({k for k, r in v["righe"].items() if r.get("on")}, {LUCE, GRUPPO})
         self.assertEqual(v["righe"][LUCE], {"t": "Luce 1", "k": "tog", "z": "Stanza 1", "s": "accesa",
                                             "on": True, "ok": True})
+        # solo la riga climate dice all'app di usare l'icona della stufa
+        self.assertEqual({k: r["ic"] for k, r in v["righe"].items() if "ic" in r}, {CLIMA: "stufa"})
         self.assertEqual(v["pagine"]["s.uno"], {"t": "Stanza 1", "su": "z.uno", "s": "1 accesa",
                                                     "m": "21,4° · 45%", "r": [LUCE, PROTETTA]})
         self.assertEqual(v["pagine"]["z.uno"]["s"], "1 accesa")
