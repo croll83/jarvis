@@ -91,7 +91,8 @@ logger = logging.getLogger("JARVIS_MAIN")
 # Filtro per nascondere le richieste frequenti dall'access log di uvicorn
 # (device_status polling ogni 2s, heartbeat ogni 5min — inquinano il log)
 class _QuietDevicePollingFilter(logging.Filter):
-    _QUIET_PATHS = ("/device_status", "/heartbeat", "/room_temperature/", "/ws/audio", "/speaker/volume_change", "/api/admin/logs")
+    _QUIET_PATHS = ("/device_status", "/heartbeat", "/room_temperature/", "/ws/audio", "/speaker/volume_change", "/api/admin/logs",
+                    "/api/casa/vista")
     def filter(self, record: logging.LogRecord) -> bool:
         msg = record.getMessage()
         return not any(p in msg for p in self._QUIET_PATHS)

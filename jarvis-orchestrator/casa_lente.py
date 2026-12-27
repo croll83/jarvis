@@ -309,6 +309,8 @@ def costruisci_vista(casa: str, export: Export, stati: Stati, online: bool, eta_
         out: Dict[str, Any] = {"t": riga.titolo, "k": riga.k}
         if riga.stanza:
             out["z"] = riga.stanza
+        if riga.k == "tog" and riga.dominio == "climate":
+            out["ic"] = "stufa"        # l'app sceglie l'icona: senza, una lampadina
         out.update(stato_riga(riga, stati))
         if not online:
             out["ok"] = False
