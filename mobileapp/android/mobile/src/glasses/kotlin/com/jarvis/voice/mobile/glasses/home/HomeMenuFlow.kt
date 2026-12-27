@@ -195,6 +195,7 @@ class HomeMenuFlow(private val env: Env) {
         quiAperta = null
         vista = null
         viste.clear()
+        caseErrore = emptyList()
         pila = mutableListOf(Posto(RADICE))
     }
 
@@ -417,6 +418,7 @@ class HomeMenuFlow(private val env: Env) {
     private fun vai(id: String) {
         nuovoGiro()
         appenaAperto = false
+        conferma = null
         casa = id
         pila = mutableListOf(Posto(RADICE))
         pulisci()
@@ -464,7 +466,11 @@ class HomeMenuFlow(private val env: Env) {
         }
         inCorso.remove(riga)
         when (e) {
-            is Esito.Conferma -> {
+            is Esito.Conferma -> if (conferma?.chiude == true) {
+                // Arrivata sopra "Chiudere Casa?": chi sta uscendo e ripete il pinch aprirebbe un varco
+                env.io { f.conferma(e.id, false) }
+                avvisa(ANNULLATO)
+            } else {
                 conferma?.let { rispondi(it, false) }
                 val now = env.now()
                 val ttl = e.ttlS.coerceAtLeast(1) * 1_000L
@@ -607,13 +613,16 @@ class HomeMenuFlow(private val env: Env) {
                 if (spostato(r.qui)) return
                 if (r.codice == "casa") casa = null
                 // Un server di prima non le dà: valgono quelle dell'ultima vista
-                caseErrore = r.case.ifEmpty { viste.values.firstOrNull()?.first?.case.orEmpty() }
+                val altre = r.case.ifEmpty { viste.values.firstOrNull()?.first?.case.orEmpty() }
+                // L'elenco può cambiare sotto il dito: il fuoco su Chiudi resta su Chiudi
+                val suChiudi = fuocoErrore > altreCase().size
+                caseErrore = altre
+                fuocoErrore = if (suChiudi) altreCase().size + 1 else minOf(fuocoErrore, altreCase().size)
                 guasta(r.testo)
             }
             Vista.SenzaRete -> {
                 fallite++
                 env.log("vista: senza rete ($fallite)")
-                caseErrore = emptyList()
                 if (vista == null || fallite >= FALLITE_MAX) guasta(SENZA_RETE)
             }
         }

@@ -33,6 +33,8 @@ class HomeIconsTest {
             "hanger" to "SHOPPING_BAG", "washing-machine" to "TWO_ARROWS_CLOCKWISE", "desk" to "PENCIL_SQUARE", "mirror" to "FOUR_CORNER_FRAME",
             "thermometer" to "CLOUD_DOT_FOUR_RAYS", "shield-home-outline" to "PADLOCK_CLOSED", "lock-open-variant" to "PADLOCK_OPEN",
             "account" to "PERSON", "teddy-bear" to "SMILEY_CIRCLE", "music" to "MUSIC_NOTE", "television" to "TRIANGLE_RIGHT_CIRCLE", "cctv" to "VIDEO_CAMERA",
+            // nomi usati da Home Assistant per le aree
+            "bus-stop-covered" to "CIRCLE_8_RAYS_LARGE", "crop-square" to "FOUR_CORNER_FRAME", "vacuum" to "CONTAINER_WITH_LID", "road-variant" to "GLOBE_WESTERN_HEMISPHERE",
         )
         for ((mdi, icona) in attese) assertEquals(mdi, icona, HomeIcons.of(mdi, "?"))
     }

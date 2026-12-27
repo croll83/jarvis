@@ -161,7 +161,7 @@ class HomeMenuFlowTest {
         assertFalse(f.active())
     }
 
-    @Test fun `una conferma della casa arrivata sopra la domanda di chiusura vince`() {
+    @Test fun `conferma della casa arrivata sopra la domanda di chiusura - vale no, chi esce non apre un varco`() {
         b.esitoAzione = { _, _ -> Esito.Conferma("k1", "Avviare Scenario 1?", 30) }
         b.reteMs = 1_000
         f.open("test"); b.avanti(1_500)
@@ -169,10 +169,27 @@ class HomeMenuFlowTest {
         b.pinch(); b.avanti(200)
         sinistra(); sinistra(); fermo()
         assertEquals("casa:conf:chiudi", card().tag)
-        b.avanti(700)
-        assertEquals("casa:conf:k1", card().tag)
-        b.pinch(); b.avanti(100)
-        assertTrue("k1 appena comparsa", b.conferme.isEmpty() && f.active())
+        b.avanti(2_000)
+        assertEquals("casa:conf:chiudi", card().tag)
+        assertEquals(listOf("k1" to false), b.conferme)
+        b.pinch(); fermo()
+        assertFalse(f.active())
+        assertEquals(listOf("k1" to false), b.conferme)
+    }
+
+    @Test fun `posizione cambiata sotto la domanda di chiusura - radice della casa nuova, niente resta aperto`() {
+        apri(); f.onWearerClose(); fermo()
+        b.viste["casa_a"] = CaseFinte.vista(rev = "r7", qui = "casa_b")
+        b.viste["casa_b"] = CaseFinte.vista("casa_b", rev = "r8", qui = "casa_b")
+        b.reteMs = 1_000
+        f.open("test"); b.avanti(300); sinistra(); b.avanti(300)
+        assertTrue(f.confirming())
+        b.avanti(2_000)
+        assertFalse(f.confirming())
+        assertEquals("casa:radice", card().tag)
+        assertEquals("Casa B", card().title)
+        b.avanti(HomeMenuFlow.CHIUSURA_MS)
+        assertEquals("casa:radice", card().tag)
     }
 
     @Test fun `domanda di chiusura con i tasti nativi`() {
@@ -614,6 +631,26 @@ class HomeMenuFlowTest {
         su(); su(); fermo(); b.pinch(); fermo()
         assertEquals(listOf("Riprova", "Casa B"), card().items)
         su(); fermo(); assertEquals("Chiudi", voce())
+    }
+
+    @Test fun `errore - l'elenco delle case cambia e il fuoco non passa da una casa a Chiudi`() {
+        val con = Vista.Errore("ha_offline", "Casa non raggiungibile", CaseFinte.case, "casa_a")
+        b.risposta = { _, _ -> con }
+        apri(); giu(); fermo()
+        assertEquals("Casa B", voce())
+        b.risposta = { _, _ -> Vista.SenzaRete }
+        b.avanti(5_000)
+        assertEquals(HomeMenuFlow.SENZA_RETE, card().meta)
+        assertEquals("Casa B", voce())
+        // All'inverso: su Chiudi, arriva l'elenco
+        val altro = BancoCasa()
+        altro.risposta = { _, _ -> Vista.SenzaRete }
+        altro.flow.open("test"); altro.avanti(5_000)
+        altro.flow.onNav(Direction.UP); altro.avanti(500)
+        altro.risposta = { _, _ -> con }
+        altro.avanti(3_000)
+        assertEquals(listOf("Riprova", "Casa B"), altro.lente!!.items)
+        assertEquals("tasto in fondo", 2, altro.lente!!.focus)
     }
 
     // ── icone ──
