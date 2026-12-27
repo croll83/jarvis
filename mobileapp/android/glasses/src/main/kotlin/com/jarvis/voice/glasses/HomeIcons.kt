@@ -44,7 +44,7 @@ object HomeIcons {
         "COFFEE_CUP" to "coffee coffee-maker kettle tea sofa sofa-single seat",
         "COCKTAIL_GLASS" to "glass-cocktail glass-wine glass-mug bottle-wine beer liquor",
         // sole e luna
-        "CIRCLE_8_RAYS_LARGE" to "weather-sunny weather-sunset white-balance-sunny sun-wireless brightness-5 brightness-6 brightness-7 beach umbrella-beach sunglasses",
+        "CIRCLE_8_RAYS_LARGE" to "weather-sunny weather-sunset white-balance-sunny sun-wireless brightness-5 brightness-6 brightness-7 beach umbrella-beach sunglasses bus-stop-covered",
         "CLOUD_CRESCENT_MOON" to "weather-night moon-full moon-new moon-waning-crescent moon-waxing-crescent sleep power-sleep",
         // casa, stanze, piani
         "HOUSE" to "home warehouse office-building door",
@@ -63,13 +63,13 @@ object HomeIcons {
         "SHOPPING_BAG" to "hanger wardrobe tshirt-crew shoe-sneaker shoe-formal shopping bag-personal bag-suitcase dresser",
         // lavanderia, pulizia
         "TWO_ARROWS_CLOCKWISE" to "washing-machine tumble-dryer robot-vacuum robot-vacuum-variant iron refresh sync autorenew",
-        "CONTAINER_WITH_LID" to "basket trash-can delete recycle archive package treasure-chest cupboard",
+        "CONTAINER_WITH_LID" to "basket vacuum trash-can delete recycle archive package treasure-chest cupboard",
         // ufficio, studio
         "PENCIL_SQUARE" to "desk briefcase chair-rolling pencil notebook clipboard-text",
         "CODE" to "laptop monitor desktop-classic desktop-tower server server-network printer",
         "GRADUATION_CAP" to "bookshelf book book-open school library",
         // specchi, quadri, finestre
-        "FOUR_CORNER_FRAME" to "mirror mirror-rectangle image-frame window-closed window-open window-maximize wall projector-screen",
+        "FOUR_CORNER_FRAME" to "mirror mirror-rectangle crop-square square image-frame window-closed window-open window-maximize wall projector-screen",
         "MOUNTAIN_SQUARE" to "image picture-in-picture-bottom-right panorama",
         "THREE_HORIZONTAL_LINES" to "blinds blinds-horizontal roller-shade window-shutter curtains awning",
         // temperatura, aria
@@ -104,7 +104,7 @@ object HomeIcons {
         "PHONE" to "cellphone tablet",
         "PHONE_HANDSET_ARROW_UP_RIGHT" to "phone deskphone",
         "FOUR_ARCS_UP_FILLED" to "wifi router router-wireless access-point",
-        "GLOBE_WESTERN_HEMISPHERE" to "map-marker earth map",
+        "GLOBE_WESTERN_HEMISPHERE" to "map-marker earth map road",
         "AIRPLANE" to "airplane",
         "EYE" to "eye",
         "I_CIRCLE" to "information",
