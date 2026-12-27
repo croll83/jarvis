@@ -60,6 +60,7 @@ OPERAZIONI: Dict[str, Tuple[str, ...]] = {
 RE_RIGA = re.compile(r"[0-9a-f]{12}")
 RE_ENTITA = re.compile(r"[a-z0-9_]+\.[a-z0-9_]+")
 RE_ATTRIBUTO = re.compile(r"[a-z0-9_]{1,40}")
+RE_ICONA = re.compile(r"[a-z0-9-]{1,40}")      # nome mdi senza "mdi:"; la traduce l'app
 
 NON_DISPONIBILE = "n.d."
 TESTI_PORTA = {"open": "aperta", "closed": "chiusa", "opening": "si apre", "closing": "si chiude"}
@@ -95,15 +96,17 @@ Stati = Dict[str, Dict[str, Any]]
 
 
 class CasaErrore(Exception):
-    """Errore dell'endpoint: il codice decide HTTP e testo (tabella ERRORI)."""
+    """Errore dell'endpoint: il codice decide HTTP e testo (tabella ERRORI). `altro` sono campi
+    in più per il telefono."""
 
-    def __init__(self, errore: str):
+    def __init__(self, errore: str, **altro: Any):
         super().__init__(errore)
         self.errore = errore
         self.status, self.testo = ERRORI[errore]
+        self.altro = altro
 
-    def corpo(self) -> Dict[str, str]:
-        return {"errore": self.errore, "testo": self.testo}
+    def corpo(self) -> Dict[str, Any]:
+        return {"errore": self.errore, "testo": self.testo, **self.altro}
 
 
 # ---- export ------------------------------------------------------------------------------
@@ -118,6 +121,7 @@ class Riga:
     attributo: Optional[str] = None
     unita: str = ""
     decimali: Optional[int] = None
+    icona: str = ""
 
     @property
     def dominio(self) -> str:
@@ -131,6 +135,7 @@ class Pagina:
     pagine: List[str]
     righe: List[str]
     testa: List[str]
+    icona: str = ""
 
 
 @dataclass
@@ -149,6 +154,10 @@ def _testo(v: Any, massimo: int) -> str:
         return ""
     s = " ".join("".join(ch if ch.isprintable() else " " for ch in v).split())
     return s if len(s) <= massimo else s[:massimo - 1].rstrip() + "…"
+
+
+def _icona(v: Any) -> str:
+    return v if isinstance(v, str) and RE_ICONA.fullmatch(v) else ""
 
 
 def _elenco(v: Any) -> List[str]:
@@ -183,6 +192,7 @@ def _leggi_riga(rid: Any, r: Any) -> Tuple[Optional[Riga], str]:
         attributo=a if isinstance(a, str) and RE_ATTRIBUTO.fullmatch(a) else None,
         unita=_testo(r.get("u"), 6),
         decimali=d if isinstance(d, int) and not isinstance(d, bool) and 0 <= d <= 3 else None,
+        icona=_icona(r.get("ic")),
     ), ""
 
 
@@ -216,7 +226,8 @@ def leggi_export(v: Any) -> Export:
         lette[pid] = Pagina(
             titolo=titolo, su=p.get("su") if isinstance(p.get("su"), str) else None,
             pagine=_elenco(p.get("p")), righe=[r for r in _elenco(p.get("r")) if r in buone],
-            testa=[r for r in _elenco(p.get("testa")) if r in buone and buone[r].k == "val"])
+            testa=[r for r in _elenco(p.get("testa")) if r in buone and buone[r].k == "val"],
+            icona=_icona(p.get("ic")))
 
     # una pagina rimasta senza niente (per esempio solo righe di tipi futuri) sparisce, e così
     # quella che conteneva soltanto lei
@@ -301,16 +312,19 @@ def _accese(n: int) -> str:
 
 
 def costruisci_vista(casa: str, export: Export, stati: Stati, online: bool, eta_s: int,
-                     case: List[Dict[str, str]]) -> Dict[str, Any]:
-    """La risposta di GET /api/casa/vista: tutto il menu con gli stati già scritti."""
+                     case: List[Dict[str, str]], qui: Optional[str] = None) -> Dict[str, Any]:
+    """La risposta di GET /api/casa/vista: tutto il menu con gli stati già scritti. `qui` è la
+    casa predefinita, che può non essere quella della vista."""
     righe: Dict[str, Dict[str, Any]] = {}
     for rid in dict.fromkeys(r for p in export.pagine.values() for r in p.righe):
         riga = export.righe[rid]
         out: Dict[str, Any] = {"t": riga.titolo, "k": riga.k}
         if riga.stanza:
             out["z"] = riga.stanza
-        if riga.k == "tog" and riga.dominio == "climate":
-            out["ic"] = "stufa"        # l'app sceglie l'icona: senza, una lampadina
+        # senza icona l'app sceglie dal tipo di riga, e per lei una stufa è come una luce
+        icona = riga.icona or ("fire" if riga.k == "tog" and riga.dominio == "climate" else "")
+        if icona:
+            out["ic"] = icona
         out.update(stato_riga(riga, stati))
         if not online:
             out["ok"] = False
@@ -329,6 +343,8 @@ def costruisci_vista(casa: str, export: Export, stati: Stati, online: bool, eta_
     pagine: Dict[str, Dict[str, Any]] = {}
     for pid, p in export.pagine.items():
         out = {"t": p.titolo}
+        if p.icona:
+            out["ic"] = p.icona
         if p.su:
             out["su"] = p.su
             s = _accese(len(accese(pid, set())))
@@ -346,6 +362,8 @@ def costruisci_vista(casa: str, export: Export, stati: Stati, online: bool, eta_
 
     vista = {"v": 1, "casa": casa, "nome": export.nome, "online": online, "case": case,
              "home": export.home, "pagine": pagine, "righe": righe}
+    if qui:
+        vista["qui"] = qui
     impronta = json.dumps(vista, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     vista["rev"] = hashlib.sha256(impronta.encode()).hexdigest()[:12]
     vista["eta_s"] = eta_s       # fuori dall'impronta: cambia da sola
