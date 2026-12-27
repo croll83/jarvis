@@ -35,8 +35,8 @@ function makeCtx({ cmd, replies = [], local, session, hidden = false, search = '
   const calls = [];
   const docListeners = {};
   const winListeners = {};
-  // le pagine d'azione non hanno i pulsanti ask/live
-  const absent = new Set(['ask', 'live']);
+  // le pagine d'azione non hanno i pulsanti ask/live/casa
+  const absent = new Set(['ask', 'live', 'casa']);
   const document = {
     hidden, body: { getAttribute: (n) => (n === 'data-cmd' ? cmd : null) }, activeElement: null,
     getElementById: (id) => (absent.has(id) ? null : (els[id] ||= el())),
@@ -46,6 +46,7 @@ function makeCtx({ cmd, replies = [], local, session, hidden = false, search = '
   const fetch = async (path, opt) => {
     calls.push({ path, body: opt.body, nonce: opt.headers['X-JR-Nonce'] });
     const r = replies.shift() || { status: 200, body: { ok: true, result: 'status', state: {} } };
+    if (r.after) ctx.__shift += r.after;  // tempo passato con la pagina ferma
     if (r.throw) throw new TypeError('Failed to fetch');
     return { status: r.status, headers: { get: () => null }, json: async () => r.body };
   };
@@ -53,7 +54,9 @@ function makeCtx({ cmd, replies = [], local, session, hidden = false, search = '
   // (polling, uscita) restano in `timers` e partono solo se il test li chiama
   const timers = new Map();
   let tid = 0;
+  const waits = [];
   const setTimeout = (fn, ms) => {
+    waits.push(ms);
     if (ms <= 1000) return globalThis.setTimeout(fn, 5);
     timers.set(++tid, { fn, ms });
     return tid;
@@ -83,7 +86,7 @@ function makeCtx({ cmd, replies = [], local, session, hidden = false, search = '
   ctx.__shift = 0;
   vm.runInContext('{ const n = Date.now; Date.now = () => n() + globalThis.__shift; }', ctx);
   vm.runInContext(src, ctx, { filename: 'app.js' });
-  return { ctx, calls, els, docListeners, winListeners, fire, has, win };
+  return { ctx, calls, els, docListeners, winListeners, fire, has, win, waits };
 }
 
 const dev = JSON.stringify({ device_id: 'A'.repeat(22), key: 'B'.repeat(43) });
@@ -381,5 +384,61 @@ const local = memStore({ 'jr.dev': dev });
   const a5 = makeCtx({ cmd: 'ask', replies: [statusOf('idle')], local: chiedi });
   await settle();
   if (a5.calls.length !== 0) fail(`invio senza esito: ${a5.calls.length} richieste invece di 0`);
+}
+
+// 19) Web App Casa: comando `casa` all'apertura, attesa più lunga (il servizio risponde a menu
+//     sulla lente), uscita come le altre; riaperta manda sempre, anche con una live in corso
+{
+  const st = memStore({ 'jr.dev': dev });
+  const open = () => started({ phone: 'registered', remote_on: true, mode: 'live' });
+  const c1 = makeCtx({ cmd: 'casa', replies: [open()], local: st });
+  await settle();
+  if (sent(c1.calls).length !== 1 || sent(c1.calls)[0].cmd !== 'casa') fail('casa: comando non inviato');
+  if (!/^[A-Za-z0-9_-]{22}$/.test(sent(c1.calls)[0].once || '')) fail('casa: senza once');
+  if (c1.els.status.textContent !== 'Casa aperta') fail(`casa: "${c1.els.status.textContent}"`);
+  if (!c1.waits.includes(15000)) fail('casa: attesa della risposta non allungata');
+  c1.fire(1500);
+  if (c1.win.closed !== 1 || !dark(c1)) fail('casa: non esce');
+  const c2 = makeCtx({ cmd: 'casa', replies: [open()], local: st });
+  await settle();
+  if (sent(c2.calls).length !== 1) fail('casa riaperta: comando bloccato');
+  if (sent(c2.calls)[0].once === sent(c1.calls)[0].once) fail('casa riaperta: once riusato');
+}
+
+// 20) motivi del menu Casa; app o servizio più vecchi: una frase chiara, non "Errore"
+{
+  const say = async (reply) => {
+    const t = makeCtx({ cmd: 'casa', replies: [reply], local: memStore({ 'jr.dev': dev }) });
+    await settle();
+    if (t.has(1500)) fail('casa negata: uscita programmata');
+    if (t.els.retry.hidden) fail('casa negata: Riprova nascosto');
+    return t.els.status.textContent;
+  };
+  const no = (reason) => ({ status: 200, body: { ok: false, reason, state: {} } });
+  const want = [
+    [no('home_off'), 'Casa sugli occhiali è spenta nelle impostazioni di Jarvis'],
+    [no('lens_failed'), 'La lente non si è aperta: forse è occupata, riprova'],
+    [no('glasses_disconnected'), 'Occhiali non collegati al telefono'],
+    [no('tap_needed'), 'Premi Casa nella notifica sul telefono'],
+    [no('unknown_cmd'), 'Aggiorna Jarvis sul telefono'],
+    [{ status: 400, body: { err: 'bad_request' } }, 'Comando non ancora attivo sul servizio'],
+  ];
+  for (const [reply, txt] of want) {
+    const got = await say(reply);
+    if (got !== txt) fail(`casa negata: "${got}" invece di "${txt}"`);
+  }
+}
+
+// 21) richiesta persa mentre la pagina era ferma sotto la lente: dopo RETRY_MS non si ripete,
+//     riaprirebbe il menu appena chiuso. Prima di RETRY_MS si ripete con lo stesso once
+{
+  const late = makeCtx({ cmd: 'casa', replies: [{ throw: true, after: 180_000 }], local: memStore({ 'jr.dev': dev }) });
+  await settle();
+  if (sent(late.calls).length !== 1) fail('ferma sotto la lente: comando ripetuto');
+  if (late.els.status.textContent !== 'Rete non disponibile') fail(`ferma sotto la lente: "${late.els.status.textContent}"`);
+  const soon = makeCtx({ cmd: 'casa', replies: [{ throw: true, after: 15_000 }, started()], local: memStore({ 'jr.dev': dev }) });
+  await settle();
+  const c = sent(soon.calls);
+  if (c.length !== 2 || c[0].once !== c[1].once) fail('scadenza della pagina: nuovo tentativo sbagliato');
 }
 console.log('ok');
