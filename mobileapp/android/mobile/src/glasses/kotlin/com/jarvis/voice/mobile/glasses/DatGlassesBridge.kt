@@ -54,6 +54,7 @@ import com.jarvis.voice.mobile.glasses.nav.NavGuidance
 import com.jarvis.voice.mobile.glasses.nav.NavMetrics
 import com.jarvis.voice.mobile.glasses.nav.ui.NavUi
 import com.jarvis.voice.mobile.glasses.remote.RemoteControl
+import com.jarvis.voice.mobile.glasses.remote.RemoteIntents
 import com.jarvis.voice.mobile.service.JarvisForegroundService
 import com.jarvis.voice.mobile.ui.AppNavigator
 import com.jarvis.voice.mobile.ui.JarvisColors
@@ -229,6 +230,9 @@ object DatGlassesBridge : GlassesBridge {
         runCatching { JarvisForegroundService.start(context) }
             .onFailure { Log.w(TAG, "servizio non avviato per la navigazione: ${it.javaClass.simpleName}") }
     }
+
+    /** Telecomando "Casa": solo la lente. */
+    override fun startsWithoutMic(intent: Intent): Boolean = RemoteIntents.withoutMic(intent)
 
     override fun onLensShow(service: LifecycleService, intent: Intent) = RemoteControl.onLensShowIntent(service, intent)
 

@@ -23,6 +23,12 @@ class RemoteDispatcherTest {
             lastFromWebApp = fromWebApp
             return startOk
         }
+        /** Esito del menu Casa: null = sulla lente. */
+        var homeResult: String? = null
+        override fun openHome(waitMs: Long): String? {
+            calls += "home:$waitMs"
+            return homeResult
+        }
         override fun stop() { calls += "stop" }
     }
 
@@ -188,6 +194,65 @@ class RemoteDispatcherTest {
         assertTrue(target.calls.isEmpty())
         assertTrue(acks.isEmpty())
         assertTrue(micDenied.isEmpty())
+    }
+
+    // ── casa: il menu sulla lente, senza microfono ──────────────────────────
+
+    @Test fun `casa apre il menu e risponde quando e sulla lente`() {
+        queueIo = true
+        d.dispatch(cmd(RemoteCmd.CASA), meta)
+        // L'attesa della lente non sta sul thread principale, e l'ack non parte prima
+        assertTrue(target.calls.isEmpty() && acks.isEmpty())
+        drainIo()
+        assertEquals(listOf("home:10000"), target.calls)
+        assertEquals(RemoteAck.ok("id1", RemoteAck.RESULT_STARTED, meta), acks.single())
+    }
+
+    @Test fun `casa senza microfono e durante una live, mai un turno e mai occupato`() {
+        target.armed = false
+        target.isBusy = true
+        assertEquals(true, send(RemoteCmd.CASA)!!.ok)
+        assertEquals(listOf("home:10000"), target.calls)
+        assertTrue(micDenied.isEmpty())
+    }
+
+    @Test fun `casa riporta il motivo della lente`() {
+        for (r in listOf(RemoteReason.HOME_OFF, RemoteReason.LENS_FAILED, RemoteReason.GLASSES_DISCONNECTED)) {
+            target.homeResult = r
+            assertFail(r, send(RemoteCmd.CASA))
+        }
+        assertTrue(target.calls.none { it.startsWith("start") || it == "stop" })
+    }
+
+    @Test fun `casa rifiutata senza toccare la lente`() {
+        assertFail(RemoteReason.EXPIRED, send(RemoteCmd.CASA, exp = now))
+        target.glassesState = RemoteState.GLASSES_DISCONNECTED
+        assertFail(RemoteReason.GLASSES_DISCONNECTED, send(RemoteCmd.CASA))
+        target.on = false
+        assertFail(RemoteReason.DISABLED, send(RemoteCmd.CASA))
+        assertTrue(target.calls.isEmpty())
+        // Service appena nato: lo stato degli occhiali non si sa ancora, decide l'attesa
+        target.on = true
+        assertEquals(true, send(RemoteCmd.CASA, checkGlasses = false)!!.ok)
+    }
+
+    @Test fun `casa in ritardo aspetta solo il tempo che resta`() {
+        send(RemoteCmd.CASA, exp = now + 1_000)
+        assertEquals(listOf("home:7000"), target.calls)
+    }
+
+    @Test fun `casa, un ack perso o keep false non chiudono il menu ne la live sotto`() {
+        send(RemoteCmd.LIVE)
+        keep = null
+        send(RemoteCmd.CASA)
+        keep = false
+        send(RemoteCmd.CASA)
+        assertEquals(listOf("start:live", "home:10000", "home:10000"), target.calls)
+    }
+
+    @Test fun `casa dalla notifica parte anche scaduta e senza ack`() {
+        assertEquals(null, send(RemoteCmd.CASA, exp = now - 30_000, tapped = true))
+        assertEquals(listOf("home:10000"), target.calls)
     }
 
     // ── fase 4: comandi dell'orologio ───────────────────────────────────────

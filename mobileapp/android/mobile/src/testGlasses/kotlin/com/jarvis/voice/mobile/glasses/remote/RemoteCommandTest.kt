@@ -14,6 +14,7 @@ class RemoteCommandTest {
         assertEquals(RemoteCmd.ASK, RemoteCmd.of("ask"))
         assertEquals(RemoteCmd.LIVE, RemoteCmd.of("live"))
         assertEquals(RemoteCmd.STOP, RemoteCmd.of("stop"))
+        assertEquals(RemoteCmd.CASA, RemoteCmd.of("casa"))
         assertNull(RemoteCmd.of("status"))
         assertNull(RemoteCmd.of("ASK"))
         assertNull(RemoteCmd.of(null))

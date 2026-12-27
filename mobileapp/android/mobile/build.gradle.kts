@@ -39,8 +39,8 @@ android {
         applicationId = "com.jarvis.voice"
         minSdk = 28
         targetSdk = 35
-        versionCode = 24
-        versionName = "0.10.1"
+        versionCode = 25
+        versionName = "0.10.2"
     }
 
     // Due build dalla stessa base di codice:

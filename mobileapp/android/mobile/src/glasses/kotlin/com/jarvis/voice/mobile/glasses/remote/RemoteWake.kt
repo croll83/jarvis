@@ -4,8 +4,8 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 /**
- * Come un comando `ask` o `live` arrivato da FCM raggiunge il microfono (TELECOMANDO.md, 11.2 e
- * 11.5). Da Android 14 un foreground service `microphone` non si crea da background, nemmeno con
+ * Come un comando arrivato da FCM raggiunge il foreground service, che per `ask` e `live` deve
+ * avere il microfono (TELECOMANDO.md, 11.2 e 11.5). Da Android 14 un foreground service `microphone` non si crea da background, nemmeno con
  * un messaggio FCM ad alta priorità; si crea da un'activity visibile o dal tocco di una notifica.
  *
  *  - [Path.WARM]: il foreground service c'è già con il microfono (finestra calda, app aperta):
@@ -14,64 +14,85 @@ import java.util.concurrent.TimeUnit
  *    è permesso: [WakeActivity] (sopra la schermata di blocco, schermo acceso) avvia il service,
  *    che ha il microfono perché l'app è visibile. Se il service non riceve il comando entro
  *    [WAKE_TIMEOUT_MS] (activity bloccata da One UI) si passa alla notifica;
- *  - [Path.TAP]: notifica "tocca per parlare": il service avviato dal tocco ha il microfono.
+ *  - [Path.TAP]: notifica "tocca per parlare": il service avviato dal tocco ha il microfono;
+ *  - [Path.DIRECT]: solo `casa`, che il microfono non lo usa. Il service (tipo connectedDevice)
+ *    parte direttamente da FCM, come per i contenuti della lente: niente schermo acceso. Se
+ *    Android lo rifiuta (messaggio declassato a priorità normale) si passa a WAKE o a TAP.
  *
  * [handle] è bloccante (attende il service fino a [WAKE_TIMEOUT_MS]): si chiama dal thread di
  * `onMessageReceived`, che ha qualche secondo a disposizione e tiene vivo il processo.
  */
 class RemoteWake(private val env: Env, private val claims: Claims = Claims()) {
 
-    enum class Path { WARM, WAKE, TAP }
+    enum class Path { WARM, DIRECT, WAKE, TAP }
 
     enum class Outcome {
         /** Al service già acceso. */
         WARM,
-        /** Il service avviato da [WakeActivity] ha preso il comando. */
+        /** Il service avviato da FCM o da [WakeActivity] ha preso il comando. */
         WOKEN,
-        /** [WakeActivity] non partita o service in ritardo: notifica di ripiego. */
+        /** Avvio non riuscito o service in ritardo: notifica di ripiego. */
         FELL_BACK,
         /** Niente "Mostra sopra altre app": notifica di ripiego. */
         TAP,
     }
 
     interface Env {
-        /** Foreground service acceso con il microfono. */
-        fun serviceReady(): Boolean
+        /** Foreground service acceso, e con il microfono se [cmd] lo usa. */
+        fun serviceReady(cmd: RemoteCmd): Boolean
         /** "Mostra sopra altre app" (Settings.canDrawOverlays). */
         fun canDrawOverlays(): Boolean
         /** Il comando al service già acceso. */
         fun dispatchWarm(cmd: RemotePush.Cmd)
+        /** Avvia il service da background, senza microfono; false = Android l'ha rifiutato subito. */
+        fun startService(cmd: RemotePush.Cmd): Boolean
         /** Avvia [WakeActivity]; false = Android l'ha rifiutata subito. */
         fun startWakeActivity(cmd: RemotePush.Cmd): Boolean
         /** Notifica "tocca per parlare" e ack `tap_needed`. */
         fun fallback(cmd: RemotePush.Cmd)
     }
 
-    fun choose(): Path = when {
-        env.serviceReady() -> Path.WARM
+    fun choose(cmd: RemoteCmd): Path = when {
+        env.serviceReady(cmd) -> Path.WARM
+        cmd == RemoteCmd.CASA -> Path.DIRECT
         env.canDrawOverlays() -> Path.WAKE
         else -> Path.TAP
     }
 
-    fun handle(cmd: RemotePush.Cmd, timeoutMs: Long = WAKE_TIMEOUT_MS): Outcome = when (choose()) {
+    fun handle(cmd: RemotePush.Cmd, timeoutMs: Long = WAKE_TIMEOUT_MS): Outcome = when (choose(cmd.cmd)) {
         Path.WARM -> {
             env.dispatchWarm(cmd)
             Outcome.WARM
         }
-        Path.WAKE -> {
+        Path.DIRECT -> {
             claims.expect(cmd.id)
-            if (env.startWakeActivity(cmd) && claims.await(cmd.id, timeoutMs)) {
-                Outcome.WOKEN
+            if (env.startService(cmd)) {
+                claimed(cmd, claims.await(cmd.id, timeoutMs))
             } else {
                 claims.abandon(cmd.id)
-                env.fallback(cmd)
-                Outcome.FELL_BACK
+                if (env.canDrawOverlays()) viaActivity(cmd, timeoutMs) else viaTap(cmd)
             }
         }
-        Path.TAP -> {
-            env.fallback(cmd)
-            Outcome.TAP
-        }
+        Path.WAKE -> viaActivity(cmd, timeoutMs)
+        Path.TAP -> viaTap(cmd)
+    }
+
+    private fun viaActivity(cmd: RemotePush.Cmd, timeoutMs: Long): Outcome {
+        claims.expect(cmd.id)
+        return claimed(cmd, env.startWakeActivity(cmd) && claims.await(cmd.id, timeoutMs))
+    }
+
+    private fun viaTap(cmd: RemotePush.Cmd): Outcome {
+        env.fallback(cmd)
+        return Outcome.TAP
+    }
+
+    /** [ok] = il service ha preso il comando; altrimenti da qui in poi vale solo la notifica. */
+    private fun claimed(cmd: RemotePush.Cmd, ok: Boolean): Outcome {
+        if (ok) return Outcome.WOKEN
+        claims.abandon(cmd.id)
+        env.fallback(cmd)
+        return Outcome.FELL_BACK
     }
 
     /** Il service ha ricevuto il comando da [WakeActivity]: vedi [Claims.claim]. */
@@ -97,6 +118,8 @@ class RemoteWake(private val env: Env, private val claims: Claims = Claims()) {
 
         @Synchronized
         fun expect(id: String) {
+            // Seconda strada dopo un avvio rifiutato: il comando è di nuovo atteso
+            abandoned.remove(id)
             waiting[id] = CountDownLatch(1)
         }
 
@@ -132,7 +155,7 @@ class RemoteWake(private val env: Env, private val claims: Claims = Claims()) {
     }
 
     companion object {
-        /** Dall'avvio di [WakeActivity] al comando nel service; oltre, notifica di ripiego. */
+        /** Dall'avvio (service o [WakeActivity]) al comando nel service; oltre, notifica di ripiego. */
         const val WAKE_TIMEOUT_MS = 2_500L
     }
 }

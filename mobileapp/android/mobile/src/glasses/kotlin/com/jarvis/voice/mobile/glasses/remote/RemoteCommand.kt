@@ -15,6 +15,8 @@ import java.security.MessageDigest
 enum class RemoteCmd(val wire: String) {
     ASK("ask"),
     LIVE("live"),
+    /** Apre il menu Casa: niente microfono e mai "occupato". */
+    CASA("casa"),
     STOP("stop");
 
     companion object {
@@ -37,7 +39,11 @@ object RemoteReason {
     const val TAP_NEEDED = "tap_needed"
     /** Servirebbe la notifica "tocca per parlare", ma le notifiche di Jarvis sono spente. */
     const val NOTIFICATIONS_OFF = "notifications_off"
-    /** Comando fuori dalla lista: per il servizio diventa `phone_error`. */
+    /** `casa` con "Casa sugli occhiali" spenta nelle impostazioni. */
+    const val HOME_OFF = "home_off"
+    /** `casa`: occhiali collegati, ma il menu non è arrivato sulla lente. */
+    const val LENS_FAILED = "lens_failed"
+    /** Comando fuori dalla lista: app più vecchia del servizio. */
     const val UNKNOWN_CMD = "unknown_cmd"
 }
 
