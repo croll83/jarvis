@@ -738,7 +738,10 @@ class VistaHttp(ConHA):
         api._export["casa_a"].letto -= 61
         self.assertEqual((await self.vista()).json()["nome"], "Casa A")
         await api._export["casa_a"].task
-        self.assertEqual((await self.vista()).json()["nome"], "Casa Nuova")
+        v = (await self.vista()).json()
+        self.assertEqual(v["nome"], "Casa Nuova")
+        # l'elenco delle case usa lo stesso nome; quella mai letta ha il nome della location
+        self.assertEqual([c["nome"] for c in v["case"]], ["Casa Nuova", "Casa B"])
 
     async def test_ha_che_non_risponde(self):
         await self.vista()
