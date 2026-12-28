@@ -28,6 +28,31 @@ SIMILARITY_THRESHOLD = config.VOICE_SIMILARITY_THRESHOLD
 MIN_ENROLLMENT_SAMPLES = config.VOICE_MIN_ENROLLMENT_SAMPLES
 
 
+# Pesi inclusi nel pacchetto Resemblyzer 0.1.3, salvati nel formato torch precedente alla 1.6.
+_PRETRAINED_SHA256 = "39373b86598fa3da9fcddee6142382efe09777e8d37dc9c0561f41f0070f134e"
+
+
+def _encoder_weights() -> Path:
+    """I pesi di Resemblyzer riscritti nel formato torch attuale.
+
+    torch 2.16 non legge piu' il formato vecchio con weights_only=True (il default che
+    Resemblyzer usa): l'encoder non si caricava e ogni voce risultava sconosciuta.
+    weights_only=False esegue pickle, quindi solo sul file noto (sha256 verificato).
+    """
+    import hashlib
+    import tempfile
+    import resemblyzer
+    import torch
+
+    src = Path(resemblyzer.__file__).resolve().parent / "pretrained.pt"
+    if hashlib.sha256(src.read_bytes()).hexdigest() != _PRETRAINED_SHA256:
+        return src  # versione diversa: la carica Resemblyzer con le regole di torch
+    checkpoint = torch.load(src, map_location="cpu", weights_only=False)
+    dst = Path(tempfile.mkdtemp(prefix="voice_encoder_")) / "pretrained.pt"
+    torch.save({"model_state": checkpoint["model_state"]}, dst)
+    return dst
+
+
 @dataclass
 class SpeakerMatch:
     """Risultato del riconoscimento speaker."""
@@ -54,7 +79,7 @@ class VoiceRecognizer:
         try:
             import time as _t
             from resemblyzer import VoiceEncoder
-            self.encoder = VoiceEncoder()
+            self.encoder = VoiceEncoder(weights_fpath=_encoder_weights())
             # Warm-up: il primo embed_utterance è ~2.5s (PyTorch JIT/alloc),
             # i successivi sono ~100-200ms. Facciamolo ora al boot.
             t0 = _t.monotonic()
@@ -66,7 +91,7 @@ class VoiceRecognizer:
             logger.warning("Resemblyzer not installed. Voice recognition disabled.")
             self.encoder = None
         except Exception as e:
-            logger.error(f"Failed to load voice encoder: {e}")
+            logger.error(f"Failed to load voice encoder, every speaker will be unknown: {e}")
             self.encoder = None
     
     def _load_all_embeddings(self):
