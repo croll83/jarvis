@@ -58,13 +58,28 @@ CASA = [
     ("input_text.pin", "PIN antifurto", "", "", None, 0, "1234", {}),
     ("person.x", "Tizio", "", "", None, 0, "home", {}),
     ("device_tracker.x", "Telefono di Tizio", "", "", None, 0, "home", {}),
+    ("sensor.tel_geocoded_location", "Telefono Geocoded location", "", "", None, 0, "Via Finta 1", {}),
+    ("sensor.tel_batt", "Telefono Battery level", "", "", None, 0, "77", {"device_class": "battery"}),
+    ("sensor.rete", "Soundbar SSID", "Giorno", "Zona Giorno", "Salotto", 1, "RETE", {}),
+    ("sensor.rientro", "Giorni al rientro", "", "", None, 0, "5", {"unit_of_measurement": "g"}),
+    ("switch.cam_s", "VILLA - Salotto Sospensione", "Giorno", "Zona Giorno", "Salotto", 1, "on", {}),
+    ("sensor.cam_p", "VILLA - Salotto Stato PIR", "Giorno", "Zona Giorno", "Salotto", 1, "0", {}),
+    ("binary_sensor.forno", "Microonde Porta", "Giorno", "Zona Giorno", "Cucina", 1, "on", {"device_class": "door"}),
+    ("sensor.lav", "Lavatrice Stato attuale", "Terra", "Depandance", "Lavanderia", 1, "spinning",
+     {"device_class": "enum"}),
+    ("sensor.lav_t", "Lavatrice Tempo rimanente", "Terra", "Depandance", "Lavanderia", 1,
+     "2020-07-01T21:40:00+00:00", {"device_class": "timestamp"}),
+    ("sensor.maxa", "MAXA Temperatura esterna", "Impianti", "Impianti", "Impianti", 1, "1", _T),
+    ("vacuum.v", "Filippo", "Giorno", "Zona Giorno", "Salotto", 1, "cleaning", {}),
+    ("sensor.z4", "Studio temperature", "Notte", "Notte", "Studio", 1, "25.3", _T),
+    ("sensor.z4s", "Sonda Studio Temperatura", "Notte", "Notte", "Studio", 1, "22.5", _T),
     ("camera.c", "Cam Salotto", "Giorno", "Zona Giorno", "Salotto", 1, "idle", {"access_token": "segreto"}),
 ]
 STATI = {e[0]: {"state": e[6], "attributes": {"friendly_name": e[1], **e[7]}} for e in CASA}
 MAPPA = [{"entity_id": e[0], "entity_name": e[1], "zone": e[2], "area": e[3], "room": e[4], "visible": e[5]}
          for e in CASA if e[4] is not None]
 RISERVATE = ("Porta Box", "Centrale", "Portoncino", "Blindata", "Movimento", "Antifurto", "Livello assenza",
-             "Modalità casa")
+             "Modalità casa", "rientro", "Sospensione", "PIR", "Battery", "Microonde Porta")
 
 
 def leggi(riconosciuto=True, **k):
@@ -93,7 +108,46 @@ class LeggiTest(unittest.TestCase):
             self.assertEqual(leggi(cosa="tapparelle", stanza=detto).get("righe"), ["Tapparella Salotto: aperta al 40%"],
                              detto)
         self.assertEqual(leggi(cosa="prese", stanza="dependance")["righe"], ["Presa Lavatrice (Lavanderia): acceso"])
+        for detto in ("la camera", "in camera", "nella camera"):
+            self.assertEqual(leggi(cosa="temperatura", stanza=detto)["dove"], "Camera", detto)
         self.assertEqual(righe(cosa="temperatura", stanza="bagno"), ["Bagno Camera temperature: 23 °C"])
+
+    def test_il_piano_vince_sull_area_con_lo_stesso_nome(self):
+        r = " ".join(righe(cosa="temperatura", stanza="notte"))      # l'area "Notte" ha solo scale e studio
+        self.assertIn("Camera temperature", r)
+
+    def test_la_sonda_vince_sul_termostato(self):
+        self.assertEqual(righe(cosa="temperatura", stanza="studio"), ["Sonda Studio Temperatura: 22,5 °C"])
+
+    def test_nomi_di_tutti_i_giorni(self):
+        self.assertEqual(righe(cosa="temperatura", nome="pompa di calore"), ["MAXA Temperatura esterna: 1 °C"])
+        self.assertEqual(righe(cosa="tutto", nome="robot"), ["Filippo (Salotto): sta pulendo"])
+        self.assertEqual(righe(cosa="consumi", nome="totale")[0], "Casa Potenza Istantanea: 300 W")
+        self.assertEqual(righe(cosa="clima", nome="riscaldamento"), righe(cosa="clima"))
+
+    def test_la_porta_non_e_quella_del_microonde(self):
+        for nome in ("porta", "la porta d'ingresso"):
+            r = righe(cosa="sicurezza", nome=nome)
+            self.assertIn("Sensore Blindata (Salotto): aperto", r)
+            self.assertNotIn("Microonde", " ".join(r))
+
+    def test_programmi_e_orari_in_italiano(self):
+        r = righe(cosa="tutto", nome="lavatrice")
+        self.assertIn("Lavatrice Stato attuale (Lavanderia): in centrifuga", r)
+        self.assertIn("Lavatrice Tempo rimanente (Lavanderia): il 1/7/2020 alle 23:40", r)   # ora di Roma
+
+    def test_un_altro_tipo_si_dice(self):
+        out = leggi(cosa="consumi", nome="cisterna")
+        self.assertEqual(out["righe"], ["Cisterna Acqua disponibile: 678 L"])
+        self.assertIn("consumi", out["nota"])
+
+    def test_altra_casa(self):
+        case = [SimpleNamespace(id="casa1", name="CASA Mare", city="Napoli", keywords=["mare"]),
+                SimpleNamespace(id="monti20", name="Monti20", city="Milano", keywords=[])]
+        for testo in ("salotto a Milano", "fuori ai Monti", "monti"):
+            self.assertEqual(cs.altra_casa(testo, "casa1", case).id, "monti20", testo)
+        for testo in ("salotto", "", "salotto a Napoli", "casa", "montingegnoli"):
+            self.assertIsNone(cs.altra_casa(testo, "casa1", case), testo)
 
     def test_clima_con_obiettivo_dal_setpoint(self):
         self.assertEqual(righe(cosa="clima", stanza="camera"),
@@ -120,7 +174,9 @@ class LeggiTest(unittest.TestCase):
 
     def test_quando_non_trova(self):
         self.assertEqual(leggi(cosa="tutto")["motivo"], "generico")
-        self.assertEqual(leggi(cosa="temperatura", stanza="mansarda")["motivo"], "vuoto")
+        self.assertEqual(leggi(cosa="temperatura", stanza="mansarda")["motivo"], "stanza")
+        # la stanza c'è, la lettura no: si dice, senza ripiegare su un'altra stanza o un contatore
+        self.assertEqual(leggi(cosa="temperatura", stanza="lavanderia")["motivo"], "vuoto")
         self.assertEqual(leggi(cosa="luci", stanza="mansarda", nome="divano")["motivo"], "stanza")
         self.assertEqual(cs.leggi({}, [], cosa="luci")["motivo"], "vuoto")
 
@@ -148,11 +204,19 @@ class ChiPuoLeggereTest(unittest.TestCase):
         self.assertEqual(leggi(False, cosa="sicurezza")["motivo"], "riservato")
         prove = [{"cosa": c, "stanza": s, "nome": n} for c in cs.COSE for s in ("", "salotto", "box", "casa", "impianti")
                  for n in ("", "antifurto", "centrale", "portoncino", "blindata", "movimento", "porta box",
-                           "assenza", "modalità", "sala", "sensore")]
+                           "assenza", "modalità", "sala", "sensore", "rientro", "sospensione", "pir", "villa",
+                           "telefono", "porta", "microonde")]
         for k in prove:
             testo = " ".join(righe(False, **k))
             for vietata in RISERVATE:
                 self.assertNotIn(vietata, testo, k)
+
+    def test_a_uno_sconosciuto_si_dice_che_e_riservato(self):
+        # "vuoto" manderebbe Gemini a chiederlo a Hermes
+        for nome in ("antifurto", "allarme", "serratura", "cancello", "telecamere", "porta", "porta del box"):
+            self.assertEqual(leggi(False, cosa="tutto", nome=nome)["motivo"], "riservato", nome)
+        self.assertEqual(righe(False, cosa="tutto", nome="cisterna"), [])      # nel test non ha classe
+        self.assertTrue(righe(False, cosa="luci", stanza="camera"))
 
     def test_una_persona_riconosciuta_si(self):
         r = " | ".join(righe(cosa="sicurezza"))
@@ -162,9 +226,10 @@ class ChiPuoLeggereTest(unittest.TestCase):
 
     def test_nessuno_legge_pin_posizione_o_telecamere(self):
         for k in ({"nome": "pin antifurto"}, {"nome": "Tizio"}, {"nome": "telefono di tizio"}, {"nome": "cam salotto"},
+                  {"nome": "location"}, {"nome": "telefono"}, {"nome": "ssid"},
                   {"stanza": "salotto"}):
             testo = str(leggi(**k))
-            for vietato in ("1234", "home", "segreto", "Telefono", "Cam Salotto"):
+            for vietato in ("1234", "'home'", ": home", "segreto", "Via Finta", "RETE", "Cam Salotto"):
                 self.assertNotIn(vietato, testo, k)
 
 
@@ -218,6 +283,16 @@ class EndpointTest(unittest.TestCase):
         self.assertEqual(self.chiama(speaker="Nessuno", cosa="luci")[0]["motivo"], "utente")
         self.assertEqual(self.chiama(call_id="altro", cosa="luci")[0]["motivo"], "sessione")
         self.assertIn("righe", self.chiama(speaker="Marco", cosa="luci")[0])
+
+    def test_l_altra_casa_non_si_legge_con_i_dati_di_questa(self):
+        m, prima = self.main, self.main.get_all_locations
+        m.get_all_locations = lambda *a: [SimpleNamespace(id="casa_b", name="B", city="Napoli", keywords=[]),
+                                          SimpleNamespace(id="casa_a", name="A", city="Milano", keywords=[])]
+        try:
+            out, lette = self.chiama(sessione=self.sessione("Marco"), call_id="L1", cosa="luci", stanza="camera a Milano")
+        finally:
+            m.get_all_locations = prima
+        self.assertEqual((out["motivo"], lette), ("altra_casa", []))
 
     def test_home_assistant_spento_o_lento(self):
         for stati in ({}, "lento"):

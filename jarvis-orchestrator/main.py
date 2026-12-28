@@ -3512,16 +3512,20 @@ async def tool_casa_stato(req: CasaStatoRequest, _: None = Depends(verify_ai_age
             return {"errore": "utente sconosciuto", "motivo": "utente"}
         user_loc = get_user_location(speaker_ctx["speaker_id"])
         location = user_loc.location_id if user_loc else get_default_location_id()
+    case = get_all_locations()
+    altra = casa_stato.altra_casa(f"{req.stanza} {req.nome}", location, case)
     try:
-        stati = await asyncio.wait_for(multi_ha.get_states_bulk(location), CASA_STATO_TIMEOUT_S)
+        stati = {} if altra else await asyncio.wait_for(multi_ha.get_states_bulk(location), CASA_STATO_TIMEOUT_S)
     except asyncio.TimeoutError:
         stati = {}
-    if stati:
+    if altra:
+        out = {"errore": f"qui si legge solo questa casa, non {altra.name}", "motivo": "altra_casa"}
+    elif stati:
         out = casa_stato.leggi(stati, casa_stato.leggi_mappa(location), cosa=req.cosa, stanza=req.stanza,
                                nome=req.nome, riconosciuto=bool(speaker_ctx.get("speaker_identified")))
     else:
         out = {"errore": "Home Assistant non risponde", "motivo": "offline"}
-    nome_casa = next((loc.name for loc in get_all_locations() if loc.id == location), location)
+    nome_casa = next((loc.name for loc in case if loc.id == location), location)
     logger.info(f"casa_stato {speaker_ctx.get('speaker_name')} [{location}] {req.cosa[:20]!r}"
                 f" stanza={req.stanza[:40]!r} nome={req.nome[:40]!r} -> righe={len(out.get('righe', []))}"
                 f" {out.get('motivo') or 'ok'} {int((time.time() - t0) * 1000)}ms")
