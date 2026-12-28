@@ -45,7 +45,10 @@ _NOME_SICUREZZA = re.compile(
     r"|\bezviz\b|\bblink\b|\bnvr\b|\bksenia\b|bt 4200|volumetric|\bir\b|codice|stato pir|sospensione"
     r"|registrazione video|crittografia|canali supportati|infraross|luce di stato")
 # Le porte di casa, per "la porta è chiusa?": alcune si chiamano solo "blindata" o "vetrata"
-_PORTE = re.compile(r"\b(port[ae]|porton[ei]|portoncin[oi]|blindat[ae]|vetrat[ae]|ingress[oi])\b")
+_PORTE = re.compile(r"\b(port[ae]|porton[ei]|portoncin[oi]|blindat[ae]|vetrat[ae]|finestr[ae]|infiss[oi]|ingress[oi])\b")
+_ANTIFURTO = re.compile(r"\b(antifurt[oi]|allarm[ei])\b")
+# Le stesse cose come le chiede una persona, per dire "riservato" e non "non trovo"
+_RISERVATE_DETTE = re.compile(r"\b(port[ae]|finestr[ae]|infiss[oi]|vetrat[ae]|sensori|zone aperte|qualcuno)\b")
 # Le sole classi dei sensori che può leggere una voce non riconosciuta
 _CLASSI_PER_TUTTI = frozenset({"temperature", "humidity", "power", "energy", "volume_storage", "water"})
 _ELETTRODOMESTICI = re.compile(
@@ -96,12 +99,19 @@ _NOMI = (
 )
 _CLIMA_GENERICO = re.compile(r"^(il |i |l )?(riscaldamento|raffrescamento|clima|climatizzazione|aria condizionata"
                              r"|termosifoni|termostat[oi]|condizionator[ei])( di casa)?$")
-# Parole che dicono la grandezza o il totale, non l'apparecchio
-_GENERICHE = frozenset("temperatura temperature umidita consumo consumi potenza watt totale totali complessivo "
-                       "complessiva generale istantaneo istantanea attuale adesso ora luce luci stato presa prese".split())
+# Parole che dicono la grandezza, il totale o lo stato, non l'apparecchio
+_TIPO_DETTO = {"temperatura": "temperatura", "temperature": "temperatura", "gradi": "temperatura",
+               "umidita": "umidita", "consumo": "consumi", "consumi": "consumi", "luce": "luci", "luci": "luci",
+               "tapparella": "tapparelle", "tapparelle": "tapparelle", "presa": "prese", "prese": "prese",
+               "clima": "clima", "riscaldamento": "clima", "termostato": "clima", "elettrodomestici": "elettrodomestici",
+               "musica": "musica_tv"}
+_GENERICHE = frozenset(_TIPO_DETTO) | frozenset(
+    "potenza watt totale totali complessivo complessiva generale istantaneo istantanea attuale adesso ora "
+    "acceso accesa accesi accese spento spenta spenti spente aperto aperta aperti aperte chiuso chiusa chiusi chiuse "
+    "inserito inserita disinserito disinserita attivo attiva".split())
 _VUOTE = frozenset("il lo la le gli i un una uno di del della dello dei degli delle in nel nella nello nei negli "
-                   "nelle a al alla allo ai agli alle da dal dalla e per su sul sulla con wagmi albani casa stato "
-                   "livello sensore quanto quanta come che".split())
+                   "nelle nell dell all dall sull a al alla allo ai agli alle da dal dalla e per su sul sulla con c "
+                   "wagmi albani casa stato livello sensore quanto quanta come che".split())
 
 _STATI = {"unavailable": "non raggiungibile", "unknown": "dato non disponibile"}
 _METEO = {"clear-night": "sereno", "sunny": "soleggiato", "partlycloudy": "poco nuvoloso", "cloudy": "nuvoloso",
@@ -130,6 +140,7 @@ _PROGRAMMA = {"power_off": "spento", "idle": "fermo", "standby": "in attesa", "i
 _BINARI = {"motion": ("movimento rilevato", "nessun movimento"), "moving": ("in movimento", "fermo"),
            "occupancy": ("presenza rilevata", "nessuna presenza"), "presence": ("presenza rilevata", "nessuna presenza"),
            "problem": ("problema", "tutto regolare"), "safety": ("allarme", "tutto regolare"),
+           "vibration": ("vibrazione rilevata", "nessuna vibrazione"),
            "tamper": ("manomissione", "tutto regolare"), "smoke": ("fumo rilevato", "nessun fumo"),
            "gas": ("gas rilevato", "nessun gas"), "moisture": ("acqua rilevata", "asciutto"),
            "connectivity": ("connesso", "non connesso"), "battery": ("batteria scarica", "batteria a posto"),
@@ -265,6 +276,13 @@ def _nomi_luoghi(tutte: Iterable[Voce]) -> List[str]:
     return list(dict.fromkeys(n for nomi in luoghi(tutte).values() for n in nomi))
 
 
+def _luogo_in_coda(parole: List[str], tutte: List[Voce]) -> int:
+    """Da quale parola comincia la stanza detta in fondo ("tv | salotto"), o len(parole)."""
+    noti = {_chiave(n) for n in _nomi_luoghi(tutte)} | {_chiave(x) for g in _SINONIMI for x in g} \
+        | {_chiave(x) for x in _PLURALI}
+    return next((i for i in range(len(parole)) if " ".join(parole[i:]) in noti), len(parole))
+
+
 def trova_luoghi(detto: str, tutte: List[Voce]) -> List[Tuple[str, str]]:
     """I (livello, nome) del luogo detto, di solito uno. La stanza vince sull'area con lo stesso
     nome: "camera" non è la camera col suo bagno. "Bagno", se nessuna stanza si chiama così,
@@ -331,7 +349,7 @@ def _di_tipo(v: Voce, cosa: str) -> bool:
         return (v.dominio in ("lock", "alarm_control_panel")
                 or v.dominio in ("binary_sensor", "cover") and v.classe in _CLASSI_SICUREZZA
                 or v.dominio in ("sensor", "binary_sensor") and "antifurto" in nome)
-    return cosa == "tutto" and any(_di_tipo(v, c) for c in COSE if c != "tutto")
+    return cosa == "tutto" and v.dominio == "weather" or cosa == "tutto" and any(_di_tipo(v, c) for c in COSE if c != "tutto")
 
 
 def _parole(s: str) -> List[str]:
@@ -355,7 +373,8 @@ def _punti_nome(v: Voce, cercate: List[str]) -> float:
     attorno = nel_nome | set(norm(v.stanza).split()) | set(norm(v.eid).split())
     if not any(_simili(c, p) for c in cercate for p in nel_nome):
         return 0.0
-    return sum(any(_simili(c, p) for p in attorno) for c in cercate) / len(cercate)
+    trovate = sum(1.0 if c in attorno else 0.95 if any(_simili(c, p) for p in attorno) else 0.0 for c in cercate)
+    return trovate / len(cercate)        # la parola esatta vince: "meteo" non è "meter"
 
 
 # ---- come si dice -------------------------------------------------------------------------
@@ -445,7 +464,7 @@ def descrivi(v: Voce, tutte: Iterable[Voce] = ()) -> str:
         return _ALLARME.get(s, s)
     if v.dominio == "lock":
         return {"locked": "chiusa", "unlocked": "aperta", "jammed": "bloccata a metà"}.get(s, s)
-    if v.dominio == "binary_sensor" and s in ("on", "off") and v.classe in _CLASSI_SICUREZZA \
+    if v.dominio == "binary_sensor" and s in ("on", "off") and v.classe == "motion" \
             and re.search(r"blindat|vetrat|finestr|\bport[ae]\b|porton", norm(v.nome)):
         return "aperto" if s == "on" else "chiuso"       # contatti che l'integrazione chiama "motion"
     if v.classe == "timestamp":
@@ -479,6 +498,8 @@ def _ordine(v: Voce) -> Tuple:
     """Prima ciò che è acceso o aperto, in fondo ciò che non risponde."""
     if v.stato in _STATI:
         return (2, 0.0, v.nome)
+    if v.dominio == "alarm_control_panel":
+        return (-1, 0.0, v.nome)
     if v.classe == "power" and _numero(v.stato):
         watt = float(v.stato) * (1000 if v.unita == "kW" else 1)
         totale = v.stanza == "" and re.search(r"\bcasa\b", norm(v.nome))
@@ -501,6 +522,28 @@ def _senza_doppioni(scelte: List[Voce]) -> List[Voce]:
 def leggi(stati: Dict[str, dict], mappa: Iterable[dict], *, cosa: str = "tutto", stanza: str = "",
           nome: str = "", riconosciuto: bool = False) -> Dict[str, Any]:
     """{"righe": [...], ...} oppure {"errore": ..., "motivo": ...}. Sola lettura."""
+    parole = _parole(str(nome or "")[:80])
+    utili = [p for p in parole if p not in _GENERICHE]
+    if parole and norm(cosa) in ("", "tutto"):
+        cosa = next((_TIPO_DETTO[p] for p in parole if p in _TIPO_DETTO), "tutto")      # "luci accese"
+    if len(utili) < len(parole):
+        nome = " ".join(utili)
+    ripiego = None
+    if utili:
+        # "luce cucina", "tv salotto": la stanza sta nel nome. Se così non si trova, resta un nome
+        i = _luogo_in_coda(utili, voci(stati, mappa))
+        if i < len(utili):
+            out = _leggi(stati, mappa, cosa=cosa, stanza=stanza or " ".join(utili[i:]), nome=" ".join(utili[:i]),
+                         riconosciuto=riconosciuto)
+            if out.get("righe") and not out.get("nota") or out.get("motivo") == "riservato":
+                return out
+            ripiego = out if out.get("righe") else None
+    out = _leggi(stati, mappa, cosa=cosa, stanza=stanza, nome=nome, riconosciuto=riconosciuto)
+    return out if out.get("righe") or not ripiego else ripiego
+
+
+def _leggi(stati: Dict[str, dict], mappa: Iterable[dict], *, cosa: str, stanza: str, nome: str,
+           riconosciuto: bool) -> Dict[str, Any]:
     cosa = norm(cosa).replace(" ", "_") or "tutto"
     if cosa not in COSE:
         cosa = "tutto"
@@ -511,7 +554,7 @@ def leggi(stati: Dict[str, dict], mappa: Iterable[dict], *, cosa: str = "tutto",
         cosa, nome = ("clima" if cosa == "tutto" else cosa), ""
     riservato = {"errore": "sicurezza e presenze si leggono solo per una persona riconosciuta", "motivo": "riservato"}
     if not riconosciuto and (cosa == "sicurezza" or _NOME_SICUREZZA.search(norm(f"{nome} {stanza}"))
-                             or cosa == "tutto" and _PORTE.search(norm(nome))):
+                             or cosa == "tutto" and _RISERVATE_DETTE.search(norm(f"{nome} {stanza}"))):
         return riservato
 
     tutte = voci(stati, mappa)
@@ -531,13 +574,15 @@ def leggi(stati: Dict[str, dict], mappa: Iterable[dict], *, cosa: str = "tutto",
         scelte, nota = _per_nome(ammesse, cosa, posti, nome)
     elif stanza and not fuori and not posti:
         # un apparecchio detto come luogo ("cisterna"): deve esserci tutto, e del tipo chiesto
-        scelte = _di_nome(ammesse, cosa, _parole(stanza), 1.0)
+        scelte = _di_nome(ammesse, cosa, _parole(stanza), 0.95)
     else:
         scelte = _per_tipo(ammesse, cosa, posti, fuori)
         if not scelte and posti:
             # "la temperatura della piscina": la pompa di calore sta fra gli impianti, senza stanza
-            impianti = [v for v in ammesse if not v.stanza and not _TEMPERATURA_TECNICA.search(norm(v.nome))]
-            scelte = _di_nome(impianti, cosa, _parole(stanza), 1.0)
+            # e le "Luci Piscina" in giardino
+            impianti = [v for v in ammesse if cosa not in ("temperatura", "umidita", "tutto")
+                        or not v.stanza and not _TEMPERATURA_TECNICA.search(norm(v.nome))]
+            scelte = _di_nome(impianti, cosa, _parole(stanza), 0.95)
             if not scelte:
                 return {"errore": f"in {posti[0][1]} non c'è questa lettura", "motivo": "vuoto",
                         "stanze": _nomi_luoghi(ammesse)}
@@ -556,7 +601,7 @@ def leggi(stati: Dict[str, dict], mappa: Iterable[dict], *, cosa: str = "tutto",
     if spente:
         out["righe"].append(f"Tutte le altre luci sono spente ({len(spente)}): "
                             + ", ".join(" ".join(v.nome.split())[:40] for v in spente[:MAX_RIGHE]))
-    if posti:
+    if posti and not nota.startswith(ALTROVE):
         out["dove"] = ", ".join(n for _, n in posti)
     if nota:
         out["nota"] = nota
@@ -604,29 +649,48 @@ def _di_nome(base: List[Voce], cosa: str, cercate: List[str], soglia: float, alt
     return (_senza_doppioni(scelte) or scelte) if cosa in ("temperatura", "umidita") else scelte
 
 
+def _varianti(nome: str) -> List[List[str]]:
+    """Le ricerche da provare, nell'ordine: "pompa di calore" prima come MAXA, poi com'è detta."""
+    n = norm(nome)
+    for regola, nomi in _NOMI:
+        if regola.search(n):
+            resto = _parole(regola.sub(" ", n))
+            return [[*_parole(v), *resto] for v in nomi] + [_parole(n)]
+    return [_parole(n)]
+
+
+ALTROVE = "non c'è una lettura così in"
+
+
+def _di_casa(base: List[Voce], n: str) -> List[Voce]:
+    """"La porta è chiusa?", "l'allarme è inserito?": tutte le porte, tutte le centrali, comunque si
+    chiamino. Vuoto se il nome dice qualcosa di più preciso."""
+    di_sicurezza = [v for v in base if v.visibile and _di_tipo(v, "sicurezza")]
+    if _ANTIFURTO.search(n) and not _parole(_ANTIFURTO.sub(" ", n)):
+        return [v for v in di_sicurezza if v.dominio == "alarm_control_panel" or "antifurto" in norm(v.nome)]
+    if _PORTE.search(n) and not _parole(_PORTE.sub(" ", n)):
+        return [v for v in di_sicurezza if v.dominio == "lock"
+                or v.classe in ("door", "window", "opening", "lock", "garage", "garage_door", "gate")
+                # non i sensori delle tapparelle e di vibrazione dei vetri: non dicono se è aperto
+                or v.dominio == "binary_sensor" and v.classe not in ("moving", "vibration")
+                and _PORTE.search(norm(v.nome))]
+    return []
+
+
 def _per_nome(ammesse: List[Voce], cosa: str, posti: List[Tuple[str, str]], nome: str) -> Tuple[List[Voce], str]:
     base = [v for v in ammesse if not posti or _nel_luogo(v, posti)]
-    n = norm(nome)
-    if cosa in ("sicurezza", "tutto") and _PORTE.search(n) and not _parole(_PORTE.sub(" ", n)):
-        # "la porta", "porta d'ingresso": tutte le porte di casa, comunque si chiamino
-        porte = [v for v in base if v.visibile and _di_tipo(v, "sicurezza")
-                 and (v.dominio == "lock" or v.classe in ("door", "lock", "garage", "garage_door", "gate")
-                      or v.dominio == "binary_sensor" and _PORTE.search(norm(v.nome)))]
-        if porte:
-            return porte, ""
-    varianti = next((v for r, v in _NOMI if r.search(n)), ())
-    ricerche = [[*_parole(v), *(p for p in _parole(next(r for r, x in _NOMI if x is varianti).sub(" ", n)))]
-                for v in varianti] + [_parole(n)]
-    for cercate in ricerche:
-        utili = [p for p in cercate if p not in _GENERICHE]
-        if not utili:
-            return _per_tipo(ammesse, cosa, posti, False), ""      # "consumo totale": la lista intera
-        scelte = _di_nome(base, cosa, utili, 0.6)
+    if cosa in ("sicurezza", "tutto"):
+        scelte = _di_casa(base, norm(nome))
         if scelte:
             return scelte, ""
-    for cercate in ricerche:
-        utili = [p for p in cercate if p not in _GENERICHE]
-        scelte = _di_nome(base, cosa, utili, 1.0, altro_tipo=True)
+        scelte = _di_casa(ammesse, norm(nome))
+        if scelte:
+            return scelte, f"{ALTROVE} {posti[0][1]}: queste sono quelle delle altre stanze"
+    for cercate in _varianti(nome):
+        scelte = _di_nome(base, cosa, cercate, 0.6)
+        if scelte:
+            return scelte, ""
+        scelte = _di_nome(base, cosa, cercate, 0.95, altro_tipo=True)
         if scelte:
             return scelte, f"per questo apparecchio non c'è una lettura di tipo {cosa}: ecco quello che c'è"
     return [], ""

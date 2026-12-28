@@ -73,6 +73,12 @@ CASA = [
     ("vacuum.v", "Filippo", "Giorno", "Zona Giorno", "Salotto", 1, "cleaning", {}),
     ("sensor.z4", "Studio temperature", "Notte", "Notte", "Studio", 1, "25.3", _T),
     ("sensor.z4s", "Sonda Studio Temperatura", "Notte", "Notte", "Studio", 1, "22.5", _T),
+    ("light.cucina", "Frigo", "Giorno", "Zona Giorno", "Cucina", 1, "off", {}),
+    ("light.piscina", "Luci Piscina", "Terra", "Giardino", "Giardino", 1, "on", {}),
+    ("light.led_doccia", "Led Doccia Piscina", "", "", None, 1, "off", {}),
+    ("binary_sensor.t", "Sensore Tapparella Vetrata", "Giorno", "Zona Giorno", "Salotto", 1, "on",
+     {"device_class": "moving"}),
+    ("sensor.meter", "Meter Power", "Impianti", "Impianti", "Impianti", 1, "55", _W),
     ("camera.c", "Cam Salotto", "Giorno", "Zona Giorno", "Salotto", 1, "idle", {"access_token": "segreto"}),
 ]
 STATI = {e[0]: {"state": e[6], "attributes": {"friendly_name": e[1], **e[7]}} for e in CASA}
@@ -94,6 +100,20 @@ class LeggiTest(unittest.TestCase):
     def test_temperatura_di_una_stanza(self):
         out = leggi(cosa="temperatura", stanza="camera")
         self.assertEqual((out["righe"], out["dove"]), (["Camera temperature: 21,5 °C"], "Camera"))
+
+    def test_la_stanza_detta_dentro_il_nome(self):
+        for k in ({"nome": "luce cucina"}, {"nome": "luce della cucina"}, {"nome": "luce cucina", "stanza": "cucina"}):
+            self.assertEqual(righe(cosa="luci", **k), ["Frigo (Cucina): spenta"], k)
+        self.assertEqual(leggi(cosa="temperatura", stanza="nello studio")["dove"], "Studio")
+        for k in ({"nome": "luci piscina"}, {"stanza": "piscina"}):
+            self.assertIn("Luci Piscina (Giardino): accesa", righe(cosa="luci", **k), k)
+
+    def test_luci_accese_vale_tutte_le_luci(self):
+        self.assertEqual(righe(cosa="luci", nome="luci accese"), righe(cosa="luci"))
+        self.assertEqual(righe(cosa="tutto", nome="luci"), righe(cosa="luci"))
+
+    def test_meteo_non_e_un_contatore(self):
+        self.assertEqual(righe(cosa="tutto", nome="meteo"), ["Meteo: pioggia, 8,2 °C, umidità 90%"])
 
     def test_dove_non_c_e_un_sensore_vale_il_clima(self):
         self.assertEqual(righe(cosa="temperatura", stanza="pergotenda"),
@@ -155,11 +175,11 @@ class LeggiTest(unittest.TestCase):
 
     def test_luci_di_tutta_la_casa(self):
         self.assertEqual(righe(cosa="luci", stanza="tutta la casa"),
-                         ["Luce Camera: accesa al 50%", "Luce Scale: non raggiungibile",
-                          "Tutte le altre luci sono spente (1): Divano"])
+                         ["Luce Camera: accesa al 50%", "Luci Piscina (Giardino): accesa", "Luce Scale: non raggiungibile",
+                          "Tutte le altre luci sono spente (2): Divano, Frigo"])
 
     def test_consumi_prima_il_totale(self):
-        self.assertEqual(righe(cosa="consumi"), ["Casa Potenza Istantanea: 300 W", "Pompa Potenza: 2946 W"])
+        self.assertEqual(righe(cosa="consumi"), ["Casa Potenza Istantanea: 300 W", "Pompa Potenza: 2946 W", "Meter Power: 55 W"])
 
     def test_per_nome_anche_le_entita_nascoste(self):
         self.assertEqual(righe(cosa="consumi", nome="lampioni"), ["Lampioni Power (Giardino): 90 W"])
@@ -223,6 +243,25 @@ class ChiPuoLeggereTest(unittest.TestCase):
         for attesa in ("Centrale: inserito", "Portoncino (Salotto): aperta", "Porta Box: aperta",
                        "Sensore Blindata (Salotto): aperto", "Sala Movimento (Salotto): movimento rilevato"):
             self.assertIn(attesa, r)
+
+    def test_l_allarme_e_la_centrale_non_le_porte(self):
+        for k in ({"cosa": "sicurezza", "nome": "allarme"}, {"cosa": "tutto", "nome": "allarme inserito"},
+                  {"cosa": "sicurezza", "nome": "antifurto", "stanza": "casa"}):
+            r = righe(**k)
+            self.assertEqual(r[0], "Centrale: inserito", k)
+            self.assertNotIn("Sensore Blindata", " | ".join(r), k)
+
+    def test_porte_e_finestre(self):
+        for nome in ("finestre", "porte aperte", "le porte"):
+            r = " | ".join(righe(cosa="sicurezza", nome=nome))
+            self.assertIn("Sensore Blindata (Salotto): aperto", r, nome)
+            self.assertNotIn("Tapparella", r, nome)
+        # lì non ce n'è: le altre si dicono, ma non come se fossero lì
+        out = leggi(cosa="sicurezza", nome="porta dello studio")
+        self.assertTrue(out["nota"].startswith(cs.ALTROVE))
+        self.assertNotIn("dove", out)
+        for k in ({"nome": "finestre"}, {"stanza": "vetrata"}, {"stanza": "porta ingresso"}):
+            self.assertEqual(leggi(False, cosa="tutto", **k)["motivo"], "riservato", k)
 
     def test_nessuno_legge_pin_posizione_o_telecamere(self):
         for k in ({"nome": "pin antifurto"}, {"nome": "Tizio"}, {"nome": "telefono di tizio"}, {"nome": "cam salotto"},
