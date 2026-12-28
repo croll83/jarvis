@@ -3479,6 +3479,55 @@ async def tool_voice_command(req: VoiceCommandRequest, _: None = Depends(verify_
     return result
 
 
+class CasaStatoRequest(_BaseModel):
+    cosa: str = "tutto"      # casa_stato.COSE
+    stanza: str = ""
+    nome: str = ""
+    speaker: Optional[str] = None
+    call_id: Optional[str] = None  # as in VoiceCommandRequest: the LiveSession is the authority
+
+
+CASA_STATO_TIMEOUT_S = 5.0
+
+
+@app.post("/api/tools/casa_stato")
+async def tool_casa_stato(req: CasaStatoRequest, _: None = Depends(verify_ai_agent_token)):
+    """What the home is like now, for the voice-live-hub (Gemini Live's leggi_casa): read only.
+
+    Same home and same speaker as voice_command. An unknown voice never reads security or
+    presence, and nobody reads where people are: the rules are in casa_stato.py.
+    """
+    import casa_stato
+    t0 = time.time()
+    if req.call_id:
+        live = find_hub_session_by_call_id(req.call_id)
+        if live is None:
+            return {"errore": "sessione live sconosciuta", "motivo": "sessione"}
+        speaker_ctx = _live_session_speaker_ctx(live)
+        location = live.location_id or get_default_location_id()
+        live.last_activity = time.time()
+    else:
+        speaker_ctx = build_speaker_context(None, "voice_live", explicit_speaker=req.speaker)
+        if not speaker_ctx.get("speaker_identified"):
+            return {"errore": "utente sconosciuto", "motivo": "utente"}
+        user_loc = get_user_location(speaker_ctx["speaker_id"])
+        location = user_loc.location_id if user_loc else get_default_location_id()
+    try:
+        stati = await asyncio.wait_for(multi_ha.get_states_bulk(location), CASA_STATO_TIMEOUT_S)
+    except asyncio.TimeoutError:
+        stati = {}
+    if stati:
+        out = casa_stato.leggi(stati, casa_stato.leggi_mappa(location), cosa=req.cosa, stanza=req.stanza,
+                               nome=req.nome, riconosciuto=bool(speaker_ctx.get("speaker_identified")))
+    else:
+        out = {"errore": "Home Assistant non risponde", "motivo": "offline"}
+    nome_casa = next((loc.name for loc in get_all_locations() if loc.id == location), location)
+    logger.info(f"casa_stato {speaker_ctx.get('speaker_name')} [{location}] {req.cosa[:20]!r}"
+                f" stanza={req.stanza[:40]!r} nome={req.nome[:40]!r} -> righe={len(out.get('righe', []))}"
+                f" {out.get('motivo') or 'ok'} {int((time.time() - t0) * 1000)}ms")
+    return {"casa": nome_casa, "location_id": location, **out}
+
+
 def _live_session_speaker_ctx(session: "LiveSession") -> dict:
     """Speaker context of a hub session: the identified user, or anonymous like a voice
     turn whose speaker was not recognised (same security levels)."""
