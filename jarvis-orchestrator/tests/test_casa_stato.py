@@ -123,6 +123,20 @@ class LeggiTest(unittest.TestCase):
         r = righe(cosa="temperatura", stanza="fuori")
         self.assertEqual(set(r), {"Sonda Esterna Temperatura (Giardino): 0 °C", "Meteo: pioggia, 8,2 °C, umidità 90%"})
 
+    def test_fuori_prima_la_sonda_che_concorda_con_le_altre(self):
+        def prima(**sonde):
+            stati = {f"sensor.{k}": {"state": v, "attributes": {"friendly_name": f"Sonda esterna {k}", **_T}}
+                     for k, v in sonde.items()}
+            stati["weather.casa"] = {"state": "sunny", "attributes": {"friendly_name": "Meteo", "temperature": 8.6}}
+            mappa = [{"entity_id": e, "entity_name": x["attributes"]["friendly_name"], "zone": "Terra",
+                      "area": "Giardino", "room": "Giardino", "visible": 1} for e, x in stati.items()]
+            return cs.leggi(stati, mappa, cosa="temperatura", stanza="fuori", riconosciuto=True)["righe"]
+        self.assertIn("8,4", prima(a="13.3", b="8.4")[0])      # la "a" sta al riparo
+        self.assertIn("8,4", prima(a="8.4", b="13.3")[0])
+        self.assertIn("8,4", prima(a="unavailable", b="8.4")[0])
+        for k in ({"nome": "temperatura esterna"}, {"stanza": "in giardino"}, {"nome": "fuori"}):
+            self.assertEqual(righe(cosa="temperatura", **k), righe(cosa="temperatura", stanza="fuori"), k)
+
     def test_sinonimi_zone_e_storpiature(self):
         for detto in ("soggiorno", "Salòtto", "il salotto", "salone"):
             self.assertEqual(leggi(cosa="tapparelle", stanza=detto).get("righe"), ["Tapparella Salotto: aperta al 40%"],

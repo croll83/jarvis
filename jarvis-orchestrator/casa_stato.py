@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from difflib import SequenceMatcher
 from functools import lru_cache
+from statistics import median
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
@@ -66,6 +67,7 @@ _CONTORNO = re.compile(      # contatori e impostazioni: solo se si nomina l'app
     r"mission|cicli|tempo medio|tempo totale|total time|delayed|avvio remoto|tank|cestino|energia|electricity"
     r"|current|voltage|corrente|tensione|temperat|fault|setpoint")
 _ESTERNO = re.compile(r"\b(fuori|estern[aoie]|all aperto|aria aperta)\b")
+_SOLO_FUORI = re.compile(r"^(in |il |nel |all |l )?(fuori|estern[aoie]|giardino|all aperto|aria aperta)( casa)?$")
 _LUOGO_ESTERNO = re.compile(r"estern|giardin|balcon")
 _TUTTA_LA_CASA = frozenset({"casa", "tutta la casa", "tutta casa", "ovunque", "tutte le stanze", "tutte", "tutto",
                             "in casa", "villa", "appartamento"})
@@ -562,7 +564,10 @@ def _leggi(stati: Dict[str, dict], mappa: Iterable[dict], *, cosa: str, stanza: 
     if cosa == "tutto" and not stanza and not _parole(nome):
         return {"errore": "dimmi che cosa leggere, oppure una stanza o un apparecchio", "motivo": "generico"}
 
-    fuori = bool(_ESTERNO.search(norm(stanza))) and cosa in ("temperatura", "umidita")
+    if not stanza and _SOLO_FUORI.match(norm(nome)) and cosa in ("temperatura", "umidita"):
+        stanza, nome = "fuori", ""      # "temperatura esterna"
+    fuori = bool(_ESTERNO.search(norm(stanza)) or not nome and _SOLO_FUORI.match(norm(stanza))) \
+        and cosa in ("temperatura", "umidita")
     posti: List[Tuple[str, str]] = []
     if stanza and not fuori:
         posti = trova_luoghi(stanza, ammesse)
@@ -591,7 +596,16 @@ def _leggi(stati: Dict[str, dict], mappa: Iterable[dict], *, cosa: str, stanza: 
         return {"errore": "non trovo niente che corrisponda",
                 "motivo": "stanza" if stanza and not posti and not fuori else "vuoto", "stanze": _nomi_luoghi(ammesse)}
 
-    scelte.sort(key=_ordine_fuori if fuori else _ordine)
+    if fuori:
+        gradi = {v.eid: float(x) for v in scelte if v.stato not in _STATI and _numero(
+            x := v.attr.get("temperature" if cosa == "temperatura" else "humidity") if v.dominio == "weather" else v.stato)}
+        meta = median(gradi.values()) if len(gradi) > 2 else None
+        # una sonda riparata o al sole segna per conto suo: prima quella che va d'accordo con le altre
+        scelte.sort(key=lambda v: (_ordine_fuori(v)[:2],
+                                   abs(gradi.get(v.eid, 999.0) - meta) if meta is not None else 0.0,
+                                   _ordine_fuori(v)))
+    else:
+        scelte.sort(key=_ordine)
     spente: List[Voce] = []
     if cosa == "luci" and not posti and not nome:
         spente = [v for v in scelte if v.stato == "off"]
@@ -605,6 +619,8 @@ def _leggi(stati: Dict[str, dict], mappa: Iterable[dict], *, cosa: str, stanza: 
         out["dove"] = ", ".join(n for _, n in posti)
     if nota:
         out["nota"] = nota
+    if fuori and len(scelte) > 1:
+        out["consiglio"] = "la prima lettura è la più attendibile: di' solo quella"
     if len(scelte) > MAX_RIGHE:
         out["non_mostrate"] = len(scelte) - MAX_RIGHE
     if any(v.dominio == "media_player" and v.attr.get("media_title") for v in mostrate):
