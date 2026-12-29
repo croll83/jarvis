@@ -28,6 +28,12 @@ DEVICE = os.getenv("GLINER_DEVICE", "cuda")
 # quando c'e' VRAM, non per caso alla prima richiesta che chiede `entita`.
 NER_ATTIVA = os.getenv("GLINER_NER_ENABLED", "false").strip().lower() in ("true", "1", "yes")
 
+# Tetto alla VRAM del processo, in MiB (0 = nessuno). L'allocatore di PyTorch non
+# restituisce quello che ha preso: il 29/12/2026, dopo due mesi acceso, il processo
+# teneva 2110 MiB per 550 di pesi. Arrivato al tetto, PyTorch svuota la sua cache e
+# riprova prima di arrendersi, quindi un tetto sopra il picco vero non costa errori.
+VRAM_MAX_MIB = int(os.getenv("GLINER_VRAM_MAX_MIB", "1200") or "0")
+
 app = FastAPI(title="GLiNER router", version="1")
 _clf = None
 _CFG_VINCOLI = None
@@ -39,11 +45,14 @@ def carica():
     global _clf, _CFG_VINCOLI, _CFG_LARGO
     from gliner2.classification import Classifier, ClassificationConfig
     t0 = time.time()
-    # fp16. MISURATO: il processo occupa ~1,65 GiB di VRAM — 574 MiB di pesi
-    # (287M parametri) piu' il contesto CUDA e gli spazi di lavoro. `quantize=True`
-    # non cambia nulla su questo percorso, l'ho verificato. Sulla 5070 da 8GB ci
-    # sta insieme al router generativo (4,7 GiB): 6,4 su 7,7 disponibili.
-    _clf = Classifier.from_pretrained(MODELLO, map_location=DEVICE, dtype="float16")
+    # fp16, passando dalla CPU: il file e' in fp32 (1,1 GiB), e caricarlo dritto in GPU
+    # per poi dimezzarlo lasciava la meta' in piu' nella cache dell'allocatore.
+    if DEVICE.startswith("cuda") and VRAM_MAX_MIB:
+        import torch
+        tot = torch.cuda.get_device_properties(0).total_memory
+        torch.cuda.set_per_process_memory_fraction(min(1.0, VRAM_MAX_MIB * 2**20 / tot))
+    _clf = Classifier.from_pretrained(MODELLO, map_location="cpu", dtype="float16")
+    _clf.to(device=DEVICE)
     # decodifica esatta per l'intento: lo spazio e' 6x2x2, si esplora tutto
     _CFG_VINCOLI = ClassificationConfig(decoder="exact", beam_size=32,
                                         on_infeasible="relax", include_confidence=True)
@@ -79,6 +88,40 @@ class Richiesta(BaseModel):
     # Generiche di proposito — il servizio non sa cosa siano `api_call` o
     # `measure`, sa solo che sono insiemi chiusi da soppesare.
     extra: Optional[Dict[str, Dict[str, str]]] = None
+
+
+# Le etichette finiscono tali e quali nel prompt, e gliner2 rifiuta quelle che
+# contengono i suoi marcatori, parentesi tonde comprese. Un'etichetta e' il nome di
+# un'entita' di Home Assistant, che chiunque puo' chiamare come vuole: dal 20 al
+# 29/12/2026 "Pergotenda programma orario (16:30-01:30, ...)" ha fatto rispondere 500 a
+# TUTTI i comandi. Qui si ripuliscono all'ingresso e si restituisce il nome originale.
+_VIETATI = ("[DESCRIPTION]", "[EXAMPLE]", "[OUTPUT]", "[P]", "[L]", "[C]", "[E]", "[R]")
+
+
+def _pulita(s: str) -> str:
+    for v in _VIETATI:
+        s = s.replace(v, " ")
+    return " ".join(s.replace(" (", " - ").replace("(", " ").replace(")", " ").split())
+
+
+def _sicure(etichette) -> Dict[str, str]:
+    """{etichetta offerta al modello: etichetta originale}, nello stesso ordine.
+    Due nomi che ripuliti coincidono restano distinti; uno che resta vuoto si salta."""
+    out: Dict[str, str] = {}
+    for e in etichette:
+        p = base = _pulita(e)
+        n = 2
+        while p in out:
+            p, n = f"{base} {n}", n + 1
+        if base:
+            out[p] = e
+    return out
+
+
+def _descritte(etichette: Dict[str, str]) -> tuple:
+    """(coppie per lo schema, mappa di ritorno) per etichette con descrizione."""
+    m = _sicure(etichette)
+    return tuple((p, _pulita(etichette[e] or "")) for p, e in m.items()), m
 
 
 @lru_cache(maxsize=32)
@@ -125,13 +168,14 @@ def route(r: Richiesta):
 
     t = time.perf_counter()
     if r.bersaglio_labels:
-        res = _clf.classify(r.text, _schema_uno("bersaglio", tuple(r.bersaglio_labels)),
-                            config=_CFG_LARGO)
+        m = _sicure(r.bersaglio_labels)
+        res = _clf.classify(r.text, _schema_uno("bersaglio", tuple(m)), config=_CFG_LARGO)
         d = res.to_dict()["bersaglio"]
         # le probabilita' servono all'orchestrator per ripescare un candidato
         # quando il bersaglio scelto non sta nella stanza nominata nel testo
-        out["bersaglio"] = {"value": d["value"], "confidence": d["confidence"],
-                            "probabilities": res.probabilities("bersaglio")}
+        out["bersaglio"] = {"value": m.get(d["value"], d["value"]), "confidence": d["confidence"],
+                            "probabilities": {m.get(k, k): v for k, v in
+                                              res.probabilities("bersaglio").items()}}
     t_ber = (time.perf_counter() - t) * 1000
 
     t = time.perf_counter()
@@ -141,9 +185,10 @@ def route(r: Richiesta):
         # testo). Con `sorted()` come chiave di cache l'azione e' scesa da 86,8%
         # a 81,9% sul banco — l'ordine arriva dal chiamante ed e' quello
         # misurato, va conservato.
-        d = _clf.classify(r.text, _schema_descritto("action", tuple(r.azione_labels.items())),
+        coppie, m = _descritte(r.azione_labels)
+        d = _clf.classify(r.text, _schema_descritto("action", coppie),
                           config=_CFG_LARGO).to_dict()["action"]
-        out["azione"] = {"value": d["value"], "confidence": d["confidence"]}
+        out["azione"] = {"value": m.get(d["value"], d["value"]), "confidence": d["confidence"]}
     t_az = (time.perf_counter() - t) * 1000
 
     t = time.perf_counter()
@@ -151,9 +196,10 @@ def route(r: Richiesta):
         if not etichette:
             continue
         # NON ordinare le etichette: l'ordine nel prompt cambia il risultato
-        d = _clf.classify(r.text, _schema_descritto(nome, tuple(etichette.items())),
+        coppie, m = _descritte(etichette)
+        d = _clf.classify(r.text, _schema_descritto(nome, coppie),
                           config=_CFG_LARGO).to_dict()[nome]
-        out[nome] = {"value": d["value"], "confidence": d["confidence"]}
+        out[nome] = {"value": m.get(d["value"], d["value"]), "confidence": d["confidence"]}
     t_ex = (time.perf_counter() - t) * 1000
 
     out["ms"] = {"intento": round(t_int), "bersaglio": round(t_ber), "azione": round(t_az),
@@ -186,7 +232,9 @@ def classify(r: Generica):
     from gliner2.classification import constraints as C
 
     schema = ClassificationSchema()
-    for nome, etichette in r.tasks.items():
+    mappe = {nome: _sicure(etichette) for nome, etichette in r.tasks.items()}
+    for nome, originali in r.tasks.items():
+        etichette = {p: _pulita(originali[e] or "") for p, e in mappe[nome].items()}
         # NON ordinare le etichette: l'ordine nel prompt cambia il risultato.
         # Una descrizione VUOTA non e' una descrizione: `_clean` la rifiuta e il
         # consumer si prende un 500 per aver fatto la cosa piu' naturale del
@@ -202,7 +250,7 @@ def classify(r: Generica):
             op = _OPS.get(v.get("tipo"))
             if not op:
                 continue
-            espressioni.append(op(tuple(v["a"]), tuple(v["b"])))
+            espressioni.append(op((v["a"][0], _pulita(v["a"][1])), (v["b"][0], _pulita(v["b"][1]))))
         if espressioni:
             schema = schema.constrain(*espressioni)
 
@@ -211,9 +259,10 @@ def classify(r: Generica):
     d = res.to_dict()
     out = {}
     for nome in r.tasks:
-        voce = {"value": d[nome]["value"], "confidence": d[nome]["confidence"]}
+        m = mappe[nome]
+        voce = {"value": m.get(d[nome]["value"], d[nome]["value"]), "confidence": d[nome]["confidence"]}
         if r.probabilita:
-            voce["probabilities"] = res.probabilities(nome)
+            voce["probabilities"] = {m.get(k, k): v for k, v in res.probabilities(nome).items()}
         out[nome] = voce
     if r.entita:
         if not NER_ATTIVA:
@@ -243,5 +292,10 @@ def _estrattore():
 
 @app.get("/health")
 def health():
-    return {"ok": _clf is not None, "model": MODELLO, "device": DEVICE,
-            "ner": NER_ATTIVA}
+    out = {"ok": _clf is not None, "model": MODELLO, "device": DEVICE, "ner": NER_ATTIVA}
+    if DEVICE.startswith("cuda") and _clf is not None:
+        import torch
+        out["vram_mib"] = {"usati": torch.cuda.memory_allocated() >> 20,
+                           "riservati": torch.cuda.memory_reserved() >> 20,
+                           "picco": torch.cuda.max_memory_allocated() >> 20, "tetto": VRAM_MAX_MIB}
+    return out
