@@ -14,19 +14,7 @@
 // NETWORK CONFIGURATION
 // =============================================================================
 
-// WiFi credentials (sostituisci con i tuoi)
-#define WIFI_SSID           "YOUR_WIFI_SSID"
-#define WIFI_PASSWORD       "YOUR_WIFI_PASSWORD"
-
-// JARVIS Server
-#define JARVIS_SERVER_HOST  "jarvis.local"  // O IP: "192.168.1.100"
-#define JARVIS_SERVER_PORT  5000
-#define JARVIS_ENDPOINT     "/voice_command"
-
-// Home Assistant (per temperatura, opzionale)
-#define HASS_HOST           "homeassistant.local"
-#define HASS_PORT           8123
-#define HASS_TOKEN          "YOUR_LONG_LIVED_TOKEN"
+// WiFi, wakeword-server e token: partizione jcfg, vedi jarvis_settings.h
 
 // NTP Server
 #define NTP_SERVER          "pool.ntp.org"
