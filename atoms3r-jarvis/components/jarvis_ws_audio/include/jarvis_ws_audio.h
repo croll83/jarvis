@@ -39,9 +39,6 @@
 extern "C" {
 #endif
 
-// Firmware version sent in the hello (keep equal to FIRMWARE_VERSION in main.cpp)
-#define JARVIS_WS_FW_VERSION "5.3.0-ws"
-
 /**
  * Callback when a WS audio session ends (speech captured or error).
  * Called from WS task context (Core 0, priority 6).
@@ -149,6 +146,12 @@ bool jarvis_ws_audio_is_connected(void);
  * @param state_str  State string: "idle", "listening", "busy", "dnd", "error"
  */
 void jarvis_ws_audio_send_state(const char *state_str);
+
+/**
+ * Tell the wakeword-server how the firmware update goes: "started", "rebooting",
+ * "busy" or "error" (detail = why, may be NULL).
+ */
+void jarvis_ws_audio_send_ota_status(const char *status, const char *detail);
 
 /**
  * Send speaker_stop command to server (triple-tap emergency stop).
