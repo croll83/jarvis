@@ -252,7 +252,9 @@ async def ws_audio(ws: WebSocket,
         await conn.close_relay()
         conn.close()
         async with _connections_lock:
-            _connections.pop(device_id, None)
+            # Il device puo' essersi gia' ricollegato (riavvio): la voce e' della connessione nuova
+            if _connections.get(device_id) is conn:
+                del _connections[device_id]
         logger.info(f"[{device_id}] Cleaned up")
 
 
