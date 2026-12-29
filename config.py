@@ -247,7 +247,7 @@ GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta"
 
 # --- API Model Names ---
 GROQ_WHISPER_MODEL = "whisper-large-v3-turbo"
-OPENROUTER_ROUTER_MODEL = os.getenv("OPENROUTER_ROUTER_MODEL", "qwen/qwen-2.5-7b-instruct")
+OPENROUTER_ROUTER_MODEL = os.getenv("OPENROUTER_ROUTER_MODEL", "qwen/qwen3.5-9b")
 GEMINI_REASONING_MODEL = "gemini-2.0-flash"
 
 # --- API Timeouts (seconds) ---
