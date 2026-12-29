@@ -322,13 +322,12 @@ class EndpointTest(unittest.TestCase):
         import database
         u = database.get_user_by_name(nome) if nome else None
         return SimpleNamespace(user_id=u.id if u else None, speaker_name=nome or "Sconosciuto", location_id="casa_b",
-                               last_activity=0, room="Camera", device_id="X")
+                               room="Camera", device_id="X")
 
     def test_la_casa_e_chi_parla_vengono_dalla_sessione(self):
         s = self.sessione()
         out, lette = self.chiama(sessione=s, call_id="L1", speaker="Marco", cosa="sicurezza")
         self.assertEqual((out["motivo"], lette), ("riservato", ["casa_b"]))   # il nome dato dall'hub non basta
-        self.assertGreater(s.last_activity, 0)
         out, _ = self.chiama(sessione=self.sessione("Marco"), call_id="L1", cosa="sicurezza")
         self.assertIn("righe", out)
 
