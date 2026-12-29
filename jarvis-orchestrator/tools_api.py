@@ -1752,7 +1752,8 @@ _ENERGY_REPORT_SENSORS = {
             "Presa lettino sala depandance": "sensor.shellyplus1pm_fce8c0fcb1e4_energia",
             "Lavatrice": "sensor.presa_lavatrice_energia_int",
             "Asciugatrice": "sensor.presa_asciugatrice_energia_int",
-            # 22/12/2026: autoclave senza presa smart (in arrivo); presa ex autoclave = addolcitore
+            "Autoclave": "sensor.shellyplus1pm_78ee4cc4009c_energia",      # Shelly dal 29/12/2026
+            # 22/12/2026: presa ex autoclave = addolcitore
             "Addolcitore": "sensor.impianti_addolcitore_wagmi_electricity",
             "Sterilizzatore UV": "sensor.sterilizzatore_wagmi_energia",
         },
