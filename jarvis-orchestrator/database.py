@@ -1563,6 +1563,39 @@ def get_recent_turns(
     ]
 
 
+def get_last_exchange(speaker_id: Optional[int], before_id: int, max_seconds: int = 900) -> Optional[Dict]:
+    """Ultima domanda di questa persona e la risposta che ha avuto: {question, answer}, o None.
+
+    before_id: id del messaggio in corso ("sei sicuro?"), gia' salvato quando si arriva qui:
+    senza, la domanda da verificare sarebbe quella stessa. La memoria e' una per tutta la casa,
+    quindi vale solo la domanda di chi parla (speaker_id None = voce non riconosciuta) e solo
+    la risposta arrivata prima di un'altra domanda di chiunque.
+    """
+    conn = _get_conn()
+    try:
+        c = conn.cursor()
+        c.execute('''
+            SELECT id, content FROM chat_memory
+            WHERE role = 'user' AND id < ? AND speaker_id IS ? AND timestamp > ?
+            ORDER BY id DESC LIMIT 1
+        ''', (before_id, speaker_id, time.time() - max_seconds))
+        question = c.fetchone()
+        if not question:
+            return None
+        c.execute('''
+            SELECT role, content FROM chat_memory
+            WHERE id > ? AND id < ? AND role IN ('user', 'assistant') ORDER BY id
+        ''', (question["id"], before_id))
+        answer = None
+        for row in c.fetchall():
+            if row["role"] == "user":
+                break
+            answer = row["content"]
+    finally:
+        conn.close()
+    return {"question": question["content"], "answer": answer} if answer else None
+
+
 def format_recent_turns_for_llm(turns: List[Dict]) -> str:
     """Formatta turni recenti per il prompt del router. Ultra-compatto."""
     if not turns:
