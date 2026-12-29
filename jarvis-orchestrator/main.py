@@ -26,7 +26,7 @@ import uvicorn
 import config
 from database import (
     init_db, smart_cache, log_event,
-    save_chat_message, update_chat_meta, get_recent_turns, format_recent_turns_for_llm,
+    save_chat_message, update_chat_meta, get_recent_turns, get_last_exchange, format_recent_turns_for_llm,
     save_last_action, get_last_action,
     save_action, get_action, delete_action, cleanup_old_actions,
     set_user_preference, get_user_preference, set_global_preference, get_global_preference,
@@ -5860,7 +5860,7 @@ def _map_action_for_domain(base_action: str, entity_domain: str) -> str:
 
 
 def _comando_deterministico(text: str) -> Optional[dict]:
-    """Antifurto e telecomando della TV: vocabolari chiusi, decisi da regole (funzioni_casa).
+    """Antifurto, telecomando della TV e "sei sicuro?": vocabolari chiusi, decisi da regole.
 
     L'antifurto non va lasciato a un modello: "allarme" e' anche il nome delle telecamere
     EZVIZ e della sveglia, e l'azione (inserire o disinserire) non si tira a indovinare.
@@ -5872,6 +5872,8 @@ def _comando_deterministico(text: str) -> Optional[dict]:
                             "entity": "antifurto", "device": "antifurto", "_antifurto": True},
                 "_via": "regola"}
     import router_model as _rm_det
+    if _rm_det.e_verifica(text):
+        return {"intent": "VERIFY_WITH_AI_AGENT", "confidence": 0.99, "payload": {}, "_via": "regola"}
     dominio = funzioni_casa.dominio_nominato(text)
     # robot e deumidificatore: serve un comando ("il roomba ha finito di pulire" non lo avvia);
     # le lame con i gradi espliciti bastano, purche' non sia una domanda
@@ -7410,7 +7412,7 @@ async def process_jarvis_logic(text: str, context: dict):
 
     # --- VERIFY_WITH_AI_AGENT (confronto risposta precedente) ---
     elif intent == "VERIFY_WITH_AI_AGENT":
-        last_exchange = _get_last_qa_from_memory(weighted_memory)
+        last_exchange = get_last_exchange(speaker_id, before_id=user_chat_id)
         if not last_exchange:
             response = "Non ricordo cosa ti ho detto. Puoi ripetere la domanda?"
             save_chat_message("assistant", response, "JARVIS", None, "Jarvis")
@@ -7824,34 +7826,6 @@ def _find_exec_approval_by_slug(slug: str) -> Optional[str]:
     for full_id in pending_exec_approvals:
         if full_id.startswith(slug) or full_id[:8] == slug:
             return full_id
-    return None
-
-
-def _get_last_qa_from_memory(weighted_memory: dict) -> Optional[dict]:
-    """
-    Estrae l'ultima coppia domanda-risposta dalla memoria.
-    Usato per VERIFY_WITH_GEMINI.
-    """
-    high_priority = weighted_memory.get("high_priority", [])
-
-    last_user_msg = None
-    last_assistant_msg = None
-
-    # Cerca dall'ultimo messaggio indietro
-    for msg in reversed(high_priority):
-        if msg["role"] == "assistant" and not last_assistant_msg:
-            last_assistant_msg = msg["content"]
-        elif msg["role"] == "user" and not last_user_msg:
-            last_user_msg = msg["content"]
-
-        if last_user_msg and last_assistant_msg:
-            break
-
-    if last_user_msg and last_assistant_msg:
-        return {
-            "question": last_user_msg,
-            "answer": last_assistant_msg
-        }
     return None
 
 
