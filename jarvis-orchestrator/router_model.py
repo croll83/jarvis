@@ -508,6 +508,25 @@ def e_avviso(testo: str) -> bool:
     return bool(_PROMEMORIA.search(testo) or (_SVEGLIA.search(testo) and _QUANDO.search(testo)))
 
 
+# "Sei sicuro?" detto della risposta appena data. Frase INTERA, non una parola dentro: "sei
+# sicuro che la porta sia chiusa?" e "verifica se il cancello e' chiuso" chiedono della casa.
+_RISPOSTA_DATA = (r"(?:(?:la|questa|quella|l['’]ultima|la tua)\s+(?:ultima\s+)?risposta(?:\s+(?:di\s+prima|precedente"
+                  r"|che\s+(?:mi\s+)?hai\s+dato))?|(?:quello|ciò|quanto)\s+che\s+(?:mi\s+)?hai\s+(?:appena\s+)?detto)")
+_VERIFICA = re.compile(
+    r"^(?:(?:ma|e|jarvis|scusa)[\s,]+)*(?:"
+    r"(?:ne\s+)?sei\s+(?:proprio\s+|davvero\s+)?sicur[oa](?:\s+(?:di|del|della)\s+(?:questo|risposta|" + _RISPOSTA_DATA + r"))?"
+    r"|(?:verifica|ricontrolla|controlla)(?:\s+(?:bene|meglio))?\s+(?:se\s+)?" + _RISPOSTA_DATA
+    + r"(?:\s+(?:è|e['’]|sia)\s+(?:giust|corrett|ver)[oa])?"
+    r"|(?:è|e['’])\s+(?:giust|corrett|ver)[oa]\s+" + _RISPOSTA_DATA +
+    r")[\s?!.]*$", re.I)
+
+
+def e_verifica(testo: str) -> bool:
+    """Chiede di verificare la risposta appena data: VERIFY_WITH_AI_AGENT, senza modello
+    (GLiNER e Qwen la prendevano per chiacchiera o per una frase incompleta)."""
+    return bool(testo and _VERIFICA.match(testo.strip()))
+
+
 def serve_strumento_esterno(testo: str, scopes: Optional[List[str]] = None) -> bool:
     """La frase richiede uno strumento esterno o piu' di un passo: AI_AGENT."""
     if not testo:
