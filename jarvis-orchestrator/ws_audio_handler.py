@@ -572,16 +572,9 @@ async def ws_audio_endpoint(
                             pass
                         await conn.audio_session.deliver_speech()
                     conn.end_audio_session()
-                    # No speech delivered → handle based on live session state
                     if not had_speech:
-                        if _is_device_in_live_session(device_id):
-                            # Live session: re-trigger listen instead of closing
-                            await conn.send_command({"type": "trigger_listen", "silent": True})
-                            logger.info(f"Device {device_id}: session timeout without speech → "
-                                        f"re-trigger (live session)")
-                        else:
-                            await conn.send_command({"type": "tts_done"})
-                            logger.info(f"Device {device_id}: session timeout without speech → tts_done")
+                        await conn.send_command({"type": "tts_done"})
+                        logger.info(f"Device {device_id}: session timeout without speech → tts_done")
                     if not is_persistent:
                         break  # Legacy mode: close after session ends
 
@@ -600,15 +593,9 @@ async def ws_audio_endpoint(
                                 pass
                             await conn.audio_session.deliver_speech()
                         conn.end_audio_session()
-                        # No speech delivered → handle based on live session state
                         if not had_speech:
-                            if _is_device_in_live_session(device_id):
-                                await conn.send_command({"type": "trigger_listen", "silent": True})
-                                logger.info(f"Device {device_id}: no-audio timeout → "
-                                            f"re-trigger (live session)")
-                            else:
-                                await conn.send_command({"type": "tts_done"})
-                                logger.info(f"Device {device_id}: no-audio timeout → tts_done")
+                            await conn.send_command({"type": "tts_done"})
+                            logger.info(f"Device {device_id}: no-audio timeout → tts_done")
                         if not is_persistent:
                             break
 
@@ -836,12 +823,8 @@ async def ws_audio_endpoint(
                             else:
                                 # Nothing captured (tap on silence) → don't hang the session.
                                 conn.end_audio_session()
-                                if _is_device_in_live_session(device_id):
-                                    await conn.send_command({"type": "trigger_listen", "silent": True})
-                                    logger.info(f"Device {device_id}: audio_flush without speech → re-trigger (live session)")
-                                else:
-                                    await conn.send_command({"type": "tts_done"})
-                                    logger.info(f"Device {device_id}: audio_flush without speech → tts_done")
+                                await conn.send_command({"type": "tts_done"})
+                                logger.info(f"Device {device_id}: audio_flush without speech → tts_done")
 
                     elif msg_type == "speaker_stop":
                         # Double-tap emergency stop: stop the speaker associated with this device
@@ -853,7 +836,7 @@ async def ws_audio_endpoint(
                             if get_live_session(device_id):
                                 logger.info(f"Device {device_id}: speaker_stop during live session — ending session")
                                 await end_live_session(device_id, reason="button_stop")
-                                # end_live_session handles tts_done via schedule_post_tts
+                                # end_live_session sends live_session_end and tts_done
                                 # Skip normal speaker_stop flow
                                 continue
                         except Exception as e:
@@ -985,7 +968,7 @@ async def ws_audio_endpoint(
             try:
                 from main import get_live_session, handle_hub_device_disconnect
                 _hub = get_live_session(device_id)
-                if _hub is not None and _hub.backend == "hub":
+                if _hub is not None:
                     _t = asyncio.create_task(handle_hub_device_disconnect(device_id, _hub.hub_call_id))
                     _disconnect_tasks.add(_t)
                     _t.add_done_callback(_disconnect_tasks.discard)
@@ -1385,40 +1368,22 @@ async def _flush_volume(device_id: str, immediate: bool = False):
 # Live session helpers
 # ---------------------------------------------------------------------------
 
-def _is_device_in_live_session(device_id: str) -> bool:
-    """Check if a device is currently in a live session (non-async, no import cycle).
+async def notify_live_session_start(device_id: str, payload: dict) -> bool:
+    """Tell the device (or its relay) to open the live session on the Voice Live Hub.
 
-    Conta solo le sessioni del turn-loop di oggi: in una sessione hub il device non
-    fa turni con l'orchestrator, e rilanciargli trigger_listen lo terrebbe in un loop
-    di ascolto inutile.
-    """
-    try:
-        from main import get_live_session
-        session = get_live_session(device_id)
-        return session is not None and session.backend != "hub"
-    except Exception:
-        return False
-
-
-async def notify_live_session_start(device_id: str, payload: Optional[dict] = None) -> bool:
-    """Notify device (and relay) that a live session is starting.
-
-    payload: messaggio arricchito del backend hub (backend/call_id/profile/.../hub);
-    None = il {"type": "live_session_start"} di oggi.
+    payload: main._hub_live_session_payload (backend, call_id, profile, hub address...).
     """
     device_id = device_id.upper().strip()
     async with _connections_lock:
         conn = _persistent_connections.get(device_id)
     if not conn:
         return False
-    result = await conn.send_command(payload or {"type": "live_session_start"})
+    result = await conn.send_command(payload)
     if result:
-        if payload and payload.get("backend") == "hub":
-            # Il device lascia il turno di attivazione ed entra in full-duplex con
-            # l'hub: niente tts_done/trigger_listen da mandargli per chiuderlo.
-            _open_turns.pop(_turn_key(device_id), None)
-        logger.info(f"notify_live_session_start({device_id}): sent"
-                    + (f" (hub, call_id={payload.get('call_id')})" if payload else ""))
+        # Il device lascia il turno di attivazione ed entra in full-duplex con
+        # l'hub: niente tts_done/trigger_listen da mandargli per chiuderlo.
+        _open_turns.pop(_turn_key(device_id), None)
+        logger.info(f"notify_live_session_start({device_id}): sent (call_id={payload.get('call_id')})")
     return result
 
 

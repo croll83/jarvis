@@ -245,7 +245,7 @@ breaker = HubBreaker()
 # Blocco dopo un ripiego
 # ---------------------------------------------------------------------------
 # Dentro il turno classico di ripiego da una wake fallita non si riprova il live per quel
-# device: "avvia una sessione live" in quel minuto va sulla sessione di oggi.
+# device: "avvia una sessione live" in quel minuto risponde che non e' disponibile.
 _fallback_until: Dict[str, float] = {}
 
 
