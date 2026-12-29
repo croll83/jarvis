@@ -1,14 +1,13 @@
-"""Live session on the Voice Live Hub (Phase 2): the orchestrator only opens and closes it.
+"""Live session on the Voice Live Hub: the orchestrator only opens and closes it.
 
-A device with a built-in speaker of an enabled type gets the enriched live_session_start
-(backend "hub", call_id, profile, name, hub address) and nothing else: no greeting, no
-trigger_listen, no turn loop. Devices that play on an Echo/soundbar go to the hub too (the
-session plays on the device itself, the room is muted: tests.test_live_room_mute);
-VOICE_LIVE_HUB_PORT=0 keeps today's session. The device ends a hub session with an inbound live_session_end; every end
-also closes the turn with tts_done, so the peers go back to IDLE. When the hub refused or
-was unreachable the session is converted in place to today's Hermes live session (no
-live_session_end). An audio turn that reaches the orchestrator during a hub session means
-the device left it: the session ends silently and the turn goes through the normal pipeline.
+A device of an enabled type gets the enriched live_session_start (backend "hub", call_id,
+profile, name, hub address) and nothing else: no greeting, no trigger_listen. The session
+plays on the device itself and the room is muted (tests.test_live_room_mute). The device ends
+it with an inbound live_session_end; every end also closes the turn with tts_done, so the
+peers go back to IDLE. There is no other kind of live session: when the hub is off, refuses
+or is unreachable, Jarvis says so and commands stay on the classic turn. An audio turn that
+reaches the orchestrator during a session means the device left it: the session ends silently
+and the turn goes through the normal pipeline.
 Announcements on the internal speaker are refused while a hub session is running.
 The device is a fake WebSocket that records what reaches it; TTS is a fake.
 
@@ -40,7 +39,7 @@ import internal_tts  # noqa: E402
 import main  # noqa: E402
 import tools_api  # noqa: E402
 import ws_audio_handler as wsh  # noqa: E402
-from integrations import STT_NO_SPEECH, STT_OK, SttResult  # noqa: E402
+from integrations import STT_NO_SPEECH, SttResult  # noqa: E402
 
 # Empty tables, as on first start: the normal pipeline reads the global preferences.
 database.init_db()
@@ -96,7 +95,8 @@ class _Base(unittest.IsolatedAsyncioTestCase):
             self.spoken.append(text)
 
         main.get_device_speaker_config = lambda _d: {
-            "device_type": self.device_type, "location_id": "albani20", "friendly_name": "Studio"}
+            "device_type": self.device_type, "location_id": "albani20", "friendly_name": "Studio",
+            "use_internal_speaker": True}
         main.speak = speak
         internal_tts.speak_to_device = speak_to_device
         config.VOICE_LIVE_HUB_PORT = self.hub_port
@@ -116,36 +116,32 @@ class _Base(unittest.IsolatedAsyncioTestCase):
         wsh._open_turns.pop(DEV, None)
         main._live_sessions.pop(DEV, None)
 
-    async def start(self, internal=True, speaker_id="u1", name="Marco", **kw):
+    async def start(self, speaker_id="u1", name="Marco", **kw):
         return await main.start_live_session(
             device_id=DEV, speaker_id=speaker_id, speaker_name=name, location_id="albani20",
-            room="Studio", media_player_id=None if internal else "media_player.echo_studio",
-            use_internal_speaker=internal, greeting="Ciao, sessione live attivata.", **kw)
+            room="Studio", **kw)
 
 
-class ForkDecision(_Base):
-    def test_internal_speaker_of_enabled_type_goes_to_the_hub(self):
+class Eligibility(_Base):
+    def test_enabled_types_go_to_the_hub(self):
         for device_type in ("AtomS3R", "AndroidPhone", "AndroidWear"):
             self.device_type = device_type
-            self.assertEqual(main._live_session_backend(DEV, True), "hub", device_type)
-
-    def test_external_speaker_goes_to_the_hub_too(self):
-        self.assertEqual(main._live_session_backend(DEV, False), "hub")
+            self.assertTrue(main._hub_available(DEV), device_type)
 
     def test_nabuvoice_when_enabled(self):
         self.device_type = "NabuVoice"
         config.VOICE_LIVE_HUB_DEVICE_TYPES = {"AtomS3R", "NabuVoice"}
-        self.assertEqual(main._live_session_backend(DEV, False), "hub")
+        self.assertTrue(main._hub_available(DEV))
 
-    def test_device_type_not_enabled_stays_on_todays_session(self):
+    def test_device_type_not_enabled_has_no_live_session(self):
         self.device_type = "NabuVoice"
-        self.assertEqual(main._live_session_backend(DEV, True), "orchestrator")
+        self.assertFalse(main._hub_available(DEV))
         main.get_device_speaker_config = lambda _d: None  # unconfigured device
-        self.assertEqual(main._live_session_backend(DEV, True), "orchestrator")
+        self.assertFalse(main._hub_available(DEV))
 
     def test_port_zero_turns_the_feature_off(self):
         config.VOICE_LIVE_HUB_PORT = 0
-        self.assertEqual(main._live_session_backend(DEV, True), "orchestrator")
+        self.assertFalse(main._hub_available(DEV))
 
 
 class HubSessionStart(_Base):
@@ -153,7 +149,6 @@ class HubSessionStart(_Base):
         wsh.open_turn(DEV)  # the "avvia una sessione live" turn
         session = await self.start()
 
-        self.assertEqual(session.backend, "hub")
         self.assertEqual(self.ws.types(), ["live_session_start"])
         msg = self.ws.sent[0]
         # Phase 3 adds origin, identified and offer_extra (additive: old peers ignore them);
@@ -204,71 +199,27 @@ class HubSessionStart(_Base):
         await self.start()
         self.assertNotIn(DEV, main._live_sessions)
 
-    async def test_pending_path_opens_a_hub_session_too(self):
-        """Unrecognised speaker: question, "si'", then the session opens on the hub."""
-        async def transcribe(_audio):
-            return SttResult(status=STT_OK, text="sì")
-        saved = main.transcribe_audio
-        main.transcribe_audio = transcribe
-        try:
-            ctx = {"speaker_id": None, "speaker_name": "Anonimo", "speaker_identified": False}
-            cfg = {"use_internal_speaker": True, "device_type": "AtomS3R"}
-            await main._activate_live_session(DEV, cfg, ctx, "albani20", "Studio")
-            self.assertIn(DEV, main._pending_live_sessions)
-            self.ws.sent.clear()
-            await main._handle_pending_live_session(DEV, b"\x10\x00" * 1600)
-        finally:
-            main.transcribe_audio = saved
-            main._pending_live_sessions.pop(DEV, None)
-        self.assertEqual(self.ws.types(), ["live_session_start"])
-        self.assertEqual(self.ws.sent[0]["backend"], "hub")
-        self.assertEqual(self.ws.sent[0]["name"], "Famiglia")
+class HubNotAvailable(_Base):
+    CTX = {"source": "AtomS3R", "device_id": DEV, "location": "albani20", "room": "Studio",
+           "speaker_identified": True, "speaker_id": "u1", "speaker_name": "Marco"}
 
+    async def activate(self):
+        await main._activate_live_session(
+            DEV, {**self.CTX, "device_config": main.get_device_speaker_config(DEV)})
 
-class FeatureOffIsUnchanged(_Base):
-    hub_port = 0
-
-    async def test_todays_start_greeting_and_listen(self):
-        session = await self.start()
-        self.assertEqual(session.backend, "orchestrator")
-        self.assertIsNone(session.hub_call_id)
-        self.assertEqual(self.ws.sent[0], {"type": "live_session_start"})
-        self.assertEqual(self.spoken, ["Ciao, sessione live attivata."])
-        self.assertEqual(self.ws.types()[-1], "trigger_listen")
-
-    async def test_todays_end_says_goodbye(self):
-        await self.start()
-        self.ws.sent.clear()
-        await main.end_live_session(DEV, reason="button_stop")
-        self.assertEqual(self.ws.types(), ["live_session_end", "tts_done"])
-        self.assertEqual(self.spoken[-1], "Sessione live terminata.")
-
-
-class ExternalSpeaker(_Base):
-    async def test_external_speaker_with_the_hub_on_opens_a_hub_session(self):
-        session = await self.start(internal=False)
-        self.assertEqual(session.backend, "hub")
-        self.assertEqual(self.ws.types(), ["live_session_start"])
-        self.assertEqual(self.ws.sent[0]["backend"], "hub")
-        self.assertEqual(self.spoken, [])  # nothing on the Echo
-
-    async def test_fallback_of_an_external_speaker_device_speaks_on_the_echo(self):
-        hub = await self.start(internal=False)
-        self.ws.sent.clear()
-        await main.handle_device_live_session_end(DEV, hub.hub_call_id, "hub_rejected")
-        session = main._live_sessions[DEV]
-        self.assertEqual(session.backend, "orchestrator")
-        self.assertFalse(session.use_internal_speaker)
-        self.assertEqual(session.media_player_id, "media_player.echo_studio")
-        self.assertEqual(self.ws.sent[0], {"type": "live_session_start"})
-        self.assertEqual(self.spoken, ["Ciao Marco, sessione live attivata."])
-
-    async def test_external_speaker_with_the_hub_off_keeps_todays_session(self):
+    async def test_hub_off_is_said_and_the_turn_is_closed(self):
         config.VOICE_LIVE_HUB_PORT = 0
-        session = await self.start(internal=False)
-        self.assertEqual(session.backend, "orchestrator")
-        self.assertEqual(self.ws.sent[0], {"type": "live_session_start"})
-        self.assertEqual(self.spoken, ["Ciao, sessione live attivata."])
+        wsh.open_turn(DEV)
+        await self.activate()
+        self.assertNotIn(DEV, main._live_sessions)
+        self.assertEqual(self.spoken, [main._VOICE_MSG_LIVE_UNAVAILABLE])
+        self.assertEqual(self.ws.types(), ["tts_done"])
+        self.assertFalse(wsh.is_turn_open(DEV))
+
+    async def test_hub_on_opens_the_session(self):
+        await self.activate()
+        self.assertEqual(self.ws.types(), ["live_session_start"])
+        self.assertEqual(self.spoken, [])
 
 
 class HubSessionEnd(_Base):
@@ -297,14 +248,13 @@ class HubSessionEnd(_Base):
         saved = main.transcribe_audio
         main.transcribe_audio = transcribe
         try:
-            session = await self.start()
+            await self.start()
             self.ws.sent.clear()
             wsh.open_turn(DEV)
             await main._process_ws_audio(DEV, b"\x10\x00" * 1600)
         finally:
             main.transcribe_audio = saved
         self.assertNotIn(DEV, main._live_sessions)
-        self.assertEqual(session.turn_count, 0)
         self.assertTrue(stt_calls, "the turn did not reach the normal pipeline")
         types = self.ws.types()
         # the session ends silently, without closing the turn; the normal pipeline closes it
@@ -323,17 +273,6 @@ class HubSessionEnd(_Base):
 
 
 class NoAnnouncementsDuringAHubSession(_Base):
-    async def test_hub_session_is_not_a_turn_loop_session(self):
-        await self.start()
-        self.assertTrue(main.has_hub_live_session(DEV))
-        self.assertFalse(wsh._is_device_in_live_session(DEV))
-
-    async def test_todays_session_still_counts_as_live(self):
-        config.VOICE_LIVE_HUB_PORT = 0
-        await self.start()
-        self.assertFalse(main.has_hub_live_session(DEV))
-        self.assertTrue(wsh._is_device_in_live_session(DEV))
-
     async def test_speak_to_device_refuses_without_touching_the_device(self):
         real_speak_to_device = next(v for o, n, v in self._saved
                                     if o is internal_tts and n == "speak_to_device")
@@ -428,7 +367,6 @@ class InboundLiveSessionEnd(_Base):
         self.assertEqual(self.spoken, [])
         self.assertEqual(self.ws.sent, [])  # no TTS frames, no tts_done
 
-
     async def test_stale_call_id_is_ignored(self):
         session = await self.start()
         self.ws.sent.clear()
@@ -436,56 +374,44 @@ class InboundLiveSessionEnd(_Base):
         self.assertIs(main._live_sessions.get(DEV), session)
         self.assertEqual(self.ws.sent, [])
 
-    async def test_todays_session_is_not_touched(self):
-        config.VOICE_LIVE_HUB_PORT = 0
-        session = await self.start()
-        self.ws.sent.clear()
-        await main.handle_device_live_session_end(DEV, None, "button")
-        self.assertIs(main._live_sessions.get(DEV), session)
-        self.assertEqual(self.ws.sent, [])
+    async def test_failure_is_said_out_loud_and_the_turn_is_closed(self):
+        for reason in ("hub_rejected", "hub_unreachable", "error"):
+            session = await self.start()
+            self.ws.sent.clear()
+            self.spoken.clear()
+            await main.handle_device_live_session_end(DEV, session.hub_call_id, reason)
+            self.assertNotIn(DEV, main._live_sessions, reason)
+            self.assertEqual(self.spoken, [main._VOICE_MSG_LIVE_UNAVAILABLE], reason)
+            self.assertEqual(self.ws.types(), ["live_session_end", "tts_done"], reason)
 
-    async def assert_converted_in_place(self, hub):
-        session = main._live_sessions.get(DEV)
-        self.assertIsNotNone(session)
-        self.assertEqual(session.backend, "orchestrator")
-        self.assertIsNone(session.hub_call_id)
-        self.assertEqual((session.user_id, session.speaker_name, session.room),
-                         (hub.user_id, hub.speaker_name, hub.room))
-        # no live_session_end and no tts_done: today's start, greeting, listen
-        self.assertEqual(self.ws.types(), ["live_session_start", "trigger_listen"])
-        self.assertEqual(self.ws.sent[0], {"type": "live_session_start"})
-
-    async def test_hub_rejected_converts_to_todays_session(self):
-        hub = await self.start()
-        self.ws.sent.clear()
-        await main.handle_device_live_session_end(DEV, hub.hub_call_id, "hub_rejected")
-        await self.assert_converted_in_place(hub)
-        self.assertEqual(self.spoken, ["Ciao Marco, sessione live attivata."])
-
-    async def test_hub_unreachable_through_the_ws_converts_to_todays_session(self):
-        hub = await self.start()
-        ws = await self.drive({"type": "live_session_end", "call_id": hub.hub_call_id,
-                               "reason": "hub_unreachable"})
-        session = main._live_sessions.get(DEV)
-        self.assertEqual(session.backend, "orchestrator")
-        self.assertEqual(ws.types(), ["live_session_start", "trigger_listen"])
-
-    async def test_error_converts_to_todays_session(self):
-        # The Atom could not enter duplex, or the app has no microphone, after the hub accepted
-        hub = await self.start()
-        self.ws.sent.clear()
-        await main.handle_device_live_session_end(DEV, hub.hub_call_id, "error")
-        await self.assert_converted_in_place(hub)
-        self.assertEqual(self.spoken, ["Ciao Marco, sessione live attivata."])
-
-    async def test_error_without_call_id_converts_to_todays_anonymous_session(self):
-        hub = await self.start(speaker_id=None, name="Anonimo")
-        self.ws.sent.clear()
+    async def test_failure_after_the_hub_had_accepted_is_an_interruption(self):
+        session = await self.start(speaker_id=None, name="Sconosciuto")
+        await main.handle_live_session_active(DEV, session.hub_call_id)
         await main.handle_device_live_session_end(DEV, "", "error")
-        await self.assert_converted_in_place(hub)
-        self.assertEqual(self.spoken, ["Sessione live anonima attivata."])
+        self.assertEqual(self.spoken, [main._VOICE_MSG_LIVE_INTERRUPTED])
 
-    async def test_hub_unreachable_on_a_disconnected_device_does_not_fall_back(self):
+    async def test_the_turn_is_closed_even_if_the_warning_cannot_be_spoken(self):
+        async def broken(*a, **k):
+            raise RuntimeError("no voice")
+        saved = main.deliver_final_response
+        main.deliver_final_response = broken
+        try:
+            session = await self.start()
+            self.ws.sent.clear()
+            await main.handle_device_live_session_end(DEV, session.hub_call_id, "hub_rejected")
+        finally:
+            main.deliver_final_response = saved
+        self.assertEqual(self.ws.types(), ["live_session_end", "tts_done"])
+
+    async def test_hub_unreachable_through_the_ws(self):
+        session = await self.start()
+        ws = await self.drive({"type": "live_session_end", "call_id": session.hub_call_id,
+                               "reason": "hub_unreachable"})
+        self.assertNotIn(DEV, main._live_sessions)
+        self.assertEqual(ws.types(), ["live_session_end", "tts_done"])
+        self.assertEqual(self.spoken, [main._VOICE_MSG_LIVE_UNAVAILABLE])
+
+    async def test_hub_unreachable_on_a_disconnected_device_says_nothing(self):
         hub = await self.start()
         wsh._persistent_connections.pop(DEV, None)
         await main.handle_device_live_session_end(DEV, hub.hub_call_id, "hub_unreachable")
@@ -521,10 +447,9 @@ class MonitorExemption(_Base):
             main.end_live_session = saved
         return ended
 
-    async def test_hub_session_is_exempt_from_inactivity(self):
+    async def test_hub_session_has_no_inactivity_timeout(self):
         session = await self.start()
-        session.last_activity = time.time() - 10 * session.max_inactivity_s
-        session.started_at = time.time() - 1000  # past today's 900 s cap too
+        session.started_at = time.time() - 1000  # silence is the hub's business
         self.assertEqual(await self.run_monitor_once(), [])
         self.assertIn(DEV, main._live_sessions)
 
@@ -532,13 +457,6 @@ class MonitorExemption(_Base):
         session = await self.start()
         session.started_at = time.time() - config.VOICE_LIVE_HUB_MAX_S - 1
         self.assertEqual(await self.run_monitor_once(), [(DEV, "max_duration")])
-
-    async def test_todays_session_still_times_out_on_inactivity(self):
-        config.VOICE_LIVE_HUB_PORT = 0
-        session = await self.start()
-        session.last_activity = time.time() - session.max_inactivity_s - 1
-        self.assertEqual(await self.run_monitor_once(), [(DEV, "inactivity_timeout")])
-
 
 if __name__ == "__main__":
     unittest.main()

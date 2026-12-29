@@ -910,7 +910,7 @@ app = FastAPI(title="Jarvis Core Orchestrator", lifespan=lifespan)
 # Protegge gli endpoint usati dal firmware. Se DEVICE_API_TOKEN è vuoto,
 # l'autenticazione è disabilitata (retrocompatibilità).
 DEVICE_AUTH_PATHS = {
-    "/voice_command", "/voice_stream", "/device_config", "/device_status", "/heartbeat",
+    "/voice_stream", "/device_config", "/device_status", "/heartbeat",
     "/device/config", "/device/heartbeat",
     "/room_temperature", "/speaker/suppress", "/speaker/restore", "/speaker/suppressed",
     "/speaker/volume_change",
@@ -1215,14 +1215,11 @@ async def clear_speaking_state_after_delay(room: str, delay_seconds: float = Non
 
 
 # ===========================================================================
-# LIVE SESSION — Continuous conversation mode
+# LIVE SESSION — full-duplex con Gemini Live sul Voice Live Hub
 # ===========================================================================
-# In live session, the device stays in a persistent conversation loop:
-# - No wakeword between turns (trigger_listen after every TTS)
-# - No speaker ID (locked to the user who activated the session)
-# - No Qwen routing (everything goes straight to AI Agent)
-# - Concise prompt forces short, direct responses
-# - Session ends via voice command, button (speaker_stop), or timeout
+# L'orchestrator apre e chiude la sessione, dice al device dove sta l'hub e tiene muti gli
+# speaker della stanza; audio, turni e saluti vanno diretti fra device e hub. Senza hub non
+# c'e' sessione live: i comandi restano sul turno classico (wake word, STT, routing).
 
 @dataclass
 class LiveSession:
@@ -1231,18 +1228,8 @@ class LiveSession:
     speaker_name: str              # speaker name locked at activation
     location_id: str
     room: str
-    media_player_id: Optional[str]  # None when using internal speaker
-    use_internal_speaker: bool
-    ai_agent_session_user: str     # stable AI Agent session key
     started_at: float = field(default_factory=time.time)
-    last_activity: float = field(default_factory=time.time)
-    turn_count: int = 0
-    stt_failures: int = 0             # guasti STT consecutivi (vedi handle_live_session_turn)
-    max_inactivity_s: float = 300.0   # 5 min silence → auto-close
-    max_duration_s: float = 900.0     # 15 min absolute cap
-    # "orchestrator" = turn-loop di oggi; "hub" = full-duplex su Gemini Live via Voice Live Hub
-    # (l'audio non passa di qui, vedi _live_session_backend)
-    backend: str = "orchestrator"
+    max_duration_s: float = field(default_factory=lambda: config.VOICE_LIVE_HUB_MAX_S)  # tetto di sicurezza
     hub_call_id: Optional[str] = None
     # Fase 3 (sez. 19): da dove nasce la sessione hub. "phrase" = "avvia una sessione live"
     # (la stanza si muta al live_session_start, come in Fase 2); "wake" | "tap" = live_start
@@ -1263,22 +1250,6 @@ class LiveSession:
 
 _live_sessions: Dict[str, LiveSession] = {}
 
-
-@dataclass
-class PendingLiveSession:
-    """Pre-session negotiation state when speaker is not recognized."""
-    device_id: str
-    device_config: Optional[dict]
-    speaker_ctx: dict
-    location: str
-    room: str
-    created_at: float = field(default_factory=time.time)
-    attempts: int = 0
-    max_attempts: int = 2
-    timeout_s: float = 30.0
-
-
-_pending_live_sessions: Dict[str, PendingLiveSession] = {}
 
 # Lightweight multi-turn AI Agent tracker.
 # Quando AI Agent chiede chiarimenti (?), il prossimo voice/telegram input bypassa routing.
@@ -1345,11 +1316,6 @@ def _frase_conferma_l3(action: str, description: str) -> str:
     return f"Per sicurezza: confermi di {verbo} {description}?"
 
 
-# Keyword sets for pending session confirmation
-_CONFIRM_YES = {"sì", "si", "ok", "vai", "certo", "procedi", "avvia", "yes", "sí"}
-_CONFIRM_NO = {"no", "annulla", "lascia", "niente", "stop", "esci"}
-_RETRY_ID = {"sono", "riconoscimi", "riconoscere", "prova", "riprova", "identifica", "identificami"}
-
 # Voice session instructions are now in AI Agent SOUL.md.
 # The orchestrator sends a structured [VOICE_SESSION] block in the `instructions`
 # field of /v1/responses, and SOUL.md defines per-hint behavior rules.
@@ -1406,240 +1372,40 @@ def _is_live_session_deactivation(text: str) -> bool:
     return any(kw_set <= words for kw_set in _LIVE_SESSION_DEACTIVATE_KEYWORDS)
 
 
-async def _activate_live_session(
-    device_id: str,
-    device_config: Optional[dict],
-    speaker_ctx: dict,
-    location: str,
-    room: str,
-):
-    """Resolve speaker and start live session. Used by both keyword fast-path and Qwen routing.
+_VOICE_MSG_LIVE_UNAVAILABLE = "In questo momento la sessione live non è disponibile. Per i comandi ci sono."
+_VOICE_MSG_LIVE_INTERRUPTED = "La sessione live si è interrotta. Per i comandi ci sono."
 
-    If speaker is recognized → immediate start with personalized greeting.
-    If not recognized → enter pending state, ask for confirmation.
+
+async def _activate_live_session(device_id: str, context: dict) -> None:
+    """"Avvia una sessione live" detto in un turno classico: apre la sessione sull'hub.
+
+    Chi non e' stato riconosciuto entra come "Famiglia", come dalla wake word: l'hub ha il
+    tool per identificarlo a voce. Senza hub lo si dice, e il turno si chiude li'.
     """
-    _use_internal = device_config.get("use_internal_speaker", False) if device_config else False
-    target_speaker = None
-    if not _use_internal:
-        if device_config:
-            target_speaker = device_config.get("output_speaker")
-        if not target_speaker:
-            room_speakers_map = get_room_speakers(location)
-            target_speaker = room_speakers_map.get(room, None)
-
-    if not (target_speaker or _use_internal or _live_session_backend(device_id) == "hub"):
-        logger.warning(f"Live session: no speaker found for {device_id}, cannot activate")
-        from ws_audio_handler import notify_tts_done
-        await notify_tts_done(device_id)
+    if not _hub_available(device_id):
+        logger.warning(f"🎙️ Live session: hub non disponibile per {device_id}, lo dico")
+        await deliver_final_response(_VOICE_MSG_LIVE_UNAVAILABLE, context, sound_type="negative")
         return
-
-    # Speaker recognized → immediate start with greeting.
-    # Device idoneo all'hub senza alcuno speaker per i turni normali: la domanda
-    # "vuoi una sessione anonima?" non avrebbe dove suonare (speak su None) e il device
-    # resterebbe appeso, quindi si parte subito come anonimo (l'hub saluta lui).
-    if not speaker_ctx.get("speaker_identified") and not (target_speaker or _use_internal):
-        logger.info(f"🎙️ Live session: speaker non riconosciuto su {device_id} senza speaker "
-                    f"per la conferma, avvio anonimo sull'hub")
-        await start_live_session(
-            device_id=device_id,
-            speaker_id=speaker_ctx.get("speaker_id"),
-            speaker_name=speaker_ctx.get("speaker_name", "Anonimo"),
-            location_id=location,
-            room=room,
-            media_player_id=None,
-            use_internal_speaker=False,
-            greeting="Sessione live anonima attivata.",
-        )
-        return
-    if speaker_ctx.get("speaker_identified"):
-        name = speaker_ctx.get("speaker_name", "")
-        greeting = f"Ciao {name}, sessione live attivata."
-        await start_live_session(
-            device_id=device_id,
-            speaker_id=speaker_ctx.get("speaker_id"),
-            speaker_name=name,
-            location_id=location,
-            room=room,
-            media_player_id=target_speaker,
-            use_internal_speaker=_use_internal,
-            greeting=greeting,
-        )
-        return
-
-    # Speaker NOT recognized → pending state, ask for confirmation
-    pending = PendingLiveSession(
+    known = bool(context.get("speaker_identified"))
+    await start_live_session(
         device_id=device_id,
-        device_config=device_config,
-        speaker_ctx=speaker_ctx,
-        location=location,
-        room=room,
+        speaker_id=context.get("speaker_id") if known else None,
+        speaker_name=context.get("speaker_name", "") if known else "Sconosciuto",
+        location_id=context.get("location", ""),
+        room=context.get("room", ""),
     )
-    _pending_live_sessions[device_id] = pending
-    logger.info(f"🎙️ Live session PENDING: speaker not recognized for {device_id}, asking confirmation")
-
-    # TTS question + trigger listen for response
-    question = "Non ti ho riconosciuto. Vuoi avviare una sessione live anonima?"
-    if _use_internal:
-        from internal_tts import speak_to_device
-        await speak_to_device(question, device_id)
-        await asyncio.sleep(0.15)
-        await trigger_device_listen(device_id, silent=True)
-    else:
-        await speak(question, target_speaker, location)
-        schedule_post_tts(
-            media_player_id=target_speaker,
-            location_id=location,
-            room=room,
-            device_id=device_id,
-            is_multi_turn=True,
-            text_length=len(question),
-        )
 
 
-async def _handle_pending_live_session(device_id: str, audio_bytes: bytes):
-    """Handle audio response during pre-live-session speaker verification.
-
-    Called from _process_ws_audio() when device has a pending live session.
-    Processes the user's yes/no/re-id response.
-    """
-    pending = _pending_live_sessions.get(device_id)
-    if not pending:
-        # Sparita fra la consegna dell'audio e adesso: il device aspetta comunque
-        from ws_audio_handler import notify_tts_done
-        await notify_tts_done(device_id)
-        return
-
-    # Check timeout
-    if time.time() - pending.created_at > pending.timeout_s:
-        logger.info(f"🎙️ Pending live session TIMEOUT for {device_id}")
-        _pending_live_sessions.pop(device_id, None)
-        from ws_audio_handler import notify_tts_done
-        await notify_tts_done(device_id)
-        return
-
-    # Audio normalize → STT
-    import numpy as _np_pend
-    _raw = _np_pend.frombuffer(audio_bytes, dtype=_np_pend.int16).astype(_np_pend.float32)
-    _peak = _np_pend.max(_np_pend.abs(_raw))
-    if _peak > 0:
-        _gain = min(28000.0 / _peak, 20.0)
-        _raw = (_raw * _gain).clip(-32768, 32767)
-    clean_audio = _raw.astype(_np_pend.int16).tobytes()
-
-    stt = await transcribe_audio(clean_audio)
-
-    _use_internal = pending.device_config.get("use_internal_speaker", False) if pending.device_config else False
-
-    # Helper: send TTS + trigger listen for this pending session
-    async def _pending_tts_and_listen(msg: str):
-        if _use_internal:
-            from internal_tts import speak_to_device
-            await speak_to_device(msg, device_id)
-            await asyncio.sleep(0.15)
-            await trigger_device_listen(device_id, silent=True)
-        else:
-            target = pending.device_config.get("output_speaker") if pending.device_config else None
-            if not target:
-                room_speakers_map = get_room_speakers(pending.location)
-                target = room_speakers_map.get(pending.room)
-            if target:
-                await speak(msg, target, pending.location)
-                schedule_post_tts(
-                    media_player_id=target, location_id=pending.location,
-                    room=pending.room, device_id=device_id,
-                    is_multi_turn=True, text_length=len(msg),
-                )
-
-    # Helper: resolve speaker and start session
-    async def _start_with_ctx(ctx: dict, greet: Optional[str] = None):
-        _pending_live_sessions.pop(device_id, None)
-        target = pending.device_config.get("output_speaker") if pending.device_config else None
-        if not target and not _use_internal:
-            room_speakers_map = get_room_speakers(pending.location)
-            target = room_speakers_map.get(pending.room)
-        await start_live_session(
-            device_id=device_id,
-            speaker_id=ctx.get("speaker_id"),
-            speaker_name=ctx.get("speaker_name", "Anonimo"),
-            location_id=pending.location,
-            room=pending.room,
-            media_player_id=target,
-            use_internal_speaker=_use_internal,
-            greeting=greet,
-        )
-
-    if not stt.ok:
-        if stt.status == STT_UNAVAILABLE:
-            # Riaprire il microfono in silenzio con la STT giu' e' un loop muto:
-            # l'utente riparla, fallisce di nuovo, e nessuno gli dice perche'.
-            logger.error(f"🎙️ Pending live session: STT non disponibile ({stt.detail}) → avviso")
-            await _pending_tts_and_listen(_VOICE_MSG_STT_UNAVAILABLE)
-        else:
-            logger.info(f"🎙️ Pending live session: nessun parlato ({stt.status}), re-triggering listen")
-            await trigger_device_listen(device_id, silent=True)
-        return
-
-    text = stt.text
-    logger.info(f"🎙️ Pending live session response from {device_id}: '{text}'")
-    words = set(text.lower().split())
-
-    # Check for re-identification request ("sono Marco", "riconoscimi", "prova")
-    if words & _RETRY_ID:
-        pending.attempts += 1
-        logger.info(f"🎙️ Pending live session: re-ID attempt #{pending.attempts}")
-
-        # Run speaker ID on THIS audio (the user just spoke to identify themselves)
-        loop = asyncio.get_running_loop()
-        new_ctx = await loop.run_in_executor(None, build_speaker_context, audio_bytes, "AtomS3R")
-
-        if new_ctx.get("speaker_identified"):
-            name = new_ctx.get("speaker_name", "")
-            logger.info(f"🎙️ Re-ID successful: {name}")
-            await _start_with_ctx(new_ctx, f"Ciao {name}, sessione live attivata.")
-        elif pending.attempts >= pending.max_attempts:
-            logger.info(f"🎙️ Re-ID failed after {pending.attempts} attempts, starting anonymous")
-            await _start_with_ctx(pending.speaker_ctx, "Non riesco a riconoscerti. Sessione avviata come anonimo.")
-        else:
-            await _pending_tts_and_listen("Ancora non ti riconosco. Prova di nuovo, oppure di' sì per una sessione anonima.")
-        return
-
-    # Check for "no" / reject
-    if words & _CONFIRM_NO:
-        logger.info(f"🎙️ Pending live session REJECTED by user for {device_id}")
-        _pending_live_sessions.pop(device_id, None)
-        if _use_internal:
-            from internal_tts import speak_to_device
-            await speak_to_device("Ok, annullato.", device_id)
-            await asyncio.sleep(0.15)
-        from ws_audio_handler import notify_tts_done
-        await notify_tts_done(device_id)
-        return
-
-    # "sì" or any other response → start anonymous session
-    logger.info(f"🎙️ Pending live session ACCEPTED (anonymous) for {device_id}")
-    await _start_with_ctx(pending.speaker_ctx, "Sessione live anonima attivata.")
-
-
-def _live_session_backend(device_id: str, use_internal_speaker: bool = False) -> str:
-    """Decide UNA volta all'apertura chi conduce la sessione live.
-
-    "hub" se l'hub e' configurato (porta != 0) e il device e' di un tipo abilitato e non
-    escluso, a prescindere da use_internal_speaker: la sessione hub suona sempre sul device
-    stesso (Atom+Echo Base, NabuVoice col suo DAC, telefono, orologio), e per tutta la
-    sessione gli speaker della stanza restano muti (live_room_mute). use_internal_speaker
-    continua a decidere l'uscita dei turni normali e del ripiego sul turn-loop di oggi.
-    """
-    if not _hub_eligible(device_id):
-        return "orchestrator"
-    if live_wake.fallback_blocked(device_id):
-        # Turno classico di ripiego da una wake/tap fallita: per un minuto niente hub
-        # per questo device (19.7), "avvia una sessione live" va sulla sessione di oggi.
-        return "orchestrator"
-    return "hub"
+def _hub_available(device_id: str) -> bool:
+    """La sessione live si puo' aprire adesso: device idoneo all'hub, e nessun ripiego
+    appena fatto da una wake/tap fallita (per un minuto quel device non riprova, 19.7)."""
+    return _hub_eligible(device_id) and not live_wake.fallback_blocked(device_id)
 
 
 def _hub_eligible(device_id: str) -> bool:
-    """Hub configurato (porta != 0) e device di un tipo abilitato e non escluso."""
+    """Hub configurato (porta != 0) e device di un tipo abilitato e non escluso, a prescindere
+    da use_internal_speaker: la sessione suona sempre sul device stesso (Atom+Echo Base,
+    NabuVoice col suo DAC, telefono, orologio) e gli speaker della stanza restano muti."""
     if not config.VOICE_LIVE_HUB_PORT or not config.VOICE_LIVE_HUB_HOST:
         return False
     if (device_id or "").upper().strip() in config.VOICE_LIVE_HUB_EXCLUDE_DEVICES:
@@ -1649,8 +1415,8 @@ def _hub_eligible(device_id: str) -> bool:
     return device_type in config.VOICE_LIVE_HUB_DEVICE_TYPES
 
 
-# Nomi segnaposto di uno speaker non riconosciuto (build_speaker_context, sessione
-# pending): con questi lo speaker e' ignoto anche se speaker_id e' valorizzato
+# Nomi segnaposto di uno speaker non riconosciuto (build_speaker_context): con questi lo
+# speaker e' ignoto anche se speaker_id e' valorizzato
 # (es. device forzato su un utente cancellato).
 _UNKNOWN_SPEAKER_NAMES = {"sconosciuto", "anonimo"}
 
@@ -1722,42 +1488,24 @@ async def start_live_session(
     speaker_name: str,
     location_id: str,
     room: str,
-    media_player_id: Optional[str],
-    use_internal_speaker: bool = False,
-    greeting: Optional[str] = None,
-    backend: Optional[str] = None,
     origin: str = "phrase",
     req_id: Optional[str] = None,
     command: bool = False,
     requested_at: Optional[float] = None,
     via: Optional[str] = None,
 ) -> LiveSession:
-    """Create and register a new live session for a device.
+    """Registra una sessione live e dice al device di aprire la connessione all'hub.
 
-    backend=None decide qui (_live_session_backend); "orchestrator" forza il turn-loop
-    di oggi (ripiego quando l'hub rifiuta o non e' raggiungibile).
     origin "wake" | "tap" (live_start, Fase 3): la stanza NON si muta qui ma al
     live_session_active del peer, cosi' un tentativo fallito non muta e smuta niente.
     """
-    # Clean up any pending session for this device
-    _pending_live_sessions.pop(device_id, None)
-
-    # Build stable session key (same logic as _handle_ai_agent_voice).
-    # Uses speaker name for identified users, room for anonymous.
-    if speaker_name and speaker_name != "Sconosciuto":
-        session_user = speaker_name.lower()
-    else:
-        session_user = room.lower()
-
     session = LiveSession(
         device_id=device_id,
         user_id=speaker_id,
         speaker_name=speaker_name,
         location_id=location_id,
         room=room,
-        media_player_id=media_player_id,
-        use_internal_speaker=use_internal_speaker,
-        ai_agent_session_user=session_user,
+        hub_call_id=uuid.uuid4().hex[:8],
         origin=origin,
         req_id=req_id,
         identified=_speaker_known(speaker_id, speaker_name),
@@ -1765,135 +1513,56 @@ async def start_live_session(
         requested_at=requested_at,
         via=via,
     )
-    if backend is None:
-        backend = _live_session_backend(device_id, use_internal_speaker)
     _prev = _live_sessions.get(device_id)
-    if _prev is not None and _prev.backend == "hub" and backend != "hub":
-        await _end_room_mute(device_id, "session_replaced")
-    if backend == "hub":
-        session.backend = "hub"
-        session.hub_call_id = uuid.uuid4().hex[:8]
-        session.max_duration_s = config.VOICE_LIVE_HUB_MAX_S
     _live_sessions[device_id] = session
 
     logger.info(f"🎙️ Live session STARTED: device={device_id}, room={room}, "
-                f"speaker={speaker_name}, session_user={session_user}, "
-                f"internal_speaker={use_internal_speaker}, backend={session.backend}"
-                + (f", call_id={session.hub_call_id}" if session.hub_call_id else ""))
+                f"speaker={speaker_name}, call_id={session.hub_call_id}")
 
-    # Notify device + wakeword server relay
+    # Saluto, ascolto e turni li fa Gemini via hub: qui solo il comando al device
+    # (o al suo wakeword-server), che apre la connessione all'hub.
     from ws_audio_handler import notify_live_session_start
-    if session.backend == "hub":
-        # Saluto, ascolto e turni li fa Gemini via hub: qui solo il comando al device
-        # (o al suo wakeword-server), che apre la connessione all'hub.
-        if not await notify_live_session_start(device_id, _hub_live_session_payload(session)):
-            logger.warning(f"🎙️ Live session hub: {device_id} non raggiungibile, sessione annullata")
-            _live_sessions.pop(device_id, None)
-            if _prev is not None and _prev.backend == "hub":
-                # La sessione hub sostituita teneva la stanza muta: senza sessione si smuta
-                await _end_room_mute(device_id, "session_replaced")
-            return session
-        if session.origin in _LIVE_REQUEST_TRIGGERS:
-            # Wake/tap: la stanza si muta solo quando l'hub ha accettato (live_session_active)
-            return session
-        # Gli speaker della stanza restano muti per tutta la sessione (in background:
-        # l'apertura non aspetta Home Assistant).
-        _start_room_mute(session)
+    if not await notify_live_session_start(device_id, _hub_live_session_payload(session)):
+        logger.warning(f"🎙️ Live session: {device_id} non raggiungibile, sessione annullata")
+        _live_sessions.pop(device_id, None)
+        if _prev is not None:
+            # La sessione sostituita teneva la stanza muta: senza sessione si smuta
+            await _end_room_mute(device_id, "session_replaced")
         return session
-    await notify_live_session_start(device_id)
-
-    # Confirm via TTS
-    confirm_msg = greeting or "Sessione live attivata. Parla pure."
-    if use_internal_speaker:
-        from internal_tts import speak_to_device
-        success, duration = await speak_to_device(confirm_msg, device_id)
-        # Small delay for audio flush, then trigger first listen
-        await asyncio.sleep(0.15)
-        await trigger_device_listen(device_id, silent=True)
-    else:
-        await speak(confirm_msg, media_player_id, location_id)
-        text_length = len(confirm_msg)
-        schedule_post_tts(
-            media_player_id=media_player_id,
-            location_id=location_id,
-            room=room,
-            device_id=device_id,
-            is_multi_turn=True,
-            text_length=text_length,
-        )
-
+    if session.origin not in _LIVE_REQUEST_TRIGGERS:
+        # Gli speaker della stanza restano muti per tutta la sessione (in background:
+        # l'apertura non aspetta Home Assistant). Da wake o tap la stanza si muta solo
+        # quando l'hub ha accettato (live_session_active).
+        _start_room_mute(session)
     return session
 
 
 async def end_live_session(device_id: str, reason: str = "unknown", close_turn: bool = True):
-    """End a live session and notify the user.
+    """Chiude la sessione live e smuta la stanza. Nessun commiato: la voce e' Gemini.
 
-    close_turn vale solo per le sessioni hub: True = dopo il live_session_end anche
-    tts_done, cosi' ogni peer chiude il turno e torna IDLE (il wakeword-server torna in
-    ascolto della wake word solo su tts_done). False solo se il chiamante prosegue
-    sullo stesso turno (turno arrivato durante la sessione hub, vedi _process_ws_audio_turn).
+    close_turn: True = dopo il live_session_end anche tts_done, cosi' ogni peer chiude il
+    turno e torna IDLE (il wakeword-server torna in ascolto della wake word solo su
+    tts_done). False solo se il chiamante prosegue sullo stesso turno (turno arrivato
+    durante la sessione, avviso a voce subito dopo).
     """
     session = _live_sessions.pop(device_id, None)
     if not session:
         return
 
-    duration = time.time() - session.started_at
-
-    # Notify device + wakeword server relay
-    from ws_audio_handler import notify_live_session_end
+    # Il live_session_end fa chiudere al device (o al wakeword-server) la connessione all'hub
+    from ws_audio_handler import notify_live_session_end, notify_tts_done
     await notify_live_session_end(device_id)
-
-    if session.backend == "hub":
-        # Nessun commiato: la voce della sessione e' Gemini. Il live_session_end appena
-        # mandato fa chiudere al device (o al wakeword-server) la connessione all'hub.
-        if close_turn:
-            from ws_audio_handler import notify_tts_done
-            await notify_tts_done(device_id)
-        logger.info(f"🎙️ Live session ENDED (hub): device={device_id}, reason={reason}, "
-                    f"call_id={session.hub_call_id}, duration={duration:.0f}s")
-        await _end_room_mute(device_id, reason)
-        return
-
-    # Notify user based on reason
-    goodbye_messages = {
-        "voice_command": "Sessione live terminata.",
-        "inactivity_timeout": "Sessione live terminata per inattività.",
-        "max_duration": "Sessione live terminata, tempo massimo raggiunto.",
-        "button_stop": "Sessione live terminata.",
-    }
-    msg = goodbye_messages.get(reason, "Sessione live terminata.")
-
-    try:
-        if session.use_internal_speaker:
-            from internal_tts import speak_to_device
-            success, _tts_dur = await speak_to_device(msg, device_id)
-            await asyncio.sleep(0.15)
-            from ws_audio_handler import notify_tts_done
-            await notify_tts_done(device_id)
-        else:
-            await speak(msg, session.media_player_id, session.location_id)
-            # Send tts_done after goodbye message to close relay and go IDLE
-            text_length = len(msg)
-            schedule_post_tts(
-                media_player_id=session.media_player_id,
-                location_id=session.location_id,
-                room=session.room,
-                device_id=device_id,
-                is_multi_turn=False,  # Not multi-turn: session is over, go IDLE
-                text_length=text_length,
-            )
-    except Exception as e:
-        logger.error(f"Live session goodbye TTS failed: {e}")
-
+    if close_turn:
+        await notify_tts_done(device_id)
     logger.info(f"🎙️ Live session ENDED: device={device_id}, reason={reason}, "
-                f"duration={duration:.0f}s, turns={session.turn_count}")
+                f"call_id={session.hub_call_id}, duration={time.time() - session.started_at:.0f}s")
+    await _end_room_mute(device_id, reason)
 
 
 # Il device (o il wakeword-server) non e' riuscito ad aprire o tenere la sessione sull'hub
-# (hub che rifiuta o non risponde, Atom che non entra in duplex, app senza microfono):
-# si ripiega sulla sessione live di oggi invece di lasciare l'utente senza risposta.
-# Solo "button" (scelta dell'utente) e "hub_hangup" (chiusura da Gemini) la chiudono.
-_HUB_FALLBACK_REASONS = {"hub_rejected", "hub_unreachable", "error"}
+# (hub che rifiuta o non risponde, Atom che non entra in duplex, app senza microfono).
+# Solo "button" (scelta dell'utente) e "hub_hangup" (chiusura da Gemini) sono chiusure volute.
+_HUB_FAILURE_REASONS = {"hub_rejected", "hub_unreachable", "error"}
 
 
 async def handle_device_live_session_end(device_id: str, call_id: Optional[str], reason: str,
@@ -1902,21 +1571,18 @@ async def handle_device_live_session_end(device_id: str, call_id: Optional[str],
 
     reason: "button" | "hub_hangup" | "hub_rejected" | "hub_unreachable" | "error".
     detail: motivo del rifiuto dell'hub (provider_unavailable, too many calls, timeout).
-    Vale solo per le sessioni hub (le altre si chiudono come oggi, speaker_stop o voce);
-    un call_id diverso da quello della sessione in corso e' un residuo e si ignora.
+    Un call_id diverso da quello della sessione in corso e' un residuo e si ignora.
 
-    Su hub_rejected/hub_unreachable/error il peer si limita a riferire, e la sessione si converte
-    qui sul posto: niente live_session_end, subito il live_session_start di oggi con
-    saluto e trigger_listen. Senza ripiego (device sparito, altri motivi) la sessione
-    si chiude con live_session_end + tts_done.
+    Sessione chiesta a voce ("avvia una sessione live") con hub_rejected, hub_unreachable o
+    error: la sessione si chiude e l'orchestrator lo dice, i comandi restano sul turno classico.
 
-    Origine wake o tap (Fase 3): nessuna conversione. Il peer fa gia' il turno classico in
-    locale, quindi qui si toglie la sessione, si smuta in background solo se si era mutato
-    e non si manda NE' live_session_end NE' tts_done (il tts_done chiuderebbe il relay
-    del turno classico che il peer sta aprendo).
+    Origine wake o tap (Fase 3): il peer fa gia' il turno classico in locale, quindi qui si
+    toglie la sessione, si smuta in background solo se si era mutato e non si manda NE'
+    live_session_end NE' tts_done (il tts_done chiuderebbe il relay del turno classico che
+    il peer sta aprendo).
     """
     session = _live_sessions.get(device_id)
-    if not session or session.backend != "hub":
+    if not session:
         logger.info(f"🎙️ live_session_end da {device_id} ({reason}) senza sessione hub: ignorato")
         return
     if call_id and call_id != session.hub_call_id:
@@ -1924,52 +1590,44 @@ async def handle_device_live_session_end(device_id: str, call_id: Optional[str],
                     f"(in corso {session.hub_call_id}): ignorato")
         return
 
-    fallback = reason in _HUB_FALLBACK_REASONS
-    if fallback:
+    failed = reason in _HUB_FAILURE_REASONS
+    if failed:
         live_wake.breaker.record_failure(reason, detail)
-    if fallback and session.origin in _LIVE_REQUEST_TRIGGERS:
+    if failed and session.origin in _LIVE_REQUEST_TRIGGERS:
         live_wake.block_after_fallback(device_id)
         _drop_hub_session_silently(device_id, session, f"fallback_{reason}"
                                    + (f"/{detail}" if detail else ""))
         return
-    if fallback and device_id.upper().strip() not in await get_connected_devices():
-        logger.warning(f"🎙️ Hub non disponibile ({reason}) e {device_id} disconnesso: niente ripiego")
-        fallback = False
-    if fallback and not (session.media_player_id or session.use_internal_speaker):
-        # Device ammesso all'hub senza speaker per il turn-loop: il ripiego non avrebbe
-        # dove parlare (speak su None) e il device resterebbe in una sessione muta.
-        logger.warning(f"🎙️ Hub non disponibile ({reason}) e {device_id} senza speaker: niente ripiego")
-        fallback = False
-    if not fallback:
+    if not failed or device_id.upper().strip() not in await get_connected_devices():
         await end_live_session(device_id, reason=f"device_{reason or 'unknown'}")
         return
 
-    _live_sessions.pop(device_id, None)
-    logger.info(f"🎙️ Hub non disponibile ({reason}, call_id={session.hub_call_id}) per {device_id}: "
-                f"ripiego sulla sessione live di oggi")
-    # Il ripiego parla sull'Echo/soundbar se il device non ha lo speaker interno: prima si
-    # smuta la stanza.
-    await _end_room_mute(device_id, f"fallback_{reason}")
-    greeting = (f"Ciao {session.speaker_name}, sessione live attivata."
-                if _speaker_known(session.user_id, session.speaker_name) else "Sessione live anonima attivata.")
-    await start_live_session(
-        device_id=device_id,
-        speaker_id=session.user_id,
-        speaker_name=session.speaker_name,
-        location_id=session.location_id,
-        room=session.room,
-        media_player_id=session.media_player_id,
-        use_internal_speaker=session.use_internal_speaker,
-        greeting=greeting,
-        backend="orchestrator",
-    )
+    # Prima si chiude e si smuta la stanza, poi si parla: la voce puo' uscire da quegli speaker
+    await end_live_session(device_id, reason=f"device_{reason}", close_turn=False)
+    await _say_live_failed(device_id, session)
+
+
+async def _say_live_failed(device_id: str, session: LiveSession) -> None:
+    """La sessione chiesta a voce non e' partita o e' caduta: lo dice e chiude il turno."""
+    from ws_audio_handler import notify_tts_done
+    device_config = get_device_speaker_config(device_id) or {}
+    try:
+        await deliver_final_response(
+            _VOICE_MSG_LIVE_INTERRUPTED if session.active else _VOICE_MSG_LIVE_UNAVAILABLE,
+            {"source": device_config.get("device_type", "AtomS3R"), "device_id": device_id,
+             "room": session.room or "", "location": session.location_id,
+             "device_config": device_config, **_live_session_speaker_ctx(session)},
+            sound_type="negative")
+    except Exception as e:
+        logger.error(f"🎙️ Avviso di sessione live fallita non pronunciato su {device_id}: {e}")
+        await notify_tts_done(device_id)
 
 
 def has_hub_live_session(device_id: str) -> bool:
     """True se il device e' in una sessione live sull'hub (full-duplex con Gemini):
     gli annunci sullo speaker interno vanno rifiutati, il device non e' nostro."""
     session = _live_sessions.get(device_id) or _live_sessions.get((device_id or "").upper().strip())
-    return session is not None and session.backend == "hub"
+    return session is not None
 
 
 # ---------------------------------------------------------------------------
@@ -2039,12 +1697,12 @@ def live_on_wake_enabled(device_id: str) -> bool:
         return False
     if not get_device_speaker_config(device_id):
         return False
-    return _live_session_backend(device_id) == "hub"
+    return _hub_available(device_id)
 
 
 def _hub_session_count() -> int:
     """Sessioni hub aperte piu' le richieste in volo: l'hub ne regge VOICE_LIVE_HUB_MAX_SESSIONS."""
-    return sum(1 for s in _live_sessions.values() if s.backend == "hub") + len(_live_requests)
+    return len(_live_sessions) + len(_live_requests)
 
 
 def _active_enrollments() -> list:
@@ -2077,7 +1735,7 @@ async def end_hub_session_for_turn(device_id: str) -> None:
     Origine wake/tap: tolta in silenzio con lo smute in background, per non ritardare il
     ready del turno classico."""
     session = _live_sessions.get(device_id)
-    if not session or session.backend != "hub":
+    if not session:
         return
     if session.origin in _LIVE_REQUEST_TRIGGERS:
         _drop_hub_session_silently(device_id, session, "turn_during_hub")
@@ -2089,7 +1747,7 @@ def find_hub_session_by_call_id(call_id: Optional[str]) -> Optional["LiveSession
     if not call_id:
         return None
     for s in list(_live_sessions.values()):
-        if s.backend == "hub" and s.hub_call_id == call_id:
+        if s.hub_call_id == call_id:
             return s
     return None
 
@@ -2151,7 +1809,7 @@ async def handle_live_start(device_id: str, msg: dict) -> None:
     if trigger == "wake" and not live_wake.claim_home(location, device_id):
         await decline("duplicate")
         return
-    if device_id in _live_sessions or device_id in _live_requests or device_id in _pending_live_sessions:
+    if device_id in _live_sessions or device_id in _live_requests:
         await decline("busy")
         return
     if _hub_session_count() >= config.VOICE_LIVE_HUB_MAX_SESSIONS:
@@ -2213,12 +1871,9 @@ async def handle_live_start(device_id: str, msg: dict) -> None:
             # user_context la presenterebbe come appena confermata a voce (revisione 14/12).
             set_user_location(speaker_id, location, "voice")
 
-        use_internal = bool(cfg.get("use_internal_speaker", False))
         session = await start_live_session(
             device_id=device_id, speaker_id=speaker_id, speaker_name=speaker_name,
-            location_id=location, room=room,
-            media_player_id=None if use_internal else cfg.get("output_speaker"),
-            use_internal_speaker=use_internal, backend="hub", origin=trigger, req_id=req_id,
+            location_id=location, room=room, origin=trigger, req_id=req_id,
             command=bool(msg.get("command")), requested_at=t0, via=via)
         if _live_sessions.get(device_id) is session:
             logger.info(f"🎙️ live_start {device_id} ({trigger}{via_log}, req={req_id}) -> live_session_start "
@@ -2246,7 +1901,7 @@ async def handle_live_cancel(device_id: str, req_id: Optional[str]) -> None:
         logger.info(f"🎙️ live_cancel {device_id} (req={req_id}): richiesta scartata")
         return
     session = _live_sessions.get(device_id)
-    if session is not None and session.backend == "hub" and session.req_id == req_id:
+    if session is not None and session.req_id == req_id:
         _drop_hub_session_silently(device_id, session, "live_cancel")
         return
     _early_cancels[device_id] = (req_id[:64], time.monotonic())
@@ -2257,7 +1912,7 @@ async def handle_live_session_active(device_id: str, call_id: Optional[str]) -> 
     """L'hub ha accettato (accept tardivo: contesto e Gemini pronti). Per le origini wake e
     tap la stanza si muta da qui; chiude anche il circuit breaker."""
     session = _live_sessions.get(device_id)
-    if not session or session.backend != "hub":
+    if not session:
         logger.info(f"🎙️ live_session_active da {device_id} senza sessione hub: ignorato")
         return
     if call_id and call_id != session.hub_call_id:
@@ -2267,7 +1922,6 @@ async def handle_live_session_active(device_id: str, call_id: Optional[str]) -> 
     if session.active:
         return
     session.active = True
-    session.last_activity = time.time()
     live_wake.breaker.record_success()
     took = (f", {time.monotonic() - session.requested_at:.2f}s dal live_start"
             if session.requested_at else "")
@@ -2331,7 +1985,7 @@ async def handle_wake_preroll(device_id: str, msg: dict) -> None:
 def active_hub_session_for(device_id: Optional[str] = None, location_id: Optional[str] = None,
                            room: Optional[str] = None,
                            media_player_id: Optional[str] = None) -> Optional["LiveSession"]:
-    sessions = [s for s in list(_live_sessions.values()) if s.backend == "hub" and s.active]
+    sessions = [s for s in list(_live_sessions.values()) if s.active]
     if not sessions:
         return None
     norm = lambda d: (d or "").upper().strip()  # noqa: E731
@@ -2423,7 +2077,7 @@ async def handle_hub_device_disconnect(device_id: str, call_id: Optional[str]) -
     la si chiude qui, cosi' la stanza non resta muta fino al tetto di sicurezza."""
     await asyncio.sleep(config.VOICE_LIVE_HUB_DISCONNECT_GRACE_S)
     session = _live_sessions.get(device_id)
-    if not session or session.backend != "hub" or session.hub_call_id != call_id:
+    if not session or session.hub_call_id != call_id:
         return
     if device_id.upper().strip() in await get_connected_devices():
         return
@@ -2432,168 +2086,21 @@ async def handle_hub_device_disconnect(device_id: str, call_id: Optional[str]) -
     await end_live_session(device_id, reason="device_disconnect")
 
 
-async def handle_live_session_turn(device_id: str, audio_bytes: bytes):
-    """
-    Process one turn of a live session.
-    Simplified pipeline: audio normalize → STT → deactivation check → AI Agent → TTS → trigger_listen.
-    No speaker ID, no Qwen routing.
-    """
-    session = _live_sessions.get(device_id)
-    if not session:
-        # Finita fra la consegna dell'audio e adesso: il device aspetta comunque
-        from ws_audio_handler import notify_tts_done
-        await notify_tts_done(device_id)
-        return
-
-    session.last_activity = time.time()
-    session.turn_count += 1
-
-    logger.info(f"🎙️ Live session turn #{session.turn_count} from {device_id}")
-
-    # 1. Audio normalization (same as normal pipeline)
-    import numpy as _np_live
-    _raw = _np_live.frombuffer(audio_bytes, dtype=_np_live.int16).astype(_np_live.float32)
-    _peak = _np_live.max(_np_live.abs(_raw))
-    if _peak > 0:
-        _target_peak = 28000.0
-        _gain = min(_target_peak / _peak, 20.0)
-        _raw = (_raw * _gain).clip(-32768, 32767)
-    clean_audio = _raw.astype(_np_live.int16).tobytes()
-
-    # 2. STT only (no speaker ID, no Qwen normalize)
-    stt = await transcribe_audio(clean_audio)
-
-    if not stt.ok:
-        if stt.status == STT_UNAVAILABLE:
-            # Dirlo e riaprire: audiofront torna su in ~10 s e la sessione resta
-            # viva. Ma non all'infinito: dopo qualche guasto di fila la si chiude.
-            session.stt_failures += 1
-            logger.error(f"🎙️ Live session: STT non disponibile ({stt.detail}), "
-                         f"guasto {session.stt_failures}/{_LIVE_MAX_STT_FAILURES}")
-            if session.stt_failures >= _LIVE_MAX_STT_FAILURES:
-                await end_live_session(device_id, reason="stt_unavailable")
-            else:
-                await _live_session_say_and_listen(session, device_id, _VOICE_MSG_STT_UNAVAILABLE)
-            return
-        logger.info(f"🎙️ Live session: nessun parlato ({stt.status}), re-triggering listen")
-        # Re-trigger listen (user may have been silent or audio was noise)
-        await trigger_device_listen(device_id, silent=True)
-        return
-    session.stt_failures = 0
-    text = stt.text
-
-    logger.info(f"🎙️ Live session turn #{session.turn_count}: '{text[:120]}'")
-
-    # 3. Check deactivation
-    if _is_live_session_deactivation(text):
-        await end_live_session(device_id, reason="voice_command")
-        return
-
-    # 4. Save chat message (with locked speaker identity)
-    _device_cfg = get_device_speaker_config(device_id)
-    _device_type = _device_cfg.get("device_type", "AtomS3R") if _device_cfg else "AtomS3R"
-    save_chat_message("user", text, _device_type, session.user_id, session.speaker_name)
-
-    # 5. Forward to AI Agent (no routing, direct)
-    context = {
-        "source": _device_type,
-        "room": session.room,
-        "device_id": device_id,
-        "location": session.location_id,
-        "speaker_id": session.user_id,
-        "speaker_name": session.speaker_name,
-        "speaker_identified": session.user_id is not None,
-        "device_config": _device_cfg,
-    }
-
-    # Build streaming TTS callback
-    if session.use_internal_speaker:
-        from internal_tts import speak_to_device
-        async def _live_tts_chunk(chunk: str, is_first: bool):
-            logger.info(f"🎙️ Live TTS chunk internal ({len(chunk)} chars): {chunk[:80]}...")
-            try:
-                success, duration = await speak_to_device(chunk, device_id)
-            except Exception as e:
-                logger.error(f"Live TTS chunk error: {e}")
-    else:
-        async def _live_tts_chunk(chunk: str, is_first: bool):
-            logger.info(f"🎙️ Live TTS chunk ({len(chunk)} chars): {chunk[:80]}...")
-            try:
-                await speak(chunk, session.media_player_id, session.location_id)
-            except Exception as e:
-                logger.error(f"Live TTS chunk error: {e}")
-
-    # Use live session TTS instructions (ultra-concise)
-    # We call forward_to_ai_agent with the live session context
-    response, response_id = await forward_to_ai_agent(
-        text, context, hint="live_session",
-        stream_tts_callback=_live_tts_chunk,
-        session_user=session.ai_agent_session_user,
-    )
-
-    # 6. Save assistant response
-    save_chat_message("assistant", response, "JARVIS", None, "Jarvis")
-
-    # 7. Post-TTS: always trigger_listen (multi-turn always on in live session)
-    if response:
-        if session.use_internal_speaker:
-            # Internal speaker: small delay for audio flush, then re-trigger listen
-            await asyncio.sleep(0.15)
-            await trigger_device_listen(device_id, silent=True)
-            logger.info(f"🎙️ Live session: internal TTS done ({len(response)} chars), "
-                        f"triggered listen on {device_id}")
-        else:
-            await set_speaking_state(session.room, True, device_id)
-            schedule_post_tts(
-                media_player_id=session.media_player_id,
-                location_id=session.location_id,
-                room=session.room,
-                device_id=device_id,
-                is_multi_turn=True,  # Always re-trigger listen in live session
-                text_length=len(response),
-            )
-            logger.info(f"🎙️ Live session: TTS scheduled ({len(response)} chars), "
-                        f"will trigger_listen after completion")
-    else:
-        # Empty response — still re-trigger listen
-        await trigger_device_listen(device_id, silent=True)
-
-
 async def live_session_monitor():
-    """Background task: check live session and pending session timeouts every 10s."""
+    """Ogni 10 s: silenzio e durata li gestisce l'hub, qui solo le sessioni wake/tap mai
+    accettate e il tetto di sicurezza."""
     while True:
         await asyncio.sleep(10)
         now = time.time()
-
-        # Active live sessions
         for device_id, session in list(_live_sessions.items()):
-            # Sessioni hub: i turni non passano di qui (last_activity resta ferma),
-            # silenzio e durata li gestisce l'hub. Qui solo il tetto di sicurezza.
-            if session.backend == "hub":
-                if (session.origin in _LIVE_REQUEST_TRIGGERS and not session.active
-                        and now - session.started_at > config.LIVE_ACTIVE_TIMEOUT_S):
-                    logger.warning(f"🎙️ Sessione hub {session.hub_call_id} ({session.origin}) di "
-                                   f"{device_id} mai accettata dopo {now - session.started_at:.0f}s")
-                    _drop_hub_session_silently(device_id, session, "never_active")
-                    continue
-                if now - session.started_at > session.max_duration_s:
-                    logger.info(f"🎙️ Live session hub timeout (tetto di sicurezza): {device_id}")
-                    await end_live_session(device_id, reason="max_duration")
-                continue
-            if now - session.last_activity > session.max_inactivity_s:
-                logger.info(f"🎙️ Live session timeout (inactivity): {device_id}")
-                await end_live_session(device_id, reason="inactivity_timeout")
+            if (session.origin in _LIVE_REQUEST_TRIGGERS and not session.active
+                    and now - session.started_at > config.LIVE_ACTIVE_TIMEOUT_S):
+                logger.warning(f"🎙️ Sessione hub {session.hub_call_id} ({session.origin}) di "
+                               f"{device_id} mai accettata dopo {now - session.started_at:.0f}s")
+                _drop_hub_session_silently(device_id, session, "never_active")
             elif now - session.started_at > session.max_duration_s:
-                logger.info(f"🎙️ Live session timeout (max duration): {device_id}")
+                logger.info(f"🎙️ Live session hub timeout (tetto di sicurezza): {device_id}")
                 await end_live_session(device_id, reason="max_duration")
-
-        # Pending live sessions (speaker verification timeout)
-        for device_id, pending in list(_pending_live_sessions.items()):
-            if now - pending.created_at > pending.timeout_s:
-                logger.info(f"🎙️ Pending live session timeout: {device_id}")
-                _pending_live_sessions.pop(device_id, None)
-                from ws_audio_handler import notify_tts_done
-                await notify_tts_done(device_id)
 
 
 def get_live_session(device_id: str) -> Optional[LiveSession]:
@@ -3416,7 +2923,6 @@ async def tool_voice_command(req: VoiceCommandRequest, _: None = Depends(verify_
                            f"nella sessione {speaker_ctx.get('speaker_name')!r}: vale la sessione")
         location = live.location_id or get_default_location_id()
         room, mic_id = live.room or "Unknown", live.device_id
-        live.last_activity = time.time()
     else:
         speaker_ctx = build_speaker_context(None, "voice_live", explicit_speaker=req.speaker)
         if not speaker_ctx.get("speaker_identified"):
@@ -3505,7 +3011,6 @@ async def tool_casa_stato(req: CasaStatoRequest, _: None = Depends(verify_ai_age
             return {"errore": "sessione live sconosciuta", "motivo": "sessione"}
         speaker_ctx = _live_session_speaker_ctx(live)
         location = live.location_id or get_default_location_id()
-        live.last_activity = time.time()
     else:
         speaker_ctx = build_speaker_context(None, "voice_live", explicit_speaker=req.speaker)
         if not speaker_ctx.get("speaker_identified"):
@@ -3624,51 +3129,10 @@ async def live_identify(call_id: str, req: LiveIdentifyRequest,
     session.user_id = user.id
     session.speaker_name = user.name
     session.identified = True
-    session.ai_agent_session_user = user.name.lower()
-    session.last_activity = time.time()
     set_user_location(user.id, session.location_id, "voice")
     profile, name = _hub_identity(user.id, user.name)
     return {"identified": True, "user_id": user.id, "name": name, "profile": profile,
             "confidence": round(verdict.best, 4), "attempts_left": attempts_left}
-
-
-@app.post("/voice_command")
-async def voice_command(request: Request):
-    """Riceve audio raw dai voice devices, processa e risponde."""
-    data = await request.json()
-    audio_bytes = None
-    text = None
-
-    if "audio" in data:
-        audio_bytes = bytes.fromhex(data["audio"])
-        clean_audio = await denoise_audio(audio_bytes)
-        stt_start = time.time()
-        stt = await transcribe_audio(clean_audio)
-        admin_metrics.record_stt((time.time() - stt_start) * 1000)
-        if not stt.ok:
-            return {"status": _HTTP_STT_STATUS[stt.status], "detail": stt.detail}
-        text = await normalize_stt_text(stt.text)
-    else:
-        text = data.get("text")
-
-    if not text:
-        return {"status": "error", "message": "No text or audio provided"}
-
-    # Costruisci contesto con speaker identification
-    speaker_start = time.time()
-    speaker_ctx = build_speaker_context(audio_bytes, "AtomS3R")
-    if audio_bytes:
-        admin_metrics.record_speaker_id((time.time() - speaker_start) * 1000)
-
-    context = {
-        "source": "AtomS3R",
-        "room": data.get("room", "Unknown"),
-        "mic_id": data.get("mic_id", "unknown"),
-        **speaker_ctx
-    }
-
-    asyncio.create_task(process_jarvis_logic(text, context))
-    return {"status": "processing", "speaker": speaker_ctx.get("speaker_name")}
 
 
 @app.post("/camera_event")
@@ -4247,10 +3711,6 @@ _VOICE_MSG_ERROR = "Scusa, qualcosa è andato storto. Riprova."
 # chiude muto.
 _PUSH_TO_TALK_SOURCES = frozenset({"AndroidPhone", "AndroidWear"})
 
-# Sessione live con la STT giu': dopo tanti guasti di fila la sessione si chiude,
-# invece di ripetere l'avviso a ogni turno.
-_LIVE_MAX_STT_FAILURES = 3
-
 # Endpoint HTTP: "no_speech_detected" resta il valore storico.
 _HTTP_STT_STATUS = {
     STT_NO_SPEECH: "no_speech_detected",
@@ -4284,26 +3744,6 @@ async def _close_failed_voice_turn(stt: SttResult, ctx: dict) -> None:
         logger.info(f"WS: nessun parlato da {device_id} (wake word) → chiudo il turno in silenzio")
         from ws_audio_handler import notify_tts_done
         await notify_tts_done(device_id)
-
-
-async def _live_session_say_and_listen(session: "LiveSession", device_id: str, msg: str) -> None:
-    """Dice msg e riapre il microfono, come la fine di un turno live normale."""
-    if session.use_internal_speaker:
-        from internal_tts import speak_to_device
-        await speak_to_device(msg, device_id)
-        await asyncio.sleep(0.15)
-        await trigger_device_listen(device_id, silent=True)
-        return
-    try:
-        await speak(msg, session.media_player_id, session.location_id)
-    except Exception as e:
-        logger.error(f"🎙️ Live session: avviso non pronunciato ({e}), riapro comunque")
-        await trigger_device_listen(device_id, silent=True)
-        return
-    await set_speaking_state(session.room, True, device_id)
-    schedule_post_tts(media_player_id=session.media_player_id, location_id=session.location_id,
-                      room=session.room, device_id=device_id, is_multi_turn=True,
-                      text_length=len(msg))
 
 
 def _voice_reply_pending(device_id: str) -> bool:
@@ -4379,31 +3819,15 @@ async def _process_ws_audio_turn(device_id: str, audio_bytes: bytes):
     """
     logger.info(f"WS speech received from {device_id}: {len(audio_bytes)} bytes")
 
-    # ── PENDING LIVE SESSION (speaker verification) ──────────────────────
     import voice_corpus
-    if device_id in _pending_live_sessions:
-        voice_corpus.note(path="pending_live_session")
-        logger.info(f"🎙️ Pending live session for {device_id} — handling verification response")
-        await _handle_pending_live_session(device_id, audio_bytes)
-        return
-
-    # ── LIVE SESSION BYPASS ──────────────────────────────────────────────
-    # If device is in a live session, skip speaker ID, routing, normalize.
-    # Only do: audio normalize → STT → deactivation check → AI Agent
-    if device_id in _live_sessions and _live_sessions[device_id].backend == "hub":
-        # In una sessione hub l'audio va diretto all'hub: se un turno arriva qui il
+    if has_hub_live_session(device_id):
+        # In una sessione live l'audio va diretto all'hub: se un turno arriva qui il
         # device non e' piu' nella sessione (desync: fine persa, app o firmware che non
         # gestiscono il backend hub). Si chiude la sessione in silenzio, senza chiudere
         # il turno, e il turno prosegue sulla pipeline normale ("apri la porta del box").
         logger.warning(f"🎙️ Turno audio da {device_id} durante una sessione hub: "
                        f"il device ne e' uscito, chiudo la sessione e proseguo")
         await end_hub_session_for_turn(device_id)
-
-    if device_id in _live_sessions:
-        voice_corpus.note(path="live_session")
-        logger.info(f"🎙️ Live session active for {device_id} — using simplified pipeline")
-        await handle_live_session_turn(device_id, audio_bytes)
-        return
 
     # ── AI_AGENT FOLLOW-UP BYPASS ─────────────────────────────────────
     # Se AI Agent ha chiesto chiarimenti, il prossimo input bypassa routing
@@ -4687,12 +4111,10 @@ async def _process_ws_audio_turn(device_id: str, audio_bytes: bytes):
         if speaker_ctx.get("speaker_id") and not _forced_uid:
             set_user_location(speaker_ctx["speaker_id"], location, "voice")
 
-        # ── LIVE SESSION ACTIVATION CHECK (fast-path keyword) ────────────
-        # Quick keyword check BEFORE Qwen to save ~100ms latency.
-        # Qwen also classifies SESSIONE_LIVE as fallback if keywords miss.
+        # "Avvia una sessione live": riconosciuta dalle parole, prima del routing
         if _is_live_session_activation(text):
             logger.info(f"🎙️ Live session activation (keyword match) from {device_id}: '{text}'")
-            await _activate_live_session(device_id, device_config, speaker_ctx, location, room_value)
+            await _activate_live_session(device_id, context)
             return
 
         if config.SKIP_PRE_ROUTE or _l3_confirm_key(context) in _l3_confirm_pending:

@@ -325,33 +325,6 @@ class WsTurnAlwaysCloses(_Base):
         self.assertNotIn(DEV, main._ai_agent_followup)
         self.assert_closed()
 
-    async def test_live_session_stt_down_warns_then_gives_up(self):
-        said, ended = [], []
-
-        async def say(session, dev, msg):
-            said.append(msg)
-            await wsh.notify_tts_done(dev)
-
-        async def end(dev, reason="?"):
-            ended.append(reason)
-            main._live_sessions.pop(dev, None)
-            await wsh.notify_tts_done(dev)
-        saved = (main._live_session_say_and_listen, main.end_live_session, main.save_chat_message)
-        main._live_session_say_and_listen, main.end_live_session = say, end
-        try:
-            main._live_sessions[DEV] = main.LiveSession(
-                device_id=DEV, user_id=None, speaker_name="Test", location_id="test", room="Test",
-                media_player_id=None, use_internal_speaker=True, ai_agent_session_user="test")
-            config.STT_TRANSCRIBE_URL = f"http://127.0.0.1:{CLOSED_PORT}/v1/audio/transcriptions"
-            for _ in range(main._LIVE_MAX_STT_FAILURES):
-                await self.turn()
-                self.assert_closed()
-            self.assertEqual(said, [main._VOICE_MSG_STT_UNAVAILABLE] * (main._LIVE_MAX_STT_FAILURES - 1))
-            self.assertEqual(ended, ["stt_unavailable"])
-        finally:
-            main._live_session_say_and_listen, main.end_live_session, main.save_chat_message = saved
-
-
 
 class VoiceCorpusRecording(WsTurnAlwaysCloses):
     """Registrazione dei turni per il banco di prova: WAV + JSON, a turno chiuso."""

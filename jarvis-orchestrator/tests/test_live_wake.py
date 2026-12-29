@@ -569,7 +569,7 @@ class ActiveAndFallback(_Base):
 
     async def test_phrase_origin_still_mutes_at_the_start(self):
         await main.start_live_session(device_id=DEV, speaker_id=MARCO, speaker_name="Marco",
-                                      location_id=LOC, room="Studio", media_player_id=ECHO)
+                                      location_id=LOC, room="Studio")
         await self.settle()
         self.assertEqual(self.mutes, [DEV])
         self.assertNotIn("req_id", self.ws.sent[0])
@@ -588,7 +588,7 @@ class ActiveAndFallback(_Base):
         session = await self.live_start()
         await main.handle_device_live_session_end(DEV, session.hub_call_id, "error")
         self.assertFalse(live_wake.breaker.is_open(), "a device error does not trip the breaker")
-        self.assertEqual(main._live_session_backend(DEV), "orchestrator")
+        self.assertFalse(main._hub_available(DEV))
         self.ws.sent.clear()
         await self.live_start(req_id="again")
         self.assertEqual(self.declined(), [("again", "hub_down")])
@@ -629,7 +629,7 @@ class ActiveAndFallback(_Base):
 
     async def test_phrase_session_still_finishes_with_today_live_session_end(self):
         await main.start_live_session(device_id=DEV, speaker_id=MARCO, speaker_name="Marco",
-                                      location_id=LOC, room="Studio", media_player_id=ECHO)
+                                      location_id=LOC, room="Studio")
         self.ws.sent.clear()
         await main.end_hub_session_for_turn(DEV)
         self.assertEqual(self.ws.types(), ["live_session_end"])
