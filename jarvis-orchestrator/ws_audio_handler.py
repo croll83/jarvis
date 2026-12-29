@@ -1092,9 +1092,12 @@ async def _trigger_via_wakeword_server(device_id: str, silent: bool) -> bool:
         return False
 
 
+LINK_OPENED = "relay aperto"  # aperto adesso: il device e' occupato finche' non arriva tts_done
+
+
 async def ensure_device_link(device_id: str, timeout_s: float = 6.0) -> tuple:
     """Porta un device ad avere il websocket aperto con l'orchestrator, per parlargli
-    fuori da un turno (avvisi di Hermes). Ritorna (ok, motivo).
+    fuori da un turno (avvisi di Hermes, speak_to_device). Ritorna (ok, motivo).
 
     Gli Atom tengono il websocket persistente col wakeword-server della loro casa;
     verso l'orchestrator esiste solo il relay che quel server apre a ogni risveglio.
@@ -1135,7 +1138,7 @@ async def ensure_device_link(device_id: str, timeout_s: float = 6.0) -> tuple:
             conn = _persistent_connections.get(device_id)
         if conn and not conn._closed:
             await asyncio.sleep(0.2)   # lascia arrivare il welcome prima dei frame
-            return True, "relay aperto"
+            return True, LINK_OPENED
         await asyncio.sleep(0.1)
     return False, "relay dal wakeword-server non arrivato"
 
