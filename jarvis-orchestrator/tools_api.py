@@ -1736,7 +1736,7 @@ _ENERGY_REPORT_SENSORS = {
             "C": "sensor.impianti_meter_principale_casa_phase_c_tensione",
         },
         "dispositivi": {
-            "Pompa di calore MAXA": "sensor.maxa_i_32v5_wagmi_villa_energia_raffrescamento",
+            "Pompa di calore MAXA": "sensor.maxa_energia_elettrica",      # quella che toglie il netto depandance
             "Prese zona giorno/notte (netto)": "sensor.prese_zona_giorno_notte_netto_energia",
             "Frigorifero": "sensor.cucina_family_hub_energia",
             "Deumidificatori Bampi": "sensor.impianti_deumidificatori_bampi_energia",
@@ -1745,11 +1745,16 @@ _ENERGY_REPORT_SENSORS = {
             "Induzione cucina": "sensor.cucina_meter_piano_induzione_cucina_invernale_energia",
             "Prese comandate cucina": "sensor.cucina_meter_prese_comandate_cucina_invernale_energia",
             "Boiler casa": "sensor.boiler_wagmi_energia_boiler",
-            "Boiler piscina": "sensor.boiler_piscina_wagmi_energia",
+            "Boiler bagno piscina": "sensor.shellyplus1pm_78ee4cca178c_energia",
+            # Shelly Plus 1PM del 28/12/2026: linee senza sotto-contatore, nessun doppio conteggio
+            "Presa giardino passo carrabile": "sensor.shellyplus1pm_78ee4cca5914_energia",
+            "Presa barbeque": "sensor.shellyplus1pm_78ee4cc68934_energia",
+            "Presa lettino sala depandance": "sensor.shellyplus1pm_fce8c0fcb1e4_energia",
             "Lavatrice": "sensor.presa_lavatrice_energia_int",
             "Asciugatrice": "sensor.presa_asciugatrice_energia_int",
-            "Idroclave": "sensor.impianti_idroclave_wagmi_electricity",
-            "Addolcitore": "sensor.addolcitore_wagmi_energia",
+            # 22/12/2026: autoclave senza presa smart (in arrivo); presa ex autoclave = addolcitore
+            "Addolcitore": "sensor.impianti_addolcitore_wagmi_electricity",
+            "Sterilizzatore UV": "sensor.sterilizzatore_wagmi_energia",
         },
     }
 }
