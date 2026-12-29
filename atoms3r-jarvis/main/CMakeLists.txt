@@ -8,6 +8,8 @@ idf_component_register(
         jarvis_network
         jarvis_speaker
         jarvis_ws_audio
+        jarvis_ota
+        jarvis_settings
         esp_wifi
         esp_event
         nvs_flash

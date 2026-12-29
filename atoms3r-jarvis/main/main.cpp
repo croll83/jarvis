@@ -46,12 +46,11 @@ extern "C" {
 #include "jarvis_ws_audio.h"
 #include "jarvis_duplex_policy.h"
 #include "jarvis_live_wake_policy.h"
+#include "jarvis_ota.h"
+#include "jarvis_settings.h"
 }
 
 static const char *TAG = "JARVIS";
-
-// Firmware version
-#define FIRMWARE_VERSION "5.3.0-ws"  // == JARVIS_WS_FW_VERSION (hello)
 
 // =============================================================================
 // GLOBAL STATE
@@ -833,7 +832,7 @@ static void heartbeat_task(void* arg) {
         if (jarvis_ws_audio_is_active()) continue;
 
         device_config_t new_config = {};
-        if (jarvis_network_send_heartbeat(device_config.device_id, FIRMWARE_VERSION, &new_config)) {
+        if (jarvis_network_send_heartbeat(device_config.device_id, jarvis_ota_version(), &new_config)) {
             if (new_config.friendly_name[0] != '\0' &&
                 strcmp(new_config.friendly_name, device_config.friendly_name) != 0) {
                 on_config_update(new_config.friendly_name, new_config.location_id);
@@ -866,6 +865,71 @@ static void sync_duplex_mode(void) {
 }
 
 // =============================================================================
+// FIRMWARE UPDATE (main_task context only)
+// =============================================================================
+
+// Returns true while the update owns the device: button, wake word and the normal
+// display stay off. The mic stream goes on; the server sees "dnd" if it hears a wake.
+static bool process_ota(void) {
+    static jarvis_ota_state_t shown = JARVIS_OTA_IDLE;
+    static int shown_percent = -1;
+
+    if (jarvis_ota_take_request()) {
+        bool at_rest = (current_state == STATE_IDLE || current_state == STATE_DND) &&
+                       !jarvis_ws_audio_is_active() && !jarvis_ws_audio_is_duplex() &&
+                       !jarvis_ws_audio_is_live_session() && !jarvis_ws_audio_live_pending();
+        if (!at_rest) {
+            ESP_LOGW(TAG, "Firmware update refused: device busy");
+            jarvis_ws_audio_send_ota_status("busy", NULL);
+            return false;
+        }
+        reset_activity_timer();  // also leaves the screensaver
+        jarvis_ws_audio_set_dnd(true);
+        jarvis_ws_audio_send_ota_status("started", NULL);
+        jarvis_ota_start();
+        shown_percent = -1;
+    }
+
+    jarvis_ota_state_t ota = jarvis_ota_state();
+    if (ota == JARVIS_OTA_IDLE) {
+        shown = ota;
+        return false;
+    }
+
+    if (ota == JARVIS_OTA_FAILED) {
+        ESP_LOGE(TAG, "Firmware update failed: %s", jarvis_ota_error());
+        jarvis_ws_audio_send_ota_status("error", jarvis_ota_error());
+        jarvis_display_show_message("Update failed");
+        vTaskDelay(pdMS_TO_TICKS(2000));
+        jarvis_ota_reset();
+        shown = JARVIS_OTA_IDLE;
+        // Drop what arrived meanwhile: it is stale by now
+        wake_word_pending = false;
+        server_wake_pending = false;
+        remote_trigger_pending = false;
+        button_was_pressed = false;
+        tap_pending = false;
+        tap_count = 0;
+        jarvis_ws_audio_set_dnd(dnd_mode);
+        reset_activity_timer();
+        jarvis_display_update();
+        return false;
+    }
+
+    if (ota == JARVIS_OTA_REBOOTING && shown != ota) {
+        jarvis_ws_audio_send_ota_status("rebooting", NULL);
+        jarvis_display_show_message("Restarting...");
+    } else if (ota == JARVIS_OTA_RUNNING && jarvis_ota_percent() != shown_percent) {
+        shown_percent = jarvis_ota_percent();
+        char msg[20];
+        snprintf(msg, sizeof(msg), "Update %d%%", shown_percent);
+        jarvis_display_show_message(msg);
+    }
+    shown = ota;
+    return true;
+}
+
+// =============================================================================
 // MAIN TASK
 // =============================================================================
 
@@ -873,6 +937,11 @@ static void main_task(void* arg) {
     ESP_LOGI(TAG, "Main task started");
 
     while (1) {
+        if (process_ota()) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+            continue;
+        }
+
         int64_t now = esp_timer_get_time() / 1000;
 
         // Check button
@@ -1065,9 +1134,12 @@ static void main_task(void* arg) {
 extern "C" void app_main(void) {
     ESP_LOGI(TAG, "=================================");
     ESP_LOGI(TAG, "JARVIS AtomS3R Starting...");
-    ESP_LOGI(TAG, "Firmware: %s", FIRMWARE_VERSION);
+    ESP_LOGI(TAG, "Firmware: %s", jarvis_ota_version());
     ESP_LOGI(TAG, "(Persistent WS + Opus + microWakeWord)");
     ESP_LOGI(TAG, "=================================");
+
+    // If this is the first boot after an OTA, from here on the rollback is armed
+    jarvis_ota_boot_guard();
 
     // Initialize NVS
     init_nvs();
@@ -1090,11 +1162,19 @@ extern "C" void app_main(void) {
     jarvis_display_show_message("Connecting...");
     vTaskDelay(pdMS_TO_TICKS(10));
 
-    // Initialize network (WiFi)
-    if (!jarvis_network_init()) {
-        jarvis_display_show_message("WiFi FAILED");
-        ESP_LOGE(TAG, "WiFi failed - halting");
+    // WiFi, server and token of this house (partition written by the USB flash)
+    if (!jarvis_settings_load()) {
+        jarvis_display_show_message("NO CONFIG (USB)");
+        ESP_LOGE(TAG, "House settings missing: flash them via USB - halting");
         while (1) vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+
+    // Initialize network (WiFi). A router that is down is waited for, not a reason to halt
+    if (!jarvis_network_init()) {
+        ESP_LOGE(TAG, "No WiFi yet, waiting for it");
+        jarvis_display_show_message("Waiting WiFi...");
+        while (!jarvis_network_wait_connected(10000)) {}
+        jarvis_display_show_message("Connecting...");
     }
     vTaskDelay(pdMS_TO_TICKS(10));
 
