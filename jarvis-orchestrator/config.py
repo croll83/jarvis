@@ -492,7 +492,13 @@ GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta"
 
 # --- API Model Names ---
 GROQ_WHISPER_MODEL = "whisper-large-v3-turbo"
-OPENROUTER_ROUTER_MODEL = os.getenv("OPENROUTER_ROUTER_MODEL", "qwen/qwen-2.5-7b-instruct")
+# Il router locale e' un Qwen 3.5 4B, che su OpenRouter non c'e': il 9B e' il piu'
+# piccolo della stessa famiglia. Il vecchio qwen-2.5-7b-instruct da' 404 (29/12/2026).
+OPENROUTER_ROUTER_MODEL = os.getenv("OPENROUTER_ROUTER_MODEL", "qwen/qwen3.5-9b")
+# Equivalente OpenRouter di ROUTER_CHAT_TEMPLATE_KWARGS: senza, il modello spende i
+# max_tokens in ragionamento e `content` torna vuoto. Va in TUTTE le chiamate a
+# OPENROUTER_ROUTER_MODEL. Un modello con ragionamento obbligatorio lo rifiuta.
+OPENROUTER_REASONING = {"effort": "none"}
 GEMINI_REASONING_MODEL = "gemini-2.0-flash"
 
 # --- API Timeouts (seconds) ---
