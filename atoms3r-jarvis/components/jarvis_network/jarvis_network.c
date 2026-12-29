@@ -23,6 +23,7 @@
 #include "esp_crt_bundle.h"
 #include "nvs_flash.h"
 #include "cJSON.h"
+#include "jarvis_settings.h"
 
 static const char *TAG = "NETWORK";
 
@@ -30,54 +31,18 @@ static const char *TAG = "NETWORK";
 // CONFIGURATION
 // =============================================================================
 
-#ifdef CONFIG_WIFI_SSID
-#define WIFI_SSID           CONFIG_WIFI_SSID
-#else
-#define WIFI_SSID           "YOUR_WIFI_SSID"
-#endif
-
-#ifdef CONFIG_WIFI_PASSWORD
-#define WIFI_PASSWORD       CONFIG_WIFI_PASSWORD
-#else
-#define WIFI_PASSWORD       "YOUR_WIFI_PASSWORD"
-#endif
-
-#ifdef CONFIG_JARVIS_SERVER_HOST
-#define JARVIS_SERVER_HOST  CONFIG_JARVIS_SERVER_HOST
-#else
-#define JARVIS_SERVER_HOST  "jarvis.local"
-#endif
-
-#ifdef CONFIG_JARVIS_SERVER_PORT
-#define JARVIS_SERVER_PORT  CONFIG_JARVIS_SERVER_PORT
-#else
-#define JARVIS_SERVER_PORT  5000
-#endif
-
-#if JARVIS_SERVER_PORT == 443
-#define JARVIS_URL_SCHEME   "https"
-#define JARVIS_USE_TLS      1
-#else
-#define JARVIS_URL_SCHEME   "http"
-#define JARVIS_USE_TLS      0
-#endif
-
-#if JARVIS_USE_TLS
-#define JARVIS_TLS_CONFIG  .crt_bundle_attach = esp_crt_bundle_attach,
-#else
-#define JARVIS_TLS_CONFIG
-#endif
-
-#ifdef CONFIG_JARVIS_API_TOKEN
-#define JARVIS_API_TOKEN    CONFIG_JARVIS_API_TOKEN
-#else
-#define JARVIS_API_TOKEN    ""
-#endif
-
-#define JARVIS_HAS_TOKEN    (JARVIS_API_TOKEN[0] != '\0')
+// WiFi, server e token vengono dalla partizione jcfg (jarvis_settings), non dal binario
+#define SERVER_HOST         (jarvis_settings_get()->server_host)
+#define SERVER_PORT         ((int)jarvis_settings_get()->server_port)
+#define SERVER_IS_TLS       (SERVER_PORT == 443)
+#define SERVER_URL_SCHEME   (SERVER_IS_TLS ? "https" : "http")
+#define JARVIS_TLS_CONFIG   .crt_bundle_attach = esp_crt_bundle_attach,
 
 #define WIFI_CONNECTED_BIT  BIT0
-#define WIFI_FAIL_BIT       BIT1
+
+// Riconnessione: subito per i primi tentativi, poi ogni 5 s senza mai arrendersi
+#define WIFI_FAST_RETRIES       10
+#define WIFI_RETRY_INTERVAL_US  (5 * 1000000)
 
 #define WS_AUDIO_PATH "/ws/audio"
 
@@ -120,7 +85,7 @@ static esp_err_t http_event_handler(esp_http_client_event_t *evt) {
 static EventGroupHandle_t wifi_event_group = NULL;
 static bool wifi_connected = false;
 static int retry_count = 0;
-#define MAX_RETRY 10
+static esp_timer_handle_t wifi_retry_timer = NULL;
 
 // Callbacks
 static server_response_callback_t response_callback = NULL;
@@ -132,9 +97,10 @@ static config_update_callback_t config_callback = NULL;
 // =============================================================================
 
 static void set_auth_header(esp_http_client_handle_t client) {
-    if (JARVIS_HAS_TOKEN) {
+    const char *token = jarvis_network_get_api_token();
+    if (token[0]) {
         char auth_header[128];
-        snprintf(auth_header, sizeof(auth_header), "Bearer %s", JARVIS_API_TOKEN);
+        snprintf(auth_header, sizeof(auth_header), "Bearer %s", token);
         esp_http_client_set_header(client, "Authorization", auth_header);
     }
 }
@@ -143,19 +109,26 @@ static void set_auth_header(esp_http_client_handle_t client) {
 // WIFI EVENT HANDLER
 // =============================================================================
 
+static void wifi_retry_cb(void *arg) {
+    esp_wifi_connect();
+}
+
 static void wifi_event_handler(void* arg, esp_event_base_t event_base,
                                int32_t event_id, void* event_data) {
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
         esp_wifi_connect();
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
         wifi_connected = false;
-        if (retry_count < MAX_RETRY) {
-            esp_wifi_connect();
+        xEventGroupClearBits(wifi_event_group, WIFI_CONNECTED_BIT);
+        // Un router spento per qualche minuto non deve lasciare il device offline per sempre
+        if (retry_count < WIFI_FAST_RETRIES) {
             retry_count++;
-            ESP_LOGI(TAG, "Retry connection (%d/%d)", retry_count, MAX_RETRY);
+            ESP_LOGI(TAG, "WiFi lost, retry %d/%d", retry_count, WIFI_FAST_RETRIES);
+            esp_wifi_connect();
         } else {
-            xEventGroupSetBits(wifi_event_group, WIFI_FAIL_BIT);
-            ESP_LOGE(TAG, "WiFi connection failed");
+            ESP_LOGW(TAG, "WiFi still down, next try in 5 s");
+            esp_timer_stop(wifi_retry_timer);
+            esp_timer_start_once(wifi_retry_timer, WIFI_RETRY_INTERVAL_US);
         }
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t* event = (ip_event_got_ip_t*) event_data;
@@ -174,6 +147,8 @@ bool jarvis_network_init(void) {
     ESP_LOGI(TAG, "Initializing network...");
 
     wifi_event_group = xEventGroupCreate();
+    const esp_timer_create_args_t retry_args = { .callback = wifi_retry_cb, .name = "wifi_retry" };
+    ESP_ERROR_CHECK(esp_timer_create(&retry_args, &wifi_retry_timer));
 
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
@@ -194,26 +169,23 @@ bool jarvis_network_init(void) {
             .threshold.authmode = WIFI_AUTH_WPA2_PSK,
         },
     };
-    strncpy((char*)wifi_config.sta.ssid, WIFI_SSID, sizeof(wifi_config.sta.ssid));
-    strncpy((char*)wifi_config.sta.password, WIFI_PASSWORD, sizeof(wifi_config.sta.password));
+    const jarvis_settings_t *house = jarvis_settings_get();
+    strncpy((char*)wifi_config.sta.ssid, house->wifi_ssid, sizeof(wifi_config.sta.ssid));
+    strncpy((char*)wifi_config.sta.password, house->wifi_password, sizeof(wifi_config.sta.password));
 
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
     ESP_ERROR_CHECK(esp_wifi_start());
 
-    ESP_LOGI(TAG, "Connecting to WiFi: %s", WIFI_SSID);
+    ESP_LOGI(TAG, "Connecting to WiFi: %s", house->wifi_ssid);
 
-    EventBits_t bits = xEventGroupWaitBits(wifi_event_group,
-            WIFI_CONNECTED_BIT | WIFI_FAIL_BIT,
-            pdFALSE, pdFALSE, pdMS_TO_TICKS(30000));
+    return jarvis_network_wait_connected(30000);
+}
 
-    if (bits & WIFI_CONNECTED_BIT) {
-        ESP_LOGI(TAG, "WiFi connected!");
-        return true;
-    }
-
-    ESP_LOGE(TAG, "WiFi connection failed");
-    return false;
+bool jarvis_network_wait_connected(uint32_t timeout_ms) {
+    EventBits_t bits = xEventGroupWaitBits(wifi_event_group, WIFI_CONNECTED_BIT,
+                                           pdFALSE, pdFALSE, pdMS_TO_TICKS(timeout_ms));
+    return (bits & WIFI_CONNECTED_BIT) != 0;
 }
 
 void jarvis_network_deinit(void) {
@@ -251,8 +223,8 @@ bool jarvis_network_fetch_config(const char* device_id, device_config_t* out_con
     if (!wifi_connected || !device_id || !out_config) return false;
 
     char url[192];
-    snprintf(url, sizeof(url), JARVIS_URL_SCHEME "://%s:%d/device_config?device_id=%s",
-             JARVIS_SERVER_HOST, JARVIS_SERVER_PORT, device_id);
+    snprintf(url, sizeof(url), "%s://%s:%d/device_config?device_id=%s",
+             SERVER_URL_SCHEME, SERVER_HOST, SERVER_PORT, device_id);
 
     ESP_LOGI(TAG, "Fetching config from: %s", url);
 
@@ -337,8 +309,8 @@ bool jarvis_network_send_heartbeat(const char* device_id, const char* firmware_v
     if (!wifi_connected || !device_id) return false;
 
     char url[128];
-    snprintf(url, sizeof(url), JARVIS_URL_SCHEME "://%s:%d/heartbeat",
-             JARVIS_SERVER_HOST, JARVIS_SERVER_PORT);
+    snprintf(url, sizeof(url), "%s://%s:%d/heartbeat",
+             SERVER_URL_SCHEME, SERVER_HOST, SERVER_PORT);
 
     cJSON* json = cJSON_CreateObject();
     cJSON_AddStringToObject(json, "device_id", device_id);
@@ -437,8 +409,8 @@ bool jarvis_network_fetch_temperature(const char* room, float* temp) {
     room_lower[i] = '\0';
 
     char url[192];
-    snprintf(url, sizeof(url), JARVIS_URL_SCHEME "://%s:%d/room_temperature/%s",
-             JARVIS_SERVER_HOST, JARVIS_SERVER_PORT, room_lower);
+    snprintf(url, sizeof(url), "%s://%s:%d/room_temperature/%s",
+             SERVER_URL_SCHEME, SERVER_HOST, SERVER_PORT, room_lower);
 
     ESP_LOGI(TAG, "Fetching temperature from: %s", url);
 
@@ -501,8 +473,8 @@ void jarvis_network_notify_dnd(const char* device_id, bool enabled) {
     if (!device_id || device_id[0] == '\0') return;
 
     char url[128];
-    snprintf(url, sizeof(url), JARVIS_URL_SCHEME "://%s:%d/device_status",
-             JARVIS_SERVER_HOST, JARVIS_SERVER_PORT);
+    snprintf(url, sizeof(url), "%s://%s:%d/device_status",
+             SERVER_URL_SCHEME, SERVER_HOST, SERVER_PORT);
 
     cJSON* json = cJSON_CreateObject();
     cJSON_AddStringToObject(json, "device_id", device_id);
@@ -535,8 +507,8 @@ void jarvis_network_poll_state(const char* device_id) {
     if (!device_id || device_id[0] == '\0') return;
 
     char url[256];
-    snprintf(url, sizeof(url), JARVIS_URL_SCHEME "://%s:%d/device_status?device_id=%s",
-             JARVIS_SERVER_HOST, JARVIS_SERVER_PORT, device_id);
+    snprintf(url, sizeof(url), "%s://%s:%d/device_status?device_id=%s",
+             SERVER_URL_SCHEME, SERVER_HOST, SERVER_PORT, device_id);
 
     char body_buf[512] = {0};
     http_response_buf_t resp_buf = {
@@ -597,8 +569,8 @@ void jarvis_network_suppress_speaker(const char* device_id) {
     }
 
     char url[128];
-    snprintf(url, sizeof(url), JARVIS_URL_SCHEME "://%s:%d/speaker/suppress",
-             JARVIS_SERVER_HOST, JARVIS_SERVER_PORT);
+    snprintf(url, sizeof(url), "%s://%s:%d/speaker/suppress",
+             SERVER_URL_SCHEME, SERVER_HOST, SERVER_PORT);
 
     cJSON* json = cJSON_CreateObject();
     cJSON_AddStringToObject(json, "device_id", device_id);
@@ -646,35 +618,11 @@ void jarvis_network_get_ws_audio_url(const char *device_id, char *buf, size_t si
     if (!buf || size == 0) return;
     const char *token = jarvis_network_get_api_token();
 
-    // Check for full URL override (e.g. wakeword-server on LAN)
-    #ifdef CONFIG_JARVIS_WS_URL
-    if (CONFIG_JARVIS_WS_URL[0] != '\0') {
-        // Use the override URL, append device_id and token as query params
-        if (token && token[0]) {
-            snprintf(buf, size, "%s?device_id=%s&token=%s",
-                     CONFIG_JARVIS_WS_URL,
-                     device_id ? device_id : "", token);
-        } else {
-            snprintf(buf, size, "%s?device_id=%s",
-                     CONFIG_JARVIS_WS_URL,
-                     device_id ? device_id : "");
-        }
-        return;
-    }
-    #endif
-
-    // Default: build URL from host:port
-    if (token && token[0]) {
-        snprintf(buf, size, "ws://%s:%d%s?device_id=%s&token=%s",
-                 JARVIS_SERVER_HOST, JARVIS_SERVER_PORT, WS_AUDIO_PATH,
-                 device_id ? device_id : "", token);
-    } else {
-        snprintf(buf, size, "ws://%s:%d%s?device_id=%s",
-                 JARVIS_SERVER_HOST, JARVIS_SERVER_PORT, WS_AUDIO_PATH,
-                 device_id ? device_id : "");
-    }
+    snprintf(buf, size, "%s://%s:%d%s?device_id=%s%s%s",
+             SERVER_IS_TLS ? "wss" : "ws", SERVER_HOST, SERVER_PORT, WS_AUDIO_PATH,
+             device_id ? device_id : "", token[0] ? "&token=" : "", token);
 }
 
 const char* jarvis_network_get_api_token(void) {
-    return JARVIS_API_TOKEN;
+    return jarvis_settings_get()->api_token;
 }

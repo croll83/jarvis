@@ -18,6 +18,9 @@ cmake_minimum_required(VERSION 3.16)
 # Imposta il target a ESP32-S3
 set(IDF_TARGET "esp32s3")
 
+# Versione del firmware: unica fonte (hello, heartbeat, log, OTA). Da alzare a ogni rilascio
+set(PROJECT_VER "5.4.0-ws")
+
 # Include le componenti custom
 set(EXTRA_COMPONENT_DIRS
     ${CMAKE_CURRENT_SOURCE_DIR}/components

@@ -18,7 +18,7 @@ import httpx
 import numpy as np
 import opuslib
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Query, Request, HTTPException
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from config import (
@@ -33,6 +33,7 @@ from config import (
     LIVE_COMMAND_MIN_SPEECH_MS, LIVE_COMMAND_MARGIN_DB, LIVE_COMMAND_MIN_DBFS,
     LIVE_COMMAND_CHIRP_SKIP_MS, PCM_WAKE, PCM_WAKE_THRESHOLD, WAKING_TIMEOUT_S,
 )
+import firmware
 from wakeword import DeviceWakeWordEngine
 from multiroom import MultiroomCooldown
 from relay import OrchestratorRelay
@@ -110,6 +111,7 @@ class DeviceConnection:
         self.waking_epoch: int = 0
         self.waking_timer: Optional[asyncio.Task] = None
         self.live_session: bool = False  # True during live session
+        self.ota: Optional[dict] = None  # Aggiornamento firmware: ultimo ota_status del device
         self.tts_prepare_token = None    # avviso asincrono in corso (prepare_tts)
         self._ws_write_lock = asyncio.Lock()  # Serializza write verso device
 
@@ -349,6 +351,12 @@ async def _handle_text(conn: DeviceConnection, raw: str):
         if conn.relay and conn.relay.is_connected:
             await conn.relay.send_text(raw)
         logger.debug(f"[{conn.device_id}] volume_change relayed")
+
+    elif msg_type == "ota_status":
+        # started | rebooting | busy | error: solo per tools/ota.py, l'orchestrator non c'entra
+        conn.ota = {"status": str(msg.get("status")), "detail": msg.get("detail")}
+        logger.info(f"[{conn.device_id}] Firmware update: {conn.ota['status']}"
+                    f"{' - ' + str(conn.ota['detail']) if conn.ota['detail'] else ''}")
 
     elif msg_type == "live_start":
         # Richiesta live dal device: wake rilevata in locale (NabuVoice, con pre-roll) o tap
@@ -1839,8 +1847,51 @@ async def list_devices():
                 "live_on_wake": conn.live_on_wake,
                 "wake_voice_gate": conn.wake_voice_gate,
                 "wake": _wake_mode(conn),
+                "ota_capable": "ota" in conn.caps,
+                "ota": conn.ota,
             })
     return result
+
+
+# ---------------------------------------------------------------------------
+# Aggiornamento firmware via WiFi (AtomS3R con la cap "ota"), vedi atoms3r-jarvis/tools/ota.py
+# ---------------------------------------------------------------------------
+
+@app.post("/api/ota/{device_id}")
+async def start_ota(device_id: str, request: Request):
+    """Corpo = jarvis_atoms3r.bin. Risponde appena il device e' avvisato: l'esito si segue in
+    /api/devices ("ota", poi la nuova versione in "firmware" quando si ricollega)."""
+    if DEVICE_API_TOKEN and request.headers.get("Authorization", "") != f"Bearer {DEVICE_API_TOKEN}":
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    try:
+        image = firmware.add(await request.body())
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    device_id = device_id.upper().strip()
+    async with _connections_lock:
+        conn = _connections.get(device_id)
+    if not conn:
+        raise HTTPException(status_code=404, detail=f"Device {device_id} not connected")
+    if "ota" not in conn.caps:
+        raise HTTPException(status_code=409, detail=f"Firmware {conn.firmware_version} has no OTA: flash via USB")
+    if conn.state != DeviceState.IDLE or conn.live_session or conn.hub_session is not None:
+        raise HTTPException(status_code=409, detail=f"Device busy ({conn.state.value})")
+
+    conn.ota = {"status": "sent", "detail": None}
+    logger.info(f"[{device_id}] Firmware update {conn.firmware_version} -> {image.version}")
+    await conn.send_json({"type": "ota_update", "path": f"/firmware/{image.sha256}.bin",
+                          "sha256": image.sha256, "size": len(image.data)})
+    return {"device_id": device_id, "from": conn.firmware_version, "to": image.version}
+
+
+@app.get("/firmware/{sha256}.bin")
+async def download_firmware(sha256: str):
+    """Scaricata dal device. Senza token: l'immagine non contiene credenziali."""
+    image = firmware.get(sha256)
+    if image is None:
+        raise HTTPException(status_code=404, detail="Unknown firmware")
+    return Response(image.data, media_type="application/octet-stream")
 
 
 # ---------------------------------------------------------------------------

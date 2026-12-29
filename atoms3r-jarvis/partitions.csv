@@ -1,20 +1,20 @@
-# ESP-IDF Partition Table for JARVIS AtomS3R
-# Flash: 8MB (0x800000 = 8388608 bytes)
+# ESP-IDF Partition Table for JARVIS AtomS3R (flash 8MB)
 #
-# Layout ottimizzato (microWakeWord — modello embedded nel firmware):
-# - nvs:     24KB  (NVS storage)
-# - phy:     4KB   (PHY calibration)
-# - factory: 4.5MB (Codice applicazione + TFLite model embedded ~110KB)
-# - icons:   1MB   (Icone Lucide + font personalizzati)
-# - storage: 2MB   (Dati di sistema, config, cache)
+# Due slot applicazione da 3MB: l'OTA scrive in quello libero e il bootloader
+# torna al precedente se il nuovo firmware non si conferma (vedi jarvis_ota).
 #
-# Totale: 24K + 4K + 4.5M + 1M + 2M = ~7.5MB (con margine su 8MB)
-# Nota: la partizione 'model' è stata rimossa — il modello TFLite jarvis_it.tflite
-# (~110KB) è compilato direttamente nel firmware come array C.
+# - nvs:     24KB  impostazioni utente (DND, rotazione): stesso offset di sempre,
+#                  il flash USB non le cancella
+# - otadata:  8KB  quale slot avviare
+# - jcfg:    24KB  WiFi, host e token della casa: scritta SOLO via USB, l'OTA non
+#                  la tocca (il binario e' lo stesso per tutte le case)
+#
+# Restano liberi ~1.9MB in coda.
 #
 # Name,     Type, SubType, Offset,   Size,     Flags
-nvs,        data, nvs,     ,         0x6000,
-phy_init,   data, phy,     ,         0x1000,
-factory,    app,  factory, ,         0x480000,
-icons,      data, spiffs,  ,         0x100000,
-storage,    data, spiffs,  ,         0x200000,
+nvs,        data, nvs,     0x9000,   0x6000,
+phy_init,   data, phy,     0xf000,   0x1000,
+otadata,    data, ota,     0x10000,  0x2000,
+jcfg,       data, nvs,     0x12000,  0x6000,
+ota_0,      app,  ota_0,   0x20000,  0x300000,
+ota_1,      app,  ota_1,   0x320000, 0x300000,
