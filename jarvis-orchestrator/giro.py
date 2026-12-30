@@ -27,6 +27,10 @@ Due modi di entrare:
                     live_session_start{..., replay}  "all": all'hub l'audio gia' detto;
                                                      "none": la frase e' in offer_extra.request
                     live_declined{req_id, reason:"voice_gate"}   a riposo, in silenzio
+  con `caps` "confirm_tap" (occhiali) la conferma si da' anche dalla lente, dopo phrase_turn:
+      orch -> peer  phrase_confirm{req_id, id, text, ttl_s}      insieme alla domanda a voce
+      peer -> orch  phrase_confirm_reply{req_id, id, answer: "yes"|"no", source}
+      orch -> peer  phrase_confirm_done{req_id, id, outcome: "yes"|"no"|"expired"|"cancelled"}
 - turno classico: audio_start normale (telefono, orologio, pulsante, microfono riaperto da noi).
 
 La domotica gira con `_capture`, come /api/tools/voice_command: process_jarvis_logic non parla e
@@ -39,6 +43,7 @@ import contextvars
 import logging
 import re
 import time
+import uuid
 from dataclasses import dataclass, field
 from typing import Any, Dict, Optional
 
@@ -48,10 +53,14 @@ logger = logging.getLogger("JARVIS_GIRO")
 
 CAP_FRASE = "phrase"
 CAP_RELAY = "relay"
+CAP_TOCCO = "confirm_tap"
 TIPI_PERSONALI = ("AndroidPhone", "AndroidWear")
 ESECUZIONE_MAX_S = 25.0
 # Il microfono riaperto da noi non ha dato niente (device sparito, trigger_listen perso)
 GIRO_FERMO_S = 60.0
+# Fra speech_end e tts_done: prima l'Atom non ha ancora lasciato l'ascolto e lo perderebbe
+CHIUDE_MIC_S = 0.3
+CONFERMA_TTL_S = 20  # solo per la card sulla lente: la conferma la chiude phrase_confirm_done
 # Frase tagliata in testa: chi parla subito dopo la wake comincia prima del rilevamento
 CODA_PREROLL_S = 0.3
 
@@ -61,7 +70,9 @@ _CHIUDI = re.compile(
     r"^(?:(?:no|ok|dai|va bene|grazie)\s+)*"
     r"(?:annulla(?:to|re)?|a nulla|nulla|anula|niente|non fa niente|lascia (?:stare|perdere)|"
     r"chiudi(?: (?:la )?(?:sessione|chiamata|live|qui))?|basta(?: cosi| così)?|falso allarme)"
-    r"(?:\s+(?:grazie|jarvis|tutto))*$")
+    r"(?:\s+(?:grazie|jarvis))*$|^annulla tutto$")
+# Senza un tipo il bersaglio sarebbe ogni cosa della casa, apriporta compresi
+_CHIUDI_TUTTO = re.compile(r"^(?:(?:no|ok|dai)\s+)*(?:chiudi|chiudere) tutto(?:\s+(?:grazie|per favore))*$")
 _LUCE = re.compile(r"\b(luc[ei]|lampad\w*|farett\w*|plafonier\w*|lampadin\w*|led|strip)\b")
 _VERSO_APRE = re.compile(r"\b(apri\w*|alza\w*|solleva\w*|tira su|sblocca\w*)\b")
 _VERSO_CHIUDE = re.compile(r"\b(chiud\w*|abbass\w*|tira giu|tira giù|serra|blocca\w*)\b")
@@ -137,6 +148,7 @@ def nome_parlato(entity_ids: list, descrizione: str) -> str:
     "1 cover in Box" -> "la porta del Box"."""
     d = " ".join(str(descrizione or "").split())
     primo = str(entity_ids[0]) if entity_ids else ""
+    d = d.split(" (compresi:")[0]  # i nomi li dice _anche_protetti: qui sono id di Home Assistant
     m = re.match(r"^(\d+) cover in (.+)$", d)
     if m:
         dove = "" if m.group(2).count(",") > 1 else f" {m.group(2)}"
@@ -144,7 +156,10 @@ def nome_parlato(entity_ids: list, descrizione: str) -> str:
             return f"la porta{dove}"
         if all("lame" in str(e) for e in entity_ids):
             return f"le lame{dove}"
-        return f"la tapparella{dove}" if m.group(1) == "1" else f"{m.group(1)} tapparelle{dove}"
+        n = sum(e.startswith("cover.") and not _PROTETTO.search(e) for e in map(str, entity_ids)) or int(m.group(1))
+        return f"la tapparella{dove}" if n == 1 else f"{n} tapparelle{dove}"
+    if len(entity_ids) > 1 and all("unlock_door" in str(e) for e in entity_ids):
+        return "porte e cancelli"
     parola = d.split(" ", 1)[0].lower() if d else ""
     if parola in ("il", "lo", "la", "i", "gli", "le") or d.lower().startswith("l'"):
         return d
@@ -158,6 +173,26 @@ def nome_parlato(entity_ids: list, descrizione: str) -> str:
     if primo.startswith("cover."):
         return f"la tapparella {d}"
     return d
+
+
+_PROTETTO = re.compile(r"garage|lame")
+
+
+def anche_protetti(needs: dict) -> str:
+    """", e anche la porta del box": un comando di massa deve dire gli accessi che si porta dietro."""
+    ids, protetti = needs.get("entity_ids") or [], needs.get("l3_entity_ids") or []
+    if len(ids) < 2:
+        return ""
+    nomi = []
+    for e in protetti:
+        nome = ("la porta del box" if "garage" in e else "le lame" if "lame" in e
+                else "porte e cancelli" if "unlock_door" in e else "l'antifurto" if e.startswith("alarm_control_panel.")
+                else "" if "livello_predefinito" in e else e.split(".", 1)[-1].replace("_", " "))
+        if nome and nome not in nomi:
+            nomi.append(nome)
+    if not nomi or (len(nomi) == 1 and set(ids) == set(protetti)):
+        return ""
+    return ", e anche " + " e ".join(nomi)
 
 
 def frase_azione(azione: str, entity_ids: list, descrizione: str) -> str:
@@ -243,14 +278,19 @@ def _in_background(coro) -> asyncio.Task:
 
 class Giro:
     """Un giro: dalla wake al riposo o a Gemini. `fase`: "frase" (la prima), "ripeti" (dopo "puoi
-    ripetere?"), "conferma" (dopo "confermi?")."""
+    ripetere?"), "conferma" (dopo "confermi?"), "eseguo" (confermato: non si ascolta piu')."""
 
     def __init__(self, device_id: str, *, req_id: str = "", trigger: str = "", relay: bool = True,
-                 davanti: bool = False):
+                 davanti: bool = False, tocco: bool = False):
         self.device_id = _chiave(device_id)
         self.req_id = req_id
         self.trigger = trigger
         self.relay = relay
+        self.tocco = tocco              # la conferma si puo' dare anche dalla lente
+        self.conferma_id: Optional[str] = None  # conferma aperta sulla lente
+        self.domanda = ""
+        self.consegna: Optional[asyncio.Task] = None  # la risposta che sta uscendo
+        self.a_gemini = False
         self.davanti = davanti          # il peer e' ancora nella sua attesa del live
         self.fase = "frase"
         self.riaperto = False           # abbiamo mandato noi trigger_listen
@@ -280,6 +320,8 @@ class Giro:
         if self.finito:
             return
         self.finito = True
+        if self.conferma_id:
+            _in_background(self._fine_conferma("cancelled"))
         if _giri.get(self.device_id) is self:
             _giri.pop(self.device_id, None)
         if self._guardia is not None and self._guardia is not asyncio.current_task():
@@ -307,9 +349,17 @@ class Giro:
             self.cap["closed"] = True
         if not self.verdetto.done():
             self.verdetto.set_result(None)
+        self._zitto()
         from ws_audio_handler import dimentica_turno
         dimentica_turno(self.device_id)
         self._chiudi(f"annullato ({perche})")
+
+    def _zitto(self) -> None:
+        """Ferma la risposta che sta uscendo, con quello che la segue (microfono, tts_done)."""
+        if self.consegna is not None:
+            self.consegna.cancel()
+        from main import cancel_pending_tts_task
+        cancel_pending_tts_task(self.device_id)
 
     def _arma_guardia(self) -> None:
         if self._guardia is not None:
@@ -339,8 +389,16 @@ class Giro:
     async def ascolto_vuoto(self, motivo: str) -> None:
         """L'ascolto e' finito senza una frase: "silenzio" (nessuno ha parlato in tempo) o "tetto"
         (parlato che non finisce: la TV, o un discorso che non e' un comando)."""
-        if self.finito:
+        if self.finito or self.fase == "eseguo":
             return
+        if not self.davanti:
+            # Il device tiene il microfono aperto fino a speech_end: senza, ignora trigger_listen
+            from ws_audio_handler import send_device_message
+            await send_device_message(self.device_id, {"type": "speech_end"})
+            if self.fase != "frase":
+                await asyncio.sleep(CHIUDE_MIC_S)
+                if self.finito or self.fase == "eseguo":
+                    return
         if self.fase == "conferma":
             await self._sollecita()
         elif self.fase == "ripeti":
@@ -350,7 +408,7 @@ class Giro:
 
     async def frase(self, testo: str, ctx: dict) -> None:
         """La frase trascritta. Non solleva: qualunque errore chiude il giro."""
-        if self.finito:
+        if self.finito or self.fase == "eseguo":
             return
         self.ctx = ctx
         if ctx.get("speaker_identified"):
@@ -366,7 +424,7 @@ class Giro:
 
     async def non_trascritta(self, stt: Any, ctx: dict) -> None:
         """Parlato senza testo (rumore, lingua sbagliata, STT giu')."""
-        if self.finito:
+        if self.finito or self.fase == "eseguo":
             return
         self.ctx = ctx
         if self.fase == "conferma":
@@ -396,9 +454,25 @@ class Giro:
             return
         if self.da_chiarire and not _VERBO.search(_norma(testo)):
             # "Quale intendi?" "quella del box": da sola non e' un comando
-            testo = f"{self.testo} {testo}"
+            testo = self._unisci(testo, ctx)
+        if _CHIUDI_TUTTO.match(_norma(testo)):
+            testo = "chiudi tutte le tapparelle"
         self.testo = testo
         await self._valuta(await self._esegui(testo, ctx))
+
+    def _unisci(self, risposta: str, ctx: dict) -> str:
+        """Il comando di prima con la risposta a "quale?"."""
+        import main as m
+        import router_model as rm
+        unito = f"{self.testo} {risposta}"
+        if not re.search(r"\btutt[ei]\b", _norma(risposta)):
+            return unito
+        dove = m._extract_target_from_user_text(unito, ctx.get("location")) or ""
+        if m._detect_scope_phrase(unito) or (dove and not re.match(r"tutt|ogni", dove.lower())):
+            return unito
+        # "tutte" vuol dire tutte quelle della stanza, non della casa
+        stanza = rm.stanza_valida(ctx.get("location"), ctx.get("room"))
+        return f"{unito} in {stanza}" if stanza else risposta
 
     # ---- domotica -------------------------------------------------------------
 
@@ -453,10 +527,13 @@ class Giro:
             # "accendi la luce del box" non deve mai diventare una porta, nemmeno da confermare
             logger.warning(f"giro {self.device_id}: luce nella frase, accesso nel bersaglio {accessi}: scartato")
             return "Non ho capito quale luce. Puoi ripetere?"
+        apre, chiude = bool(_VERSO_APRE.search(t)), bool(_VERSO_CHIUDE.search(t))
+        if chiude and not apre and any("unlock_door" in e for e in ids):
+            # Un apriporta sa solo aprire: "chiudi il cancello" lo aprirebbe
+            return "Non ho capito se devo aprire o chiudere. Puoi ripetere?"
         if any(e.split(".")[0] in ("cover", "lock") for e in ids) and not regola:
             if azione not in _AZIONI_COPERTURE:
                 return "Non ho capito, puoi ripetere?"
-            apre, chiude = bool(_VERSO_APRE.search(t)), bool(_VERSO_CHIUDE.search(t))
             if (apre and not chiude and azione in _AZIONI_CHIUDE) or (chiude and not apre and azione in _AZIONI_APRE):
                 logger.warning(f"giro {self.device_id}: verso contrario, {azione} per {testo!r}: scartato")
                 return "Non ho capito se devo aprire o chiudere. Puoi ripetere?"
@@ -524,31 +601,58 @@ class Giro:
                                                  "identification_method", "location", "room")}
         self.fase, self.da_chiarire = "conferma", False
         frase = frase_azione(needs.get("action"), needs.get("entity_ids") or [], needs.get("description"))
-        await self._di_e_ascolta(f"{_maiuscola(frase)}, confermi?")
+        self.domanda = f"{_maiuscola(frase)}{anche_protetti(needs)}, confermi?"
+        await self._di_e_ascolta(self.domanda)
 
     async def _sollecita(self) -> None:
         self.solleciti += 1
         if self.solleciti > 1:
+            await self._fine_conferma("expired")
             await self._riposo("conferma non arrivata")
         else:
             await self._di_e_ascolta("Sto aspettando la tua conferma.")
 
-    async def _risposta(self, testo: str, ctx: dict) -> None:
+    async def _fine_conferma(self, esito: str) -> None:
+        """Toglie la card dalla lente (una volta sola)."""
+        cid, self.conferma_id = self.conferma_id, None
+        if cid:
+            import main as m
+            await m._send_live_message(self.device_id, {"type": "phrase_confirm_done", "req_id": self.req_id,
+                                                        "id": cid, "outcome": esito})
+
+    def tocca(self, cid: str, risposta: str) -> bool:
+        """Conferma data dalla lente: vince la prima risposta, voce o tocco. Il device e' personale,
+        quindi chi tocca e' chi ha chiesto."""
+        if self.finito or self.fase != "conferma" or not cid or cid != self.conferma_id \
+                or risposta not in ("yes", "no"):
+            return False
+        from ws_audio_handler import chiudi_ascolto
+        self.fase, self.occupato = "eseguo", True
+        self._zitto()
+        chiudi_ascolto(self.device_id)
+        lancia(self, self._risposta("sì" if risposta == "yes" else "no", {**self.ctx, **self.chi}, dal_tocco=True))
+        return True
+
+    async def _risposta(self, testo: str, ctx: dict, dal_tocco: bool = False) -> None:
         from main import log_event
         risposta = risposta_conferma(testo)
         chi, nome = ctx.get("speaker_id"), ctx.get("speaker_name")
         if risposta is None:
             await self._sollecita()
-        elif risposta == "no":
+            return
+        altro = self.chi.get("speaker_id") and ctx.get("speaker_identified") and chi != self.chi["speaker_id"]
+        self.fase = "eseguo"
+        await self._fine_conferma("no" if risposta == "no" else "cancelled" if altro else "yes")
+        if risposta == "no":
             log_event("APPROVAL", f"giro {self.device_id}: conferma negata", chi, nome)
             await self._di_e_chiudi("Ok, annullato.", "conferma negata")
-        elif self.chi.get("speaker_id") and ctx.get("speaker_identified") and chi != self.chi["speaker_id"]:
+        elif altro:
             log_event("SECURITY", f"giro {self.device_id}: conferma da un'altra voce, annullata", chi, nome)
             await self._di_e_chiudi("La conferma deve darla chi ha chiesto il comando. Annullato.",
                                     "conferma di un altro")
         else:
-            log_event("APPROVAL", f"giro {self.device_id}: conferma data su {self.needs.get('l3_entity_ids')}",
-                      chi, nome)
+            log_event("APPROVAL", f"giro {self.device_id}: conferma data {'col tocco ' if dal_tocco else ''}su "
+                                  f"{self.needs.get('l3_entity_ids')}", chi, nome)
             # Il comando confermato gira con l'identita' di chi l'ha chiesto, non del "si'"
             self.ctx = {**ctx, **self.chi}
             await self._valuta(await self._esegui(self.testo, self.ctx, self.needs))
@@ -570,9 +674,19 @@ class Giro:
         await self._entra()
         if self.finito:
             return
+        if ascolta and self.tocco and self.fase == "conferma":
+            self.conferma_id = self.conferma_id or uuid.uuid4().hex[:12]
+            await m._send_live_message(self.device_id, {
+                "type": "phrase_confirm", "req_id": self.req_id, "id": self.conferma_id, "text": self.domanda,
+                "ttl_s": CONFERMA_TTL_S})
+        if self.finito or (ascolta and self.fase == "eseguo"):
+            return  # ha gia' risposto col tocco
         self.riaperto = False
-        await m.deliver_final_response(testo, {**self.ctx, "_capture": None, "_expect_reply": ascolta,
-                                               "_turno_aperto": aperto})
+        self.consegna = asyncio.create_task(m.deliver_final_response(
+            testo, {**self.ctx, "_capture": None, "_expect_reply": ascolta, "_turno_aperto": aperto}))
+        await asyncio.wait({self.consegna})
+        if not self.consegna.cancelled():
+            self.consegna.result()
 
     async def _di_e_ascolta(self, testo: str) -> None:
         import main as m
@@ -606,11 +720,15 @@ class Giro:
         elif cfg.get("use_internal_speaker"):
             from internal_tts import suona_bip
             await suona_bip(self.device_id, bluetooth=cfg.get("device_type") in TIPI_PERSONALI)
+            if self.finito:
+                return
             await notify_tts_done(self.device_id)
         else:
             casa = self.ctx.get("location")
             player = cfg.get("output_speaker") or config.DEFAULT_FALLBACK_SPEAKER
             await m.quick_feedback(True, player, None, casa)
+            if self.finito:
+                return
             await notify_tts_done(self.device_id)
         self._chiudi("riuscito")
 
@@ -649,7 +767,7 @@ class Giro:
         if self.finito:
             return
         import main as m
-        from ws_audio_handler import dimentica_turno, send_device_message
+        from ws_audio_handler import dimentica_turno
         if replay is None:
             replay = "none" if richiesta else "all"
         if richiesta and not richiesta.get("testo"):
@@ -659,15 +777,14 @@ class Giro:
             dimentica_turno(self.device_id)  # il turno si chiude col live_session_start
             if not self.verdetto.done():
                 self.verdetto.set_result(Passaggio(richiesta, replay, self.speaker))
+            self.a_gemini = True
             self._chiudi(f"a Gemini ({perche})")
             return
         ctx = self.ctx or m.contesto_device(self.device_id)
         if m.get_global_preference("dnd_mode", "False") != "True" and m._hub_available(self.device_id) \
                 and m._hub_session_count() < config.VOICE_LIVE_HUB_MAX_SESSIONS:
-            if not richiesta:
-                # Microfono ancora aperto: il client lascia il turno solo dopo speech_end
-                await send_device_message(self.device_id, {"type": "speech_end"})
             noto = bool(ctx.get("speaker_identified"))
+            self.a_gemini = True
             self._chiudi(f"a Gemini ({perche})")
             await m.start_live_session(
                 device_id=self.device_id, speaker_id=ctx.get("speaker_id") if noto else None,
@@ -682,6 +799,7 @@ class Giro:
         elif richiesta:
             await self._di_e_chiudi("Non ci sono riuscito, mi dispiace.", perche)
         else:
+            await asyncio.sleep(CHIUDE_MIC_S)
             await self._riposo(f"{perche}, hub non disponibile")
 
 
@@ -693,7 +811,8 @@ async def apri_davanti(device_id: str, req_id: str, trigger: str, caps, preroll:
     vecchio = corrente(device_id)
     if vecchio:
         vecchio.annulla("live_start nuovo")
-    g = Giro(device_id, req_id=req_id, trigger=trigger, relay=CAP_RELAY in caps, davanti=True)
+    g = Giro(device_id, req_id=req_id, trigger=trigger, relay=CAP_RELAY in caps, davanti=True,
+             tocco=CAP_TOCCO in caps)
     _giri[g.device_id] = g
     coda = preroll[-int(CODA_PREROLL_S * 32000):] if preroll else None
     if not await apri_ascolto(g.device_id, g.limiti(), coda) or not await send_device_message(
@@ -721,6 +840,9 @@ def su_audio_start(device_id: str) -> Optional[Limiti]:
         g.riaperto = False
         g._arma_guardia()
         return g.limiti()
+    if g is not None and g.riaperto and g.fase == "eseguo":
+        g.riaperto = False  # microfono partito mentre arrivava il tocco: non e' un turno nuovo
+        return g.limiti()
     if g is not None:
         g.annulla("turno nuovo")
     import main as m
@@ -729,6 +851,13 @@ def su_audio_start(device_id: str) -> Optional[Limiti]:
     g = Giro(device_id, trigger="turno")
     _giri[g.device_id] = g
     return g.limiti()
+
+
+def risposta_dal_tocco(device_id: str, msg: dict) -> None:
+    """phrase_confirm_reply{req_id, id, answer}: vale solo per la conferma aperta in questo momento."""
+    g = corrente(device_id)
+    if g is None or g.req_id != msg.get("req_id") or not g.tocca(str(msg.get("id") or ""), msg.get("answer")):
+        logger.info(f"giro {device_id}: phrase_confirm_reply fuori tempo, scartata")
 
 
 def su_microfono_riaperto(device_id: str) -> None:
@@ -782,14 +911,16 @@ def annulla(device_id: str, perche: str, req_id: Optional[str] = None) -> bool:
     return True
 
 
-async def attendi_libero(device_id: str, massimo_s: float = 30.0) -> None:
-    """Un annuncio non parla sopra un giro in corso: aspetta che finisca."""
+async def attendi_libero(device_id: str, massimo_s: float = 30.0) -> bool:
+    """Un annuncio non parla sopra un giro in corso: aspetta che finisca. False = e' finito in una
+    sessione Gemini, dove l'annuncio non si sentirebbe."""
     g = corrente(device_id)
     if g is None or _mio.get() is g:
-        return
+        return True
     logger.info(f"annuncio per {device_id} in attesa della fine del giro")
     try:
         await asyncio.wait_for(g.fine.wait(), massimo_s)
     except asyncio.TimeoutError:
         pass
+    return not g.a_gemini
 

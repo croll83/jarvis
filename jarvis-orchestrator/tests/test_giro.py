@@ -45,9 +45,9 @@ class Parole(unittest.TestCase):
 
     def test_chiudere(self):
         for t in ("annulla", "a nulla", "niente", "Niente, grazie.", "chiudi", "chiudi la sessione", "lascia stare",
-                  "no niente", "basta così"):
+                  "no niente", "basta così", "annulla tutto"):
             self.assertTrue(giro.vuole_chiudere(t), t)
-        for t in ("chiudi la tapparella", "chiudi tutto il box", "annulla il timer", "non c'è niente in frigo",
+        for t in ("chiudi tutto", "no chiudi tutto", "chiudi la tapparella", "chiudi tutto il box", "annulla il timer", "non c'è niente in frigo",
                   "accendi la luce", "basta luce in sala"):
             self.assertFalse(giro.vuole_chiudere(t), t)
 
@@ -67,6 +67,14 @@ class Parole(unittest.TestCase):
         self.assertEqual(f("close_cover", ["cover.tapparella_camera"], "Tapparella Camera"), "chiudo la tapparella Camera")
         self.assertEqual(f("open", ["cover.tapparella_a", "cover.tapparella_b"], "2 cover in Camera, Cucina"),
                          "apro 2 tapparelle Camera, Cucina")
+        tutte = ["cover.a", "cover.b", "cover.smart_garage_door_1_garage"]
+        needs = {"action": "open_cover", "entity_ids": tutte, "l3_entity_ids": tutte[2:]}
+        self.assertEqual(f("open_cover", tutte, "3 cover in Box, Camera, Sala (compresi: smart garage door 1 garage)"),
+                         "apro 2 tapparelle")
+        self.assertEqual(giro.anche_protetti(needs), ", e anche la porta del box")
+        self.assertEqual(giro.anche_protetti({"entity_ids": tutte[2:], "l3_entity_ids": tutte[2:]}), "")
+        lame = ["cover.lame_destra", "cover.lame_sinistra"]
+        self.assertEqual(giro.anche_protetti({"entity_ids": lame, "l3_entity_ids": lame}), "")
         self.assertEqual(f("turn_on", ["script.lamelle_30"], "Lame Pergotenda - 30°"), "porto le lame Pergotenda a 30 gradi")
         self.assertEqual(f("turn_on", ["script.rientro_a_casa"], "lo scenario Rientro a casa"),
                          "avvio lo scenario Rientro a casa")
@@ -219,8 +227,13 @@ class Giro(_Base):
     async def tace(self, motivo="silenzio"):
         conn = wsh._persistent_connections[DEV]
         conn.end_audio_session()
+        prima = len(self.ws.of("speech_end"))
+        davanti = giro.corrente(DEV).davanti
         await wsh._ascolto_vuoto(conn, motivo)
         await self.fermo()
+        if not davanti:
+            # Senza speech_end l'Atom resta in ascolto e ignora trigger_listen e tts_done
+            self.assertEqual(len(self.ws.of("speech_end")), prima + 1)
 
     async def apre_il_microfono(self):
         """Il device risponde al trigger_listen (o al dito) con audio_start."""
@@ -376,6 +389,7 @@ class Giro(_Base):
                 await self.dice("accendi la luce")
             self.assertEqual(f.ha_calls, [])
             self.assertEqual(self.detto, ["Quale luce, e in che stanza?"])
+            self.assertTrue(giro.corrente(DEV).da_chiarire, "la risposta 'in cucina' completa il comando")
         finally:
             router_model.stanza_valida = salvato
 
@@ -566,6 +580,171 @@ class Giro(_Base):
             await self.apre_il_microfono()
             await self.dice("riassumi le email")
         self.assertEqual((self.hermes, self.aperta()), (["riassumi le email"], []))
+
+    async def test_tutte_vuol_dire_della_stanza(self):
+        import router_model
+        visti = []
+        salvato = router_model.stanza_valida
+        router_model.stanza_valida = lambda _l, nome: nome and "Salotto"
+        ctx = {"location": "wagmi", "room": "x"}
+        try:
+            g = giro.Giro(DEV)
+            g.testo = "accendi la luce"
+            m_extract = main._extract_target_from_user_text
+            main._extract_target_from_user_text = lambda t, _l: visti.append(t) or "tutte"
+            try:
+                self.assertEqual(g._unisci("tutte e tre", ctx), "accendi la luce tutte e tre in Salotto")
+                self.assertEqual(g._unisci("tutte", {"location": "wagmi"}), "tutte")
+                self.assertEqual(g._unisci("quella rossa", ctx), "accendi la luce quella rossa")
+            finally:
+                main._extract_target_from_user_text = m_extract
+        finally:
+            router_model.stanza_valida = salvato
+
+    async def test_chiudi_il_cancello_non_lo_apre(self):
+        f = self.cancello()
+        await self.wake()
+        await self.dice("chiudi il carrabile")
+        self.assertEqual((f.ha_calls, self.detto),
+                         ([], ["Non ho capito se devo aprire o chiudere. Puoi ripetere?"]))
+
+    async def test_chiudi_tutto_sono_le_tapparelle(self):
+        visti = []
+        with Fakes(casa("close_cover", "cover"), ["cover.tapparella_camera"]) as f:
+            def risolve(*_a, user_text="", **_k):
+                visti.append(user_text)
+                return {"mode": "single", "entity_ids": ["cover.tapparella_camera"], "description": "Tapparella Camera"}
+            main._resolve_home_control_target = risolve
+            await self.wake()
+            await self.dice("Jarvis, chiudi tutto")
+        self.assertEqual((visti, len(f.ha_calls)), (["chiudi tutte le tapparelle"], 1))
+
+    async def test_stop_durante_la_domanda_non_riapre_il_microfono(self):
+        self.cancello()
+        parla = asyncio.Event()
+
+        async def lento(text, dev):
+            self.detto.append(text)
+            parla.set()
+            await asyncio.sleep(0.4)
+            return True, 0.0
+        internal_tts.speak_to_device = lento
+        await self.wake()
+        self.testi.append("apri il carrabile")
+        wsh.open_turn(DEV)
+        await main._process_ws_audio(DEV, b"\x01\x00" * 16000)
+        await asyncio.wait_for(parla.wait(), 2)
+        giro.annulla(DEV, "speaker_stop")
+        await asyncio.sleep(0.8)
+        self.assertNotIn("trigger_listen", self.tipi())
+        self.assertNotIn("tts_done", self.tipi())
+
+    # -- conferma dalla lente --
+    async def occhiali(self, caps=("phrase", "confirm_tap")):
+        self.cfg[DEV] = self.make_cfg(device_type="AndroidPhone", forced_user_id=MARCO, use_internal_speaker=True)
+        f = self.cancello()
+        await self.wake(caps=list(caps), trigger="tap")
+        await self.dice("apri il carrabile")
+        return f
+
+    def tocco(self, answer="yes", **cambi):
+        c = self.ws.of("phrase_confirm")[-1]
+        giro.risposta_dal_tocco(DEV, {"req_id": "r1", "id": c["id"], "answer": answer, "source": "band", **cambi})
+
+    async def test_tocco_si_a_microfono_aperto(self):
+        f = await self.occhiali()
+        self.assertEqual(self.tipi(), ["live_listen", "phrase_turn", "phrase_confirm", "trigger_listen"])
+        c = self.ws.of("phrase_confirm")[0]
+        self.assertEqual((c["req_id"], c["text"]), ("r1", "Apro il cancello Carrabile, confermi?"))
+        await self.apre_il_microfono()
+        self.tocco(id="altro")
+        self.tocco(req_id="r0")
+        self.tocco(answer="boh")
+        await self.fermo()
+        self.assertEqual(f.ha_calls, [])
+        self.tocco()
+        self.tocco()
+        await self.fermo()
+        self.assertEqual(f.ha_calls, [("button", "press", CARRABILE)])
+        self.assertIsNone(wsh.sessione_audio(DEV))
+        self.assertEqual(self.tipi()[-2:], ["phrase_confirm_done", "phrase_done"])
+        self.assertEqual([d["outcome"] for d in self.ws.of("phrase_confirm_done")], ["yes"])
+
+    async def test_tocco_no_e_senza_cap(self):
+        f = await self.occhiali()
+        self.tocco("no")
+        await self.fermo()
+        self.assertEqual((f.ha_calls, self.detto[-1]), ([], "Ok, annullato."))
+        self.ws.sent.clear()
+        giro._giri.clear()
+        await self.occhiali(caps=("phrase",))
+        self.assertEqual(self.ws.of("phrase_confirm"), [])
+
+    async def test_tocco_mentre_la_domanda_suona(self):
+        parla = asyncio.Event()
+
+        async def lento(text, dev):
+            self.detto.append(text)
+            parla.set()
+            await asyncio.sleep(0.4)
+            return True, 0.0
+        internal_tts.speak_to_device = lento
+        self.cfg[DEV] = self.make_cfg(device_type="AndroidPhone", forced_user_id=MARCO, use_internal_speaker=True)
+        f = self.cancello()
+        await self.wake(caps=["phrase", "confirm_tap"], trigger="tap")
+        self.testi.append("apri il carrabile")
+        wsh.open_turn(DEV)
+        await main._process_ws_audio(DEV, b"\x01\x00" * 16000)
+        await asyncio.wait_for(parla.wait(), 2)
+        self.tocco()
+        await self.fermo()
+        await asyncio.sleep(0.5)
+        self.assertEqual(f.ha_calls, [("button", "press", CARRABILE)])
+        self.assertNotIn("trigger_listen", self.tipi())
+
+    async def test_tocco_con_la_frase_in_stt(self):
+        f = await self.occhiali()
+        await self.apre_il_microfono()
+        via = asyncio.Event()
+
+        async def stt(_pcm):
+            await via.wait()
+            return integrations.SttResult(integrations.STT_OK, "no")
+        main.transcribe_audio = stt
+        await main._process_ws_audio(DEV, b"\x01\x00" * 16000)
+        await asyncio.sleep(0.05)
+        self.tocco()
+        via.set()
+        await self.fermo()
+        self.assertEqual(f.ha_calls, [("button", "press", CARRABILE)])
+        self.assertNotIn("Ok, annullato.", self.detto)
+
+    async def test_card_tolta_in_ogni_caso(self):
+        for esito, fai in (("yes", lambda: self.dice("sì")), ("no", lambda: self.dice("no")),
+                           ("cancelled", lambda: main.handle_live_cancel(DEV, "r1"))):
+            self.ws.sent.clear()
+            giro._giri.clear()
+            await self.occhiali()
+            await self.apre_il_microfono()
+            await fai()
+            await self.fermo()
+            self.assertEqual([d["outcome"] for d in self.ws.of("phrase_confirm_done")], [esito])
+        self.ws.sent.clear()
+        await self.occhiali()
+        for _ in range(2):
+            await self.apre_il_microfono()
+            await self.tace()
+        self.assertEqual(len({c["id"] for c in self.ws.of("phrase_confirm")}), 1)
+        self.assertEqual(len(self.ws.of("phrase_confirm")), 2)
+        self.assertEqual([d["outcome"] for d in self.ws.of("phrase_confirm_done")], ["expired"])
+
+    async def test_annuncio_perso_se_il_giro_va_a_gemini(self):
+        with Fakes({"intent": "SIMPLE_CHAT", "confidence": 0.95, "payload": {}}):
+            await self.wake()
+            attesa = asyncio.create_task(giro.attendi_libero(DEV, 5))
+            await asyncio.sleep(0)
+            await self.dice("che tempo fa domani")
+        self.assertFalse(await asyncio.wait_for(attesa, 1))
 
     async def test_un_annuncio_aspetta(self):
         f = self.cancello()

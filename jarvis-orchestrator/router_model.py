@@ -703,7 +703,9 @@ _SCENARIO_CORNICE = {"ehi", "ok", "hey", "ciao", "lo", "la", "il", "l", "per", "
                      "programma", "di", "uno", "mi"}
 # Verbi di avvio, compresi quelli che lo STT storpia ("segui" per "esegui",
 # "avia" per "avvia")
-_SCENARIO_AVVIO = re.compile(r"^(avvi|avia|attiv|lanci|esegu|segu|fai|far|part|inizi|mett|start)")
+# Le forme corte sono intere: "Parto, buonanotte" non e' un ordine
+_SCENARIO_AVVIO = re.compile(r"^(?:(?:avvi(?!s)|avia|attiv|lanci|esegu|segu)\w*|fai|fa|far|fare|fammi|parti|partire|"
+                             r"inizia|metti|start)$")
 
 
 def scenario_richiesto(testo: str) -> Optional[str]:
@@ -733,7 +735,8 @@ def scenario_richiesto(testo: str) -> Optional[str]:
 
 
 _SCENARIO_ORDINE = re.compile(
-    r"\b(avvi\w*|avia\w*|attiv\w*|lanci\w*|esegu\w*|segui|metti|inizia|start|(?:fai|fa) partire)\b")
+    r"\b(avvi(?!s)\w*|avia\w*|attiv(?!it)\w*|lanci\w*|esegu\w*|segui|mett(?:i|iti|ere)|imposta(?:re)?|inizia|start|"
+    r"(?:fai|fa|far|fare|fammi) partire)\b")
 
 
 def scenario_senza_ordine(testo: str, entity_ids) -> bool:
@@ -745,7 +748,10 @@ def scenario_senza_ordine(testo: str, entity_ids) -> bool:
     if not ids or not all(e in noti or e.startswith("scene.") or "fuori_casa" in e or "in_casa" in e
                           for e in ids if e) or not all(e.split(".")[0] in ("script", "scene") for e in ids):
         return False
-    return not _SCENARIO_ORDINE.search((testo or "").lower())
+    testo = (testo or "").lower()
+    if all(e.startswith("scene.") for e in ids) and re.search(r"\baccend\w*", testo):
+        return False  # la Lampada Allattamento in Home Assistant e' una scena
+    return not _SCENARIO_ORDINE.search(testo)
 
 
 # ── Il bersaglio scelto ha appoggio nel testo? ─────────────────────────────

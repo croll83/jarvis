@@ -978,6 +978,10 @@ async def ws_audio_endpoint(
                         except Exception as e:
                             logger.error(f"live_cancel failed for device {device_id}: {e}")
 
+                    elif msg_type == "phrase_confirm_reply":
+                        import giro
+                        giro.risposta_dal_tocco(device_id, ctrl)
+
                     elif msg_type == "live_session_active":
                         try:
                             from main import handle_live_session_active
@@ -1097,6 +1101,13 @@ async def _ascolto_del_giro_scaduto(conn: "PersistentDeviceConnection", motivo: 
 def sessione_audio(device_id: str) -> Optional[WsAudioSession]:
     conn = _persistent_connections.get(_turn_key(device_id))
     return conn.audio_session if conn else None
+
+
+def chiudi_ascolto(device_id: str) -> None:
+    """La risposta e' arrivata per un'altra via (tocco sugli occhiali): niente piu' microfono."""
+    conn = _persistent_connections.get(_turn_key(device_id))
+    if conn is not None and conn.audio_session is not None:
+        conn.end_audio_session()
 
 
 async def apri_ascolto(device_id: str, limiti, coda: Optional[bytes] = None) -> bool:

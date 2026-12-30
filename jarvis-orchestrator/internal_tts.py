@@ -507,7 +507,9 @@ async def speak_to_device(text: str, device_id: str) -> Tuple[bool, float]:
         pass
 
     import giro
-    await giro.attendi_libero(device_id)
+    if not await giro.attendi_libero(device_id):
+        logger.warning(f"speak_to_device({device_id}): il giro e' passato a Gemini, skip")
+        return False, 0.0
     from ws_audio_handler import LINK_OPENED, ensure_device_link, notify_tts_done
     linked, why = await ensure_device_link(device_id)
     if not linked:

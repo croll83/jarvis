@@ -4168,6 +4168,8 @@ async def _process_ws_audio_turn(device_id: str, audio_bytes: bytes, giro_in_cor
                 # Enrollment attivo → audio catturato, skippa routing normale.
                 # Il device va comunque rimesso a riposo: il prossimo campione
                 # lo chiede la dashboard con un nuovo trigger_listen.
+                if giro_in_corso is not None:
+                    giro_in_corso.annulla("enrollment")
                 logger.info(f"🎤 Enrollment mode active — skipping normal voice routing for {device_id}")
                 from ws_audio_handler import notify_tts_done
                 await notify_tts_done(device_id)
@@ -6981,8 +6983,12 @@ async def process_jarvis_logic(text: str, context: dict):
         import router_model as _rm_sc
         if router_data.get("_via") != "coreferenza" and _rm_sc.scenario_senza_ordine(text, target["entity_ids"]):
             logger.info(f"Scenario {target['entity_ids']} senza 'avvia' in {text[:60]!r}: non parte")
-            if context.get("_capture") is not None:
+            if (context.get("_capture") or {}).get("giro"):
                 _segna_esito(context, "non_domotica", not_handled="scenario senza avvia", agent_hint="")
+            elif context.get("_capture") is not None:
+                # Gemini: risposta data qui, altrimenti l'hub passa il comando a Hermes, che lo avvia
+                await deliver_final_response(
+                    "Non ho avviato niente: per uno scenario serve dire avvia e il nome.", context)
             elif source in config.VOICE_SOURCES:
                 await _handle_ai_agent_voice(text, context, hint="")
             else:
@@ -7047,7 +7053,7 @@ async def process_jarvis_logic(text: str, context: dict):
                 text, action, target, room_hint, l3_ids=_l3_ids, coreferenza=router_data.get("_via") == "coreferenza",
                 regola=bool(payload.get("_antifurto") or payload.get("_dominio") or payload.get("_tasti")))
             if _freno:
-                _segna_esito(context, "non_capito")
+                _segna_esito(context, "non_capito", chiarimento=True)
                 await deliver_final_response(_freno, context)
                 return
         _ckey_l3 = _l3_confirm_key(context)
@@ -7487,7 +7493,8 @@ async def process_jarvis_logic(text: str, context: dict):
                     # una (accendi, chiudi), mai su porte, cancelli e comandi relativi
                     _ripetibile = not _l3_ids and domain_level < SecurityLevel.L3_PROTECTED and action in (
                         "turn_on", "turn_off", "open_cover", "close_cover", "open", "close", "set_cover_position",
-                        "set_temperature", "set_hvac_mode", "volume_set", "set_percentage")
+                        "set_temperature", "set_hvac_mode", "volume_set", "set_percentage") \
+                        and "delta" not in (ha_params or {})
                     _segna_esito(context, "fallito" if _ripetibile else "incerto")
 
             if success:
@@ -7864,6 +7871,8 @@ async def deliver_final_response(text: str, context: dict, sound_type: str = Non
 
     # Helper: immediately notify device that response is done (no audio to wait for)
     async def _immediate_tts_done():
+        if context.get("_turno_aperto"):
+            return  # giro a turni: il turno continua (sta riprovando il comando)
         dev_id = context.get("device_id")
         if dev_id and dev_id != "unknown":
             try:
@@ -8019,8 +8028,7 @@ async def deliver_final_response(text: str, context: dict, sound_type: str = Non
             if success:
                 logger.info(f"Fallback to local speaker for {dev_id} ({duration:.1f}s)")
                 await asyncio.sleep(0.1)
-                from ws_audio_handler import notify_tts_done
-                await notify_tts_done(dev_id)
+                await _immediate_tts_done()
             else:
                 logger.error(f"Local speaker fallback also failed for {dev_id}")
                 # Nessuna uscita audio ha funzionato: il turno si chiude lo stesso
