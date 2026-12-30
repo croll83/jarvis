@@ -139,6 +139,7 @@ class DeviceConnection:
         self.live_on_wake: bool = False
         self.wake_voice_gate: bool = False
         self.wake_pending: Optional["WakePending"] = None
+        self.pending_ended_at = 0.0  # monotonic: quando si e' chiusa l'ultima LIVE_PENDING
         # Apertura del relay in corso: chi arriva dopo aspetta questa invece di aprirne un'altra
         self.relay_opening: Optional[asyncio.Task] = None
         self.closed = False  # close() fatto: connessione sostituita o WS caduto
@@ -672,12 +673,30 @@ async def _connect_relay(conn: DeviceConnection):
     relay = OrchestratorRelay(conn.device_id, on_vps_message)
     conn.relay = relay
     await relay.connect()
+    task = getattr(relay, "_recv_task", None)
+    if task is not None:
+        task.add_done_callback(lambda t: None if t.cancelled() else asyncio.ensure_future(_relay_lost(conn, relay)))
     if conn.closed:
         # Device sparito durante l'apertura (che chi l'ha chiesta non puo' piu' annullare):
         # niente relay orfano verso l'orchestrator
         await relay.close()
         if conn.relay is relay:
             conn.relay = None
+
+
+async def _relay_lost(conn: DeviceConnection, relay):
+    """Orchestrator caduto a meta' turno: il tts_done non arrivera' piu', e in BUSY la wake word
+    resterebbe sorda fino a un tap."""
+    if conn.closed or conn.relay is not relay or conn.state != DeviceState.BUSY or conn.live_session \
+            or conn.hub_session is not None or conn.hub_start_task is not None or conn.wake_pending is not None:
+        return
+    logger.warning(f"[{conn.device_id}] Relay lost in BUSY → IDLE")
+    conn.tts_prepare_token = None
+    conn.state = DeviceState.IDLE
+    conn.wakeword.mute(0)
+    conn.wakeword.reset()
+    await conn.send_json({"type": "tts_done"})
+    await conn.close_relay()
 
 
 # ---------------------------------------------------------------------------
@@ -692,6 +711,7 @@ async def _connect_relay(conn: DeviceConnection):
 
 # Messaggi del loop a turni che l'orchestrator puo' ancora mandare durante una sessione hub
 # (annunci, avvisi): non arrivano all'Atom in duplex e non cambiano lo stato
+FW_DROP_GUARD_S = 2.1
 _HUB_SKIPPED_TURN_MESSAGES = ("ready", "speech_end", "tts_start", "tts_done", "trigger_listen")
 # Reason che l'Atom puo' mettere nel suo live_session_end (passano tali e quali)
 _DEVICE_END_REASONS = ("button", "error")
@@ -1007,6 +1027,12 @@ async def _run_hub_handshake(conn: DeviceConnection, msg: dict,
         extra = extra if extra is not None else {}
         extra.setdefault("origin", str(msg.get("origin") or pend.trigger))
     aec_task = None
+    if pend is None:
+        # Il firmware per 2 s dopo una LIVE_PENDING chiusa scarta i live_session_start
+        # (LIVE_DROP_GUARD_MS): col giro a turni la sessione puo' arrivare prima
+        attesa = conn.pending_ended_at + FW_DROP_GUARD_S - time.monotonic()
+        if attesa > 0:
+            await asyncio.sleep(attesa)
     relay = HubRelay(conn.device_id, call_id)
     if pend is not None:
         # Accept tardivo del hub (contesto + Gemini aperto) e AEC creato durante l'attesa
@@ -1503,6 +1529,7 @@ def _clear_live_pending(conn: DeviceConnection, pend: WakePending):
     """Toglie la wake/tap in attesa e ferma timer e task (non quello corrente)."""
     if conn.wake_pending is pend:
         conn.wake_pending = None
+        conn.pending_ended_at = time.monotonic()
     current = asyncio.current_task()
     for task in (pend.timer, pend.task):
         if task is not None and not task.done() and task is not current:
