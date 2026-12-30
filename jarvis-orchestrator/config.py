@@ -35,20 +35,29 @@ SYSTEM_RULES_PATH = BASE_DIR / "config/router_system_prompt.txt"
 # NETWORK & API ENDPOINTS (richiedono riavvio)
 # ===========================================================================
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434")
-STT_URL = os.getenv("STT_URL", os.getenv("WHISPER_URL", "http://100.98.187.12:9000"))
+# Chi trascrive: "tinyasr" (CPU, dentro questo processo, vedi tiny_stt.py) oppure
+# un servizio HTTP a STT_URL: "parakeet" (GX10, spento dal 30/12/2026 ma ancora
+# installato) o "whisper" (legacy). Per tornare a Parakeet basta riaccendere
+# parakeet-stt.service sul GX10 e mettere STT_ENGINE=parakeet nel .env.
+STT_ENGINE = os.getenv("STT_ENGINE") or "tinyasr"
+TINYASR_DIR = os.getenv("TINYASR_DIR", "/opt/tinyasr")
+STT_URL = (os.getenv("STT_URL") or os.getenv("WHISPER_URL")
+           or ("http://127.0.0.1:5000" if STT_ENGINE == "tinyasr" else "http://100.98.187.12:9000"))
+# Risponde 503 quando il motore non c'e': /health qui sarebbe quello dell'orchestrator
+STT_HEALTH_URL = f"{STT_URL}/v1/models" if STT_ENGINE == "tinyasr" else f"{STT_URL}/health"
 
 # Endpoint derivati
 OLLAMA_CHAT_URL = f"{OLLAMA_URL}/api/chat"
 OLLAMA_GENERATE_URL = f"{OLLAMA_URL}/api/generate"
-# audiofront (GB10): STT_URL ora punta al servizio esteso con DeepFilterNet3 +
-# Nemotron 3 Diarization davanti a Parakeet. STT_DIARIZE abilita il campo
-# 'segments' (speaker/start/end/text) nella risposta di trascrizione, senza
-# alcun impatto sul contratto esistente se disattivato via env.
+# Solo con STT_ENGINE=parakeet: ?diarize=true aggiunge i segmenti per parlante,
+# che finiscono nel banco di prova (voice_corpus) e basta.
 STT_DIARIZE = os.getenv("STT_DIARIZE", "true").lower() in ("1", "true", "yes")
 STT_TRANSCRIBE_URL = f"{STT_URL}/v1/audio/transcriptions" + ("?diarize=true" if STT_DIARIZE else "")
-# Endpoint di solo speech-enhancement (DeepFilterNet3), usato da denoise_audio()
-# al posto della precedente implementazione locale pyrnnoise.
-AUDIOFRONT_ENHANCE_URL = os.getenv("AUDIOFRONT_ENHANCE_URL", f"{STT_URL}/v1/audio/enhance")
+# Pulizia del rumore (DeepFilterNet3) per /voice_stream, il microfono della
+# dashboard. Stava nello stesso servizio di Parakeet: vuoto = audio com'e',
+# come fanno da sempre gli Atom e i campioni con cui si registrano le voci.
+AUDIOFRONT_ENHANCE_URL = os.getenv(
+    "AUDIOFRONT_ENHANCE_URL", "" if STT_ENGINE == "tinyasr" else f"{STT_URL}/v1/audio/enhance")
 AUDIOFRONT_TIMEOUT_S = float(os.getenv("AUDIOFRONT_TIMEOUT_S", "15"))
 
 # Guasti di trasporto della STT. Dopo un crash audiofront torna su in ~10 s, e
@@ -595,12 +604,7 @@ INTERVALS = {
     "tts_clear_delay": float(os.getenv("INTERVAL_TTS_CLEAR_DELAY", "5.0")),
 }
 
-# STT Engine: "parakeet" (Parakeet-TDT su GX10, GPU) o "whisper" (legacy, locale)
-# Parakeet: nvidia/parakeet-tdt-0.6b-v3 — multilingue, auto-detection, 20x realtime
-# Default: Parakeet su GX10 via Tailscale
-STT_ENGINE = os.getenv("STT_ENGINE", "parakeet")
-
-# Parametri STT (Parakeet non usa model/language/prompt — auto-detection multilingue)
+# Parametri STT. STT_LANGUAGE vale per TinyASR e Whisper; modello e prompt solo per Whisper
 STT_MODEL = os.getenv("STT_MODEL", os.getenv("WHISPER_MODEL", "deepdml/faster-whisper-large-v3-turbo-ct2"))
 STT_LANGUAGE = os.getenv("STT_LANGUAGE", os.getenv("WHISPER_LANGUAGE", "it"))
 
