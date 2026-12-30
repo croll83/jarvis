@@ -414,6 +414,7 @@ class ScreenshotTest(private val size: Size) {
     @Test fun quickCommandsInGlassesSettings() {
         assumeTrue(size == Size.COVER_TALL)
         assertTrue(GlassesLink.prefs.quickCommands)
+        assertTrue(GlassesLink.controller.quickCommands())
         compose.setContent { JarvisTheme { GlassesSettingsScreen(0, {}, {}) } }
         settle()
         compose.onNodeWithText("Avvio").performClick()
@@ -422,6 +423,7 @@ class ScreenshotTest(private val size: Size) {
         compose.onNodeWithText("Comandi veloci prima della live").performClick()
         settle()
         assertFalse(GlassesLink.prefs.quickCommands)
+        assertFalse(GlassesLink.controller.quickCommands())
         GlassesLink.prefs.quickCommands = true
     }
 

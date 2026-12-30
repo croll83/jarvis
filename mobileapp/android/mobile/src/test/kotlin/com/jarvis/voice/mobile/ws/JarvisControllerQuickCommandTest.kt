@@ -63,7 +63,9 @@ class JarvisControllerQuickCommandTest {
         val calls = LinkedBlockingQueue<String>()
         /** Microfono della live acceso. */
         @Volatile var micOn = false
-        override fun capture(): Boolean { micOn = true; calls.add("capture"); return true }
+        /** Al tap il microfono c'è. */
+        @Volatile var micFree = true
+        override fun capture(): Boolean { micOn = micFree; calls.add("capture"); return micFree }
         override fun start(onPlaybackLevel: (Float) -> Unit): Boolean { micOn = true; calls.add("start"); return true }
         override fun play(pcm: ShortArray) {}
         override fun clear() {}
@@ -323,12 +325,12 @@ class JarvisControllerQuickCommandTest {
     }
 
     /** Offer dell'hub, poi [during] detto nell'handshake, accept: verifica `command` e audio all'hub. */
-    private fun expectLive(command: Boolean, replayed: ByteArray, req: String): JSONObject {
+    private fun expectLive(command: Boolean, replayed: ByteArray, req: String, heardInHandshake: Boolean = true): JSONObject {
         val hub = acceptHub()
         val offer = hub.json()
         assertEquals("command", command, offer.getJSONObject("offer_extra").getBoolean("command"))
-        awaitMic(true)
-        val during = speak(5)   // detto durante l'handshake: va sempre all'hub
+        awaitMic(heardInHandshake)
+        val during = if (heardInHandshake) speak(5) else ByteArray(0)   // detto durante l'handshake: va sempre all'hub
         hub.send("""{"type":"accept","call_id":"$CALL"}""")
         assertEquals(req, orch.next("live_session_active").getString("req_id"))
         val live = speak(3)
@@ -380,6 +382,17 @@ class JarvisControllerQuickCommandTest {
         orch.assertSilent()
         startLive(ls.getString("req_id"))
         expectLive(command = true, replayed = said, req = ls.getString("req_id"))
+    }
+
+    @Test fun microfonoOccupatoAlTap_nienteCaps_eGiroDiOggi() {
+        build()
+        port.micFree = false
+        c.requestLive()
+        val ls = orch.next("live_start")
+        assertFalse("senza microfono la frase non arriverebbe", ls.has("caps"))
+        startLive(ls.getString("req_id"))
+        // il microfono si riprova all'accept
+        expectLive(command = false, replayed = ByteArray(0), req = ls.getString("req_id"), heardInHandshake = false)
     }
 
     @Test fun serverVecchio_nessunaRisposta_classicoComeOggi() {
@@ -628,6 +641,46 @@ class JarvisControllerQuickCommandTest {
         assertEquals(DialogTurn("accendi", "Fatto", c.history.value.last().ts), c.history.value.last())
         assertChime()
         orch.assertSilent()
+    }
+
+    @Test fun phraseDone_colMicrofonoSpentoDaTempo_suonoSubito() {
+        build()
+        val (req, _) = requestUpToTurn()
+        Thread.sleep(900)            // la casa esegue, intanto la rotta si è chiusa
+        phraseDone(req)
+        assertSame(DoneChime.pcm, played.poll(400, TimeUnit.MILLISECONDS))
+    }
+
+    @Test fun tts_subitoDopoPhraseTurn_aspettaLaRottaEPoiSiSenteTutto() {
+        build()
+        val (req, _) = requestUpToTurn()
+        tts()
+        repeat(3) { ttsFrame() }
+        phraseDone(req)
+        assertNothingPlayed(400)
+        repeat(3) { assertTtsPlayed() }
+        awaitState(HeadState.IDLE)
+        assertNothingPlayed(1_000)   // ha parlato: niente suono
+    }
+
+    @Test fun tts_nellAttesaDellaRotta_ilTapEIlToccoLoFermano() {
+        build()
+        requestUpToTurn()
+        tts()
+        ttsFrame()
+        Thread.sleep(150)            // il frame è già nell'attesa
+        c.onTap()
+        orch.next("live_cancel")
+        assertNothingPlayed(1_000)
+        assertEquals(HeadState.IDLE, c.state.value)
+
+        requestUpToConfirm()
+        tts()
+        ttsFrame()
+        Thread.sleep(150)
+        assertTrue(tapReply())
+        assertNothingPlayed(1_000)
+        assertEquals(HeadState.THINKING, c.state.value)
     }
 
     @Test fun phraseDone_mentreIlTtsSuona_aRiposoSubitoESenzaTroncarlo() {
@@ -1040,6 +1093,21 @@ class JarvisControllerQuickCommandTest {
             orch.assertSilent()
             assertNothingPlayed()
         }
+    }
+
+    @Test fun tap_colTriggerListenInViaggio_ilMicrofonoNonSiRiapre() {
+        build()
+        val (req, _) = requestUpToTurn()
+        tts()
+        c.onTap()
+        orch.next("speaker_stop")
+        assertEquals(req, orch.next("live_cancel").getString("req_id"))
+        triggerListen()                        // partito prima che il server leggesse lo stop
+        orch.assertSilent(1_200)
+        assertEquals(HeadState.IDLE, c.state.value)
+        orch.send("""{"type":"tts_done"}""")   // risposta a speaker_stop: da qui valgono di nuovo
+        triggerListen()
+        orch.next("audio_start")
     }
 
     @Test fun tap_mentreLaLiveRiprendeLaRichiesta_annullaLaLive() {

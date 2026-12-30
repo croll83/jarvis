@@ -288,7 +288,7 @@ class JarvisController(
         @Volatile var turned = false
         /** Jarvis ha già parlato (TTS) dopo l'ultima frase o risposta. */
         @Volatile var spoke = false
-        /** Quando si è spento il mic della live, per il suono di "fatto" ([playDone]). */
+        /** Quando si è spento il mic della live ([routeWaitMs]). */
         @Volatile var micOffAt = 0L
         /** trigger_listen nell'attesa della coda del TTS. */
         var listenJob: Job? = null
@@ -329,6 +329,11 @@ class JarvisController(
     @Volatile private var phraseHold: LivePending? = null
     /** Domanda a voce a cui si è già risposto col tocco: il resto del suo TTS non si sente. */
     @Volatile private var ttsMuted = false
+    /**
+     * Comando veloce fermato col tocco: fino al tts_done con cui il server risponde a speaker_stop, un
+     * trigger_listen è del turno fermato e non deve riaprire il microfono.
+     */
+    @Volatile private var quickStopped = false
     /** Ultimo TTS suonato: il mic della live non deve riprenderne la coda. */
     @Volatile private var lastTtsAt = 0L
 
@@ -564,6 +569,7 @@ class JarvisController(
         streaming = false
         awaitingReady = false
         onLocalMicStop?.invoke()
+        if (phraseHold != null) quickStopped = true
         sendJson(JSONObject().put("type", MsgType.SPEAKER_STOP))
         dropQuick("turno fermato")
         localPlayer.stop()
@@ -603,6 +609,7 @@ class JarvisController(
             if (config.token.isNotBlank()) url += "&token=${config.token}"
 
             val req = Request.Builder().url(url).build()
+            quickStopped = false
             ws = http.newWebSocket(req, Listener())
             sendJson(helloJson())
         }
@@ -627,6 +634,7 @@ class JarvisController(
         val msg = runCatching { JSONObject(text) }.getOrNull() ?: return
         val type = msg.optString("type")
         if (type == MsgType.SPEECH_END && onPhraseSpeechEnd()) return
+        if (type == MsgType.TTS_DONE) quickStopped = false
         // Sessione hub: il turn-loop dell'orchestrator è fuori dal giro, i suoi eventi di
         // turno non devono toccare stato/mic (altrimenti tts_done → IDLE e lo watch si chiude).
         // Stessa cosa con un tap in attesa della sessione live: nessun turno è stato chiesto.
@@ -691,8 +699,8 @@ class JarvisController(
             }
             MsgType.TRIGGER_LISTEN -> synchronized(hubLock) {
                 val h = phraseHold
-                if (h?.answered == true) {
-                    Log.i(tag, "trigger_listen dopo la risposta col tocco: ignorato")
+                if (quickStopped || h?.answered == true) {
+                    Log.i(tag, "trigger_listen dopo lo stop o la risposta col tocco: ignorato")
                     return
                 }
                 val job = scope.launch {
@@ -774,6 +782,14 @@ class JarvisController(
         if (hub != null || ttsMuted) return   // in sessione hub il parlato arriva dall'hub, non dalla WS
         val pcm = opus.decode(bytes.toByteArray())
         if (pcm.isEmpty()) return
+        // Rotta del mic della live ancora in chiusura: si aspetta qui, sul thread di lettura, così frame
+        // e messaggi dopo restano in ordine (come quando la scrittura blocca)
+        val h = phraseHold
+        val wait = h?.let { routeWaitMs(it) } ?: 0L
+        if (wait > 0) {
+            Thread.sleep(wait)
+            if (ttsMuted || phraseHold !== h) return   // intanto un tocco ha risposto o fermato il turno
+        }
         val remote = remoteTtsWriter
         if (remote != null) remote(pcm) else localPlayer.write(pcm)
         lastTtsAt = System.currentTimeMillis()
@@ -1177,10 +1193,11 @@ class JarvisController(
         if (!captureFor(p)) return
         // Watch: CONNECTING, non LISTENING, così non apre il mic di oggi prima di PATH_LIVE
         setState(if (relayMode) HeadState.CONNECTING else HeadState.LISTENING)
+        // `caps` solo col mic acceso: senza, la frase promessa non arriverebbe mai
         val sent = ws?.send(
             JSONObject().put("type", MsgType.LIVE_START).put("req_id", p.reqId).put("trigger", LiveWake.TRIGGER_TAP)
                 .put("via", p.via)
-                .apply { if (p.quick) put(QuickCommand.CAPS, JSONArray(QuickCommand.CAPS_VALUES)) }
+                .apply { if (p.quick && p.captured) put(QuickCommand.CAPS, JSONArray(QuickCommand.CAPS_VALUES)) }
                 .toString()
         ) == true
         if (!sent) {
@@ -1338,6 +1355,7 @@ class JarvisController(
     /** Spegne il mic acceso al tap, se nessuna sessione hub (o richiesta nuova) lo ha preso in carico. */
     private fun releaseCapture(p: LivePending) {
         if (!p.captured) return
+        p.captured = false
         synchronized(hubLock) { if (hub == null && pending == null) liveAudio?.stop() }
         p.micOffAt = System.currentTimeMillis()
     }
@@ -1519,10 +1537,14 @@ class JarvisController(
         }
     }
 
-    /** Suono di "fatto". Se il mic della live si è appena spento, prima si aspetta che la rotta SCO si chiuda. */
+    /** Quanto manca alla chiusura della rotta SCO dopo il mic della live: prima l'audio perderebbe l'inizio. */
+    private fun routeWaitMs(p: LivePending): Long =
+        (p.micOffAt + ROUTE_OFF_MS - System.currentTimeMillis()).coerceIn(0, ROUTE_OFF_MS)
+
+    /** Suono di "fatto", a rotta chiusa. */
     private fun playDone(p: LivePending) {
         scope.launch {   // la scrittura blocca finché suona
-            delay(p.micOffAt + ROUTE_OFF_MS - System.currentTimeMillis())
+            delay(routeWaitMs(p))
             if (pending != null || _state.value != HeadState.IDLE) return@launch   // intanto è partito altro
             val remote = remoteTtsWriter
             if (remote != null) { remote(DoneChime.pcm); return@launch }
@@ -1824,7 +1846,7 @@ class JarvisController(
         private const val FW = "android-mobile-0.1.0"
         private const val MAX_HISTORY = 50
         private const val TRIGGER_LISTEN_DELAY_MS = 800L  // attesa fine coda TTS prima del multiturn
-        /** Uscita dallo SCO prima del suono di "fatto": stimata dall'ingresso (641-731 ms), da tarare sugli occhiali. */
+        /** Uscita dallo SCO prima del TTS o del suono di "fatto": stimata dall'ingresso (641-731 ms), da tarare sugli occhiali. */
         private const val ROUTE_OFF_MS = 800L
         private const val ERROR_FLASH_MS = 3600L          // durata visualizzazione messaggio d'errore
         private const val FALLBACK_WAIT_MS = 5_000L       // attesa del ripiego dell'orchestrator dopo hub_rejected/unreachable

@@ -6,13 +6,14 @@ import org.junit.Test
 import kotlin.math.abs
 
 class DoneChimeTest {
-    @Test fun dueNoteBrevi_poiSilenzio_senzaScatti() {
+    @Test fun silenzioInTesta_dueNoteBrevi_poiSilenzio_senzaScatti() {
         val pcm = DoneChime.pcm
-        assertEquals(700 * 16, pcm.size)
-        val sound = pcm.take(220 * 16)
+        assertEquals(880 * 16, pcm.size)
+        assertTrue("il Bluetooth fermo taglierebbe l'attacco", pcm.take(180 * 16).all { it.toInt() == 0 })
+        val sound = pcm.drop(180 * 16).take(220 * 16)
         assertTrue(sound.maxOf { abs(it.toInt()) } in 6_000..8_192)
         assertEquals(0, sound.first().toInt())
         assertEquals(0, sound.last().toInt())
-        assertTrue(pcm.drop(220 * 16).all { it.toInt() == 0 })
+        assertTrue(pcm.drop(400 * 16).all { it.toInt() == 0 })
     }
 }
