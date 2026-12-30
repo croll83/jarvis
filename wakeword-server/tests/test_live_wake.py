@@ -511,7 +511,7 @@ async def test_atom_tap_live_request(atom, live_hub):
     await server._handle_text(atom, json.dumps({"type": "live_start", "req_id": REQ, "trigger": "tap"}))
     assert atom.state == server.DeviceState.LIVE_PENDING
     [ls] = sent(atom, "live_start")
-    assert ls == {"type": "live_start", "req_id": REQ, "trigger": "tap"}
+    assert ls == {"type": "live_start", "req_id": REQ, "trigger": "tap", "caps": ["phrase", "relay"]}
     quiet = (np.random.default_rng(4).standard_normal(4800) * 30).astype(np.int16)
     cmd = opus_frames(np.concatenate((quiet, tone(500, 0.6, amp=6000))))
     await feed(atom, cmd)
