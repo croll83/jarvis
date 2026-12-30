@@ -31,7 +31,8 @@ from config import (
     WAKE_CLIP_MAX_MB, WAKE_VOICE_GATE, WAKE_VOICE_GATE_TIMEOUT_S, LIVE_ON_WAKE,
     LIVE_ACK_TIMEOUT_S, LIVE_START_TIMEOUT_S, LIVE_ACCEPT_TIMEOUT_S, LIVE_COMMAND_MAX_S,
     LIVE_COMMAND_MIN_SPEECH_MS, LIVE_COMMAND_MARGIN_DB, LIVE_COMMAND_MIN_DBFS,
-    LIVE_COMMAND_CHIRP_SKIP_MS, PCM_WAKE, PCM_WAKE_THRESHOLD, WAKING_TIMEOUT_S,
+    LIVE_COMMAND_CHIRP_SKIP_MS, LIVE_FRONT_VERDICT_S, LIVE_PENDING_MAX_S,
+    PCM_WAKE, PCM_WAKE_THRESHOLD, WAKING_TIMEOUT_S,
 )
 import firmware
 from wakeword import DeviceWakeWordEngine
@@ -138,6 +139,7 @@ class DeviceConnection:
         self.live_on_wake: bool = False
         self.wake_voice_gate: bool = False
         self.wake_pending: Optional["WakePending"] = None
+        self.pending_ended_at = 0.0  # monotonic: quando si e' chiusa l'ultima LIVE_PENDING
         # Apertura del relay in corso: chi arriva dopo aspetta questa invece di aprirne un'altra
         self.relay_opening: Optional[asyncio.Task] = None
         self.closed = False  # close() fatto: connessione sostituita o WS caduto
@@ -430,6 +432,8 @@ async def _handle_binary(conn: DeviceConnection, data: bytes):
     elif conn.state == DeviceState.LIVE_PENDING:
         # --- Buffer del comando (o niente, in attesa del cancello a voce) ---
         _pending_audio(conn, data)
+        if conn.wake_pending is not None and conn.wake_pending.listening:
+            await _forward_phrase(conn, conn.wake_pending)
 
     elif conn.state == DeviceState.STREAMING:
         # --- Relay mode: pass-through Opus to VPS (no decode needed) ---
@@ -600,6 +604,10 @@ async def _connect_relay(conn: DeviceConnection):
                 return
             if conn.wake_pending is not None and await _handle_live_pending_orch_message(conn, msg_type, msg):
                 return
+            if msg_type in ("live_listen", "phrase_turn"):
+                # Solo per il wakeword-server, e la richiesta non c'e' piu'
+                logger.info(f"[{conn.device_id}] Stale {msg_type} (req {msg.get('req_id')}) ignored")
+                return
             if msg_type == "live_session_start" and msg.get("req_id") and conn.wake_pending is None:
                 # Risposta a una richiesta gia' chiusa (timeout, tap): l'orchestrator ha avuto
                 # live_cancel, il hub non si apre
@@ -665,12 +673,30 @@ async def _connect_relay(conn: DeviceConnection):
     relay = OrchestratorRelay(conn.device_id, on_vps_message)
     conn.relay = relay
     await relay.connect()
+    task = getattr(relay, "_recv_task", None)
+    if task is not None:
+        task.add_done_callback(lambda t: None if t.cancelled() else asyncio.ensure_future(_relay_lost(conn, relay)))
     if conn.closed:
         # Device sparito durante l'apertura (che chi l'ha chiesta non puo' piu' annullare):
         # niente relay orfano verso l'orchestrator
         await relay.close()
         if conn.relay is relay:
             conn.relay = None
+
+
+async def _relay_lost(conn: DeviceConnection, relay):
+    """Orchestrator caduto a meta' turno: il tts_done non arrivera' piu', e in BUSY la wake word
+    resterebbe sorda fino a un tap."""
+    if conn.closed or conn.relay is not relay or conn.state != DeviceState.BUSY or conn.live_session \
+            or conn.hub_session is not None or conn.hub_start_task is not None or conn.wake_pending is not None:
+        return
+    logger.warning(f"[{conn.device_id}] Relay lost in BUSY → IDLE")
+    conn.tts_prepare_token = None
+    conn.state = DeviceState.IDLE
+    conn.wakeword.mute(0)
+    conn.wakeword.reset()
+    await conn.send_json({"type": "tts_done"})
+    await conn.close_relay()
 
 
 # ---------------------------------------------------------------------------
@@ -685,6 +711,7 @@ async def _connect_relay(conn: DeviceConnection):
 
 # Messaggi del loop a turni che l'orchestrator puo' ancora mandare durante una sessione hub
 # (annunci, avvisi): non arrivano all'Atom in duplex e non cambiano lo stato
+FW_DROP_GUARD_S = 2.1
 _HUB_SKIPPED_TURN_MESSAGES = ("ready", "speech_end", "tts_start", "tts_done", "trigger_listen")
 # Reason che l'Atom puo' mettere nel suo live_session_end (passano tali e quali)
 _DEVICE_END_REASONS = ("button", "error")
@@ -1000,10 +1027,16 @@ async def _run_hub_handshake(conn: DeviceConnection, msg: dict,
         extra = extra if extra is not None else {}
         extra.setdefault("origin", str(msg.get("origin") or pend.trigger))
     aec_task = None
+    if pend is None:
+        # Il firmware per 2 s dopo una LIVE_PENDING chiusa scarta i live_session_start
+        # (LIVE_DROP_GUARD_MS): col giro a turni la sessione puo' arrivare prima
+        attesa = conn.pending_ended_at + FW_DROP_GUARD_S - time.monotonic()
+        if attesa > 0:
+            await asyncio.sleep(attesa)
     relay = HubRelay(conn.device_id, call_id)
     if pend is not None:
         # Accept tardivo del hub (contesto + Gemini aperto) e AEC creato durante l'attesa
-        relay.ACCEPT_TIMEOUT_S = LIVE_ACCEPT_TIMEOUT_S
+        relay.ACCEPT_TIMEOUT_S = max(2.0, min(LIVE_ACCEPT_TIMEOUT_S, pend.left()))
         if not _aec_onboard(conn):
             aec_task = asyncio.ensure_future(_create_aec(agc="aec_ref" not in conn.caps))
 
@@ -1012,7 +1045,8 @@ async def _run_hub_handshake(conn: DeviceConnection, msg: dict,
         if pend is not None:
             # Comando detto tutto d'un fiato (19.12, D1): c'e' parlato nel buffer? Deciso il
             # piu' tardi possibile (dopo il connect): il buffer cresce fino all'offer
-            extra["command"] = _command_detected(conn, pend)
+            # Con "request" la frase la sa gia' l'orchestrator, che la passa all'hub come testo
+            extra["command"] = not extra.get("request") and _command_detected(conn, pend)
         if extra is not None:
             for key, value in extra.items():
                 # Le chiavi gia' nell'offer (call_id, profile, name, vad...) non si toccano
@@ -1241,6 +1275,13 @@ async def _handle_hub_pending_device_text(conn: DeviceConnection, msg_type: str,
 # live_declined{req_id,reason} (il device fa il suo classico) oppure live_abort.
 # Il cancello a voce viene prima di tutto: wake_preroll{gate:true} e verdetto wake_gate.
 # Con i flag spenti niente di questo gira e il percorso e' quello di oggi.
+#
+# Comandi veloci (giro a turni, orchestrator/giro.py): il live_start dichiara caps ["phrase",
+# "relay"]. Se l'orchestrator risponde live_listen{req_id,max_ms}, la fase "listen" gli manda in PCM
+# il buffer dalla wake e poi il mic dal vivo, fino a speech_end. Poi una sola uscita: phrase_turn
+# (e' un comando per la casa: live_abort al device e turno classico, l'esito arriva come un TTS),
+# live_session_start (a Gemini; replay "none" = la frase la porta offer_extra.request, all'hub va solo
+# l'audio detto dopo) oppure live_declined. Un orchestrator vecchio ignora caps e tutto resta com'era.
 
 # Messaggi dell'orchestrator che riguardano solo il wakeword-server (mai inoltrati al device)
 _LIVE_ORCH_MESSAGES = ("wake_gate", "live_declined", "announce")
@@ -1282,6 +1323,20 @@ class WakePending:
         self.timer: Optional[asyncio.Task] = None
         self.task: Optional[asyncio.Task] = None
         self.t0 = time.monotonic()
+        # Fase "listen": la frase va all'orchestrator
+        self.listening = False
+        self.sent = 0             # byte del buffer gia' mandati
+        self.heard = 0            # byte del buffer che l'orchestrator ha ascoltato (a speech_end)
+        self.send_lock = asyncio.Lock()
+
+    def left(self) -> float:
+        """Secondi prima che il firmware lasci il LIVE_PENDING."""
+        return LIVE_PENDING_MAX_S - (time.monotonic() - self.t0)
+
+    def drop_heard(self):
+        """La frase gia' ascoltata non va all'hub: resta solo quello detto dopo."""
+        del self.buffer[:self.heard or len(self.buffer)]
+        self.vad_skip = (0, 0)
 
     def add(self, pcm: bytes):
         room = self.max_bytes - len(self.buffer)
@@ -1399,6 +1454,52 @@ def _pending_audio(conn: DeviceConnection, data: bytes):
         pend.add(pcm.tobytes())
 
 
+async def _forward_phrase(conn: DeviceConnection, pend: WakePending):
+    """Il buffer non ancora mandato all'orchestrator, in ordine: il primo giro lo avvia live_listen,
+    poi ogni frame del mic. Relay caduto: la frase e' persa, il device torna a riposo."""
+    async with pend.send_lock:
+        while pend.listening and conn.wake_pending is pend and pend.sent < len(pend.buffer):
+            if not (conn.relay and conn.relay.is_connected):
+                pend.listening = False
+                await _live_pending_exit(conn, pend, "abort", reason="relay")
+                return
+            chunk = bytes(pend.buffer[pend.sent:pend.sent + 3200])
+            pend.sent += len(chunk)
+            await conn.relay.send_binary(chunk)
+
+
+async def _on_live_listen(conn: DeviceConnection, pend: WakePending, msg: dict):
+    """L'orchestrator vuole sentire la frase prima di decidere."""
+    if msg.get("req_id") != pend.req_id or pend.phase not in ("orch", "listen"):
+        logger.info(f"[{conn.device_id}] live_listen for req {msg.get('req_id')} ignored "
+                    f"(pending req {pend.req_id}, phase {pend.phase})")
+        return
+    try:
+        max_s = float(msg.get("max_ms") or 0) / 1000.0
+    except (TypeError, ValueError):
+        max_s = 0.0
+    pend.phase = "listen"
+    pend.listening = True
+    # Oltre alla frase, quello che si dice mentre si decide e si apre l'hub
+    pend.max_bytes = max(pend.max_bytes, int(LIVE_PENDING_MAX_S * OPUS_SAMPLE_RATE) * 2)
+    _arm_timer(conn, pend, max(1.0, min(max_s + LIVE_FRONT_VERDICT_S, pend.left())), "listen")
+    logger.info(f"[{conn.device_id}] live_listen (req {pend.req_id}): "
+                f"{len(pend.buffer) // 32} ms from the buffer, then live")
+    await _forward_phrase(conn, pend)
+
+
+async def _phrase_turn(conn: DeviceConnection, pend: WakePending):
+    """E' un comando per la casa: il device lascia il LIVE_PENDING e aspetta l'esito come in un turno
+    classico (BUSY: wake word ferma, TTS e tts_done passano). Il relay resta aperto."""
+    _clear_live_pending(conn, pend)
+    conn.state = DeviceState.BUSY
+    conn.wakeword.mute(60.0)
+    if pend.pcm:
+        _arm_pcm_tail(conn)
+    logger.info(f"[{conn.device_id}] LIVE_PENDING -> phrase turn (req {pend.req_id}), State → BUSY")
+    await conn.send_json({"type": "live_abort", "req_id": pend.req_id})
+
+
 def _command_detected(conn: DeviceConnection, pend: WakePending) -> bool:
     ms = speech_ms(bytes(pend.buffer), pend.preroll, pend.vad_skip,
                    margin_db=LIVE_COMMAND_MARGIN_DB, min_dbfs=LIVE_COMMAND_MIN_DBFS)
@@ -1428,6 +1529,7 @@ def _clear_live_pending(conn: DeviceConnection, pend: WakePending):
     """Toglie la wake/tap in attesa e ferma timer e task (non quello corrente)."""
     if conn.wake_pending is pend:
         conn.wake_pending = None
+        conn.pending_ended_at = time.monotonic()
     current = asyncio.current_task()
     for task in (pend.timer, pend.task):
         if task is not None and not task.done() and task is not current:
@@ -1549,7 +1651,8 @@ async def _send_live_start(conn: DeviceConnection, pend: WakePending):
         return
     if conn.wake_pending is not pend or pend.phase != "orch":
         return
-    msg = {"type": "live_start", "req_id": pend.req_id, "trigger": pend.trigger}
+    msg = {"type": "live_start", "req_id": pend.req_id, "trigger": pend.trigger,
+           "caps": ["phrase", "relay"]}
     if pend.preroll:
         msg["preroll"] = {"codec": "pcm_s16le", "rate": OPUS_SAMPLE_RATE, "b64": _b64(pend.preroll)}
     if pend.score is not None:
@@ -1661,7 +1764,7 @@ async def _handle_live_orch_message(conn: DeviceConnection, msg_type: str, msg: 
                         f"(action {msg.get('action') or msg.get('verdict')})")
         return
     if msg_type == "live_declined":
-        if pend is None or msg.get("req_id") != pend.req_id or pend.phase != "orch":
+        if pend is None or msg.get("req_id") != pend.req_id or pend.phase not in ("orch", "listen"):
             logger.info(f"[{conn.device_id}] live_declined for req {msg.get('req_id')} ignored")
             return
         reason = str(msg.get("reason") or "")
@@ -1688,8 +1791,23 @@ async def _handle_live_orch_message(conn: DeviceConnection, msg_type: str, msg: 
 async def _handle_live_pending_orch_message(conn: DeviceConnection, msg_type: str, msg: dict) -> bool:
     """Messaggi dell'orchestrator con un LIVE_PENDING in corso. True = gestito qui."""
     pend = conn.wake_pending
+    if msg_type == "live_listen":
+        await _on_live_listen(conn, pend, msg)
+        return True
+    if msg_type == "phrase_turn":
+        if msg.get("req_id") == pend.req_id and pend.phase == "listen":
+            await _phrase_turn(conn, pend)
+        else:
+            logger.info(f"[{conn.device_id}] phrase_turn for req {msg.get('req_id')} ignored "
+                        f"(pending req {pend.req_id}, phase {pend.phase})")
+        return True
+    if msg_type == "speech_end" and pend.phase == "listen":
+        pend.listening = False
+        pend.heard = pend.sent
+        _arm_timer(conn, pend, max(1.0, min(LIVE_FRONT_VERDICT_S, pend.left())), "listen")
+        return True
     if msg_type == "live_session_start" and msg.get("req_id"):
-        if msg.get("req_id") != pend.req_id or pend.phase != "orch":
+        if msg.get("req_id") != pend.req_id or pend.phase not in ("orch", "listen"):
             logger.info(f"[{conn.device_id}] live_session_start for req {msg.get('req_id')} "
                         f"ignored (pending req {pend.req_id}, phase {pend.phase})")
             return True
@@ -1697,6 +1815,9 @@ async def _handle_live_pending_orch_message(conn: DeviceConnection, msg_type: st
             await _live_pending_exit(conn, pend, "classic", reason="error", cancel_orch=True)
             return True
         pend.phase = "hub"
+        pend.listening = False
+        if msg.get("replay") == "none":
+            pend.drop_heard()
         if pend.timer is not None:
             pend.timer.cancel()
             pend.timer = None
@@ -1709,7 +1830,7 @@ async def _handle_live_pending_orch_message(conn: DeviceConnection, msg_type: st
         conn.state = DeviceState.BUSY
         return False
     if msg_type == "live_session_end":
-        if pend.phase in ("orch", "hub"):
+        if pend.phase in ("orch", "listen", "hub"):
             await _live_pending_exit(conn, pend, "abort", reason="orchestrator end")
         return True
     if msg_type in _HUB_SKIPPED_TURN_MESSAGES:
