@@ -595,6 +595,13 @@ class Giro:
             testo = re.sub(rf"\b{re.escape(storpiato)}\b", giusto, testo, flags=re.I)
         # "buongiorno" non e' il Piano Giorno, "chiudi piano" non e' un piano
         testo = re.sub(r"(?i)\bbuon\s?giorno\b|\bbuona\s?(?:notte|sera)\b|\bpiano(?=\s+(?:la|le|il|i|gli)\b)", " ", testo)
+        # come si chiamano le stanze a voce: "in sala", "le luci esterne", "le luci di sopra"
+        for parole in ({"salotto", "soggiorno", "sala", "salone"}, {"notte", "sopra"}, {"giorno", "terra", "sotto"},
+                       {"giardino", "esterno", "esterni", "esterna", "esterne", "fuori", "vialetto"}, {"ufficio", "studio"},
+                       {"veranda", "portico", "patio"}, {"disimpegno", "corridoio", "scale"}, {"box", "garage"},
+                       {"boiler", "scaldabagno"}):
+            if parole & set(re.findall(r"\w+", testo.lower())):
+                testo += " " + " ".join(sorted(parole))
         descrizione, molti = str(target.get("description") or ""), len(target["entity_ids"]) > 1
         def nomina(nome) -> bool:
             if rm.parole_proprie(nome):

@@ -5031,9 +5031,28 @@ def _entita_nel_luogo(location_id: str, nome: str, visible_only: bool = True) ->
 def _bersaglio_fra_omonime(target: dict, luogo, location_id: str, domain: Optional[str], text: str) -> dict:
     """Ultima parola sulle stanze che si somigliano (vedi stanze.py), per qualunque router."""
     target = _stanza_giusta(target, luogo, location_id, domain, text)
-    if not luogo.tranne or not target.get("entity_ids") or target["mode"] == "clarify":
+    if not luogo.eccezione or not target.get("entity_ids") or target["mode"] == "clarify":
         return target
-    via = {e["entity_id"] for n in luogo.tranne for e in _entita_nel_luogo(location_id, n, visible_only=False)}
+    import router_model as rm
+    from database import get_entity_by_id
+    coda, via = luogo.eccezione.lower(), set()
+    for n in luogo.tranne:
+        li = [(e["entity_id"], (e["entity_name"], e["entity_id"].split(".")[0]))
+              for e in _entita_nel_luogo(location_id, n, visible_only=False)]
+        scelti = rm.apparecchi_del_tipo(coda, [c for _e, c in li], n)  # "tranne la lampada della camera"
+        via |= {e for e, c in li if scelti is None or c in scelti}
+    # "chiudi le tapparelle e lascia accesa la luce in camera": la tapparella della camera si chiude
+    tipo = rm.tipo_nel_testo(coda)
+    domini = set(tipo.domini) if tipo else {"light"} if re.search(r"\bluc[ei]\b", coda) else None
+    if domini:
+        via = {e for e in via if e.split(".")[0] in domini}
+    # "tranne la strip led": l'apparecchio per nome
+    for e in target["entity_ids"] if not luogo.tranne else ():
+        nome = str((get_entity_by_id(location_id, e) or {}).get("entity_name") or "").lower().strip()
+        if nome and re.search(rf"\b{re.escape(nome)}\b", coda):
+            via.add(e)
+    if not via & set(target["entity_ids"]):
+        return target
     ids = [e for e in target["entity_ids"] if e not in via]
     logger.info(f"Entity resolution [stanze]: tranne {luogo.tranne}, da {len(target['entity_ids'])} a {len(ids)}")
     if not ids:
@@ -5103,8 +5122,13 @@ def _stanza_giusta(target: dict, luogo, location_id: str, domain: Optional[str],
     if any(chiamati.values()):
         per_stanza = {n: v for n, v in chiamati.items() if v}
     if luogo.stanza or luogo.tutte or len(per_stanza) == 1:
-        per_stanza.update({n: v for n in luogo.con for v in [dentro(n)] if v})
+        altre = {n: dentro(n) for n in luogo.con}
+        per_stanza.update({n: v for n, v in altre.items() if v})
         scelte = list({e["entity_id"]: e for v in per_stanza.values() for e in v}.values())
+        if fuori and any(not v and set(n.lower().split()) & set(str(target.get("description") or "").lower().split())
+                         for n, v in altre.items()):
+            # "le luci della piscina e del bagno della piscina": "Luci Piscina" sta in giardino
+            scelte += [{"entity_id": e, "entity_name": target.get("description")} for e in ids]
         if ids and set(ids) <= {e["entity_id"] for e in scelte} and not luogo.tutte and not luogo.con:
             return target
         logger.info(f"Entity resolution [stanze]: {ids} → {[e['entity_id'] for e in scelte]} in {list(per_stanza)}")
@@ -6624,6 +6648,13 @@ async def process_jarvis_logic(text: str, context: dict):
         router_data = _comando_deterministico(text)
     if router_data is None:
         router_data = await get_routing(text, router_context)
+        _p = router_data.get("payload") or {}
+        if _luogo.tranne and router_data.get("intent") == "HOME_CONTROL" and _p.get("domain") \
+                and not (_p.get("entity") or _p.get("scope") or _p.get("device")) \
+                and re.search(r"\btutt[eiao]\b|\bovunque\b", text, re.I):
+            # Qwen legge la frase intera nella cronologia e mette l'eccezione in un campo suo, senza
+            # bersaglio: l'eccezione la applica _bersaglio_fra_omonime, il bersaglio e' tutto
+            router_data["payload"] = {**{k: v for k, v in _p.items() if k != "parameters"}, "entity": "tutte"}
     admin_metrics.record_routing((time.time() - routing_start) * 1000)
 
     intent = router_data.get("intent")
@@ -7605,7 +7636,9 @@ async def process_jarvis_logic(text: str, context: dict):
             # Riferimento per il turno dopo ("ora spegnila"). Si registra solo
             # l'esito riuscito: un comando fallito non deve diventare il
             # bersaglio a cui punta il pronome successivo.
-            _esatte = target.get("sostituito") or target.get("match_type") == "coreferenza"
+            # Di un tipo solo: "riaccendile" dopo "spegni tutto" non deve alzare le tapparelle
+            _esatte = (target.get("sostituito") or target.get("match_type") == "coreferenza") \
+                and len({e.split(".")[0] for e in target["entity_ids"]}) == 1
             if success and ((entity_raw and entity_raw != "unknown") or _esatte):
                 try:
                     _dom = (target["entity_ids"][0].split(".")[0]
