@@ -506,6 +506,10 @@ async def speak_to_device(text: str, device_id: str) -> Tuple[bool, float]:
     except Exception:
         pass
 
+    import giro
+    if not await giro.attendi_libero(device_id):
+        logger.warning(f"speak_to_device({device_id}): il giro e' passato a Gemini, skip")
+        return False, 0.0
     from ws_audio_handler import LINK_OPENED, ensure_device_link, notify_tts_done
     linked, why = await ensure_device_link(device_id)
     if not linked:
@@ -518,6 +522,43 @@ async def speak_to_device(text: str, device_id: str) -> Tuple[bool, float]:
     finally:
         if not ok and why == LINK_OPENED:
             await notify_tts_done(device_id)
+
+
+_bip_pcm: dict = {}
+
+
+def _onda_bip(silenzio_ms: int) -> bytes:
+    """"Fatto": due note che salgono (Do5, Sol5). Diverso dal bip a 880 Hz con cui l'Atom
+    dice "parla adesso". PCM s16le 16 kHz."""
+    if silenzio_ms not in _bip_pcm:
+        parti = [np.zeros(SAMPLE_RATE * silenzio_ms // 1000, dtype=np.float32)]
+        for hz, ms in ((523.25, 90), (783.99, 150)):
+            t = np.arange(SAMPLE_RATE * ms // 1000, dtype=np.float32) / SAMPLE_RATE
+            busta = np.minimum(1.0, t / 0.008) * np.minimum(1.0, (t[-1] - t) / 0.04)
+            parti.append(0.35 * np.sin(2 * np.pi * hz * t) * busta)
+        parti.append(np.zeros(SAMPLE_RATE * 60 // 1000, dtype=np.float32))
+        onda = (np.concatenate(parti) * 32767).astype(np.int16)
+        onda = np.pad(onda, (0, -len(onda) % OPUS_FRAME_SAMPLES))
+        _bip_pcm[silenzio_ms] = onda.tobytes()
+    return _bip_pcm[silenzio_ms]
+
+
+async def suona_bip(device_id: str, bluetooth: bool = False) -> bool:
+    """Il suono "fatto" sulla cassa del device, senza chiudere il turno (tts_done al chiamante).
+    bluetooth: 180 ms di silenzio in testa, altrimenti le cuffie tagliano l'attacco."""
+    from ws_audio_handler import notify_tts_start, send_tts_frame
+    pcm = _onda_bip(180 if bluetooth else 20)
+    if not await notify_tts_start(device_id):
+        return False
+    encoder = _get_opus_encoder()
+    passo = OPUS_FRAME_SAMPLES * 2
+    for i, off in enumerate(range(0, len(pcm), passo)):
+        if not await send_tts_frame(device_id, encoder.encode(pcm[off:off + passo], OPUS_FRAME_SAMPLES)):
+            return False
+        if i > 5:
+            await asyncio.sleep(0.018)
+    await asyncio.sleep(0.25)  # i primi frame sono partiti in anticipo: finisce di suonare
+    return True
 
 
 async def _stream_to_device(text: str, device_id: str) -> Tuple[bool, float]:
