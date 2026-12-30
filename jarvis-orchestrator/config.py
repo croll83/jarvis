@@ -167,6 +167,9 @@ GIRO_A_TURNI = os.getenv("GIRO_A_TURNI", "off")
 GIRO_ESCLUSI = {d.strip().upper() for d in os.getenv("GIRO_ESCLUSI", "").split(",") if d.strip()}
 # Entro quanto deve cominciare la voce dopo la wake, prima di aprire Gemini (Marco, 30/12/2026)
 GIRO_ATTESA_VOCE_MS = int(os.getenv("GIRO_ATTESA_VOCE_MS", "1000"))
+# Occhiali: "Ti ascolto" compare sulla lente circa 1 s dopo che il microfono e' aperto, e chi lo
+# aspetta comincia dopo (prova di Marco, 30/12/2026: con 1 s la frase finiva a Gemini)
+GIRO_ATTESA_VOCE_LENTE_MS = int(os.getenv("GIRO_ATTESA_VOCE_LENTE_MS", "2500"))
 # Dalla wake: oltre e' la TV o un discorso, va a Gemini con l'audio. Il firmware aspetta 15 s
 # in tutto (ascolto, decisione e apertura dell'hub)
 GIRO_FRASE_MAX_MS = int(os.getenv("GIRO_FRASE_MAX_MS", "7000"))
@@ -669,6 +672,7 @@ STT_NORMALIZE_ENABLED = os.getenv("STT_NORMALIZE_ENABLED", "false").lower() == "
 STT_TARGET_ALIASES = {
     # frasi multi-parola PRIMA delle singole (applicate in ordine di inserimento)
     "de pandance": "depandance",
+    "dei panns": "depandance",
     "di pandance": "depandance",
     "la pandance": "depandance",
     "de pandanzi": "depandance",

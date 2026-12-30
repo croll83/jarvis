@@ -679,6 +679,12 @@ class Giro(_Base):
         self.assertEqual(self.tipi()[-2:], ["phrase_confirm_done", "phrase_done"])
         self.assertEqual([d["outcome"] for d in self.ws.of("phrase_confirm_done")], ["yes"])
 
+    async def test_la_lente_aspetta_di_piu(self):
+        for caps, attesa in ((CAPS_WW, config.GIRO_ATTESA_VOCE_MS), (["phrase"], config.GIRO_ATTESA_VOCE_MS),
+                             (["phrase", "confirm_tap"], config.GIRO_ATTESA_VOCE_LENTE_MS)):
+            g = giro.Giro(DEV, davanti=True, tocco=giro.CAP_TOCCO in caps)
+            self.assertEqual(g.limiti().attesa_voce_ms, attesa)
+
     async def test_tocco_no_e_senza_cap(self):
         f = await self.occhiali()
         self.tocco("no")

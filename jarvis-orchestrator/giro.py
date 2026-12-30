@@ -382,7 +382,8 @@ class Giro:
         if self.fase == "ripeti":
             return Limiti(config.GIRO_ATTESA_RISPOSTA_MS)
         if self.davanti:
-            return Limiti(config.GIRO_ATTESA_VOCE_MS, config.GIRO_FRASE_MAX_MS)
+            return Limiti(config.GIRO_ATTESA_VOCE_LENTE_MS if self.tocco else config.GIRO_ATTESA_VOCE_MS,
+                          config.GIRO_FRASE_MAX_MS)
         return Limiti(config.GIRO_ATTESA_VOCE_MS)
 
     # ---- eventi dell'ascolto --------------------------------------------------
