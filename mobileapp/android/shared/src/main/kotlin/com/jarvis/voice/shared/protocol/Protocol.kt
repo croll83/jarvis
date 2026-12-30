@@ -42,6 +42,40 @@ object MsgType {
     const val LIVE_DECLINED = "live_declined"  // {req_id, reason}: niente live, turno classico
     const val LIVE_ON_WAKE = "live_on_wake"    // {live_on_wake: bool}: flag cambiato in admin
     const val ANNOUNCE = "announce"            // {call_id, text, urgent}: da inoltrare all'hub
+    // Comandi veloci prima della live (vedi QuickCommand)
+    const val LIVE_LISTEN = "live_listen"      // {req_id, max_ms, retry?}: ti ascolto, manda i frame
+    const val PHRASE_TURN = "phrase_turn"      // {req_id}: da qui è un turno classico
+    const val PHRASE_DONE = "phrase_done"      // {req_id, ok, text?}: comando finito
+}
+
+/**
+ * Comandi veloci prima della live (DESIGN-comandi-veloci.md): la frase detta dopo il tap passa prima
+ * dall'orchestrator, che la esegue o apre la live. Contratto PROVVISORIO: nomi e campi solo qui.
+ */
+object QuickCommand {
+    /** Campo di live_start con le capacità del peer, mandato solo con la funzione accesa. */
+    const val CAPS = "caps"
+    const val CAP_PHRASE = "phrase"
+
+    // live_listen
+    const val MAX_MS = "max_ms"
+    const val RETRY = "retry"
+    const val MIN_LISTEN_MS = 1_000L
+    const val MAX_LISTEN_MS = 30_000L
+    /** Tetto dell'ascolto con tutti i suoi rinnovi. */
+    const val TOTAL_LISTEN_MS = 60_000L
+
+    // phrase_done
+    const val OK = "ok"
+    const val TEXT = "text"
+    /** Attesa massima dell'esito dopo phrase_turn. */
+    const val HOLD_MS = 90_000L
+
+    /** Campo di live_session_start: quale audio già detto va all'hub. */
+    const val REPLAY = "replay"
+    const val REPLAY_ALL = "all"
+    const val REPLAY_LAST = "last"
+    const val REPLAY_NONE = "none"
 }
 
 /** Fase 3: richiesta di sessione hub dal tap (live_start / live_declined). */

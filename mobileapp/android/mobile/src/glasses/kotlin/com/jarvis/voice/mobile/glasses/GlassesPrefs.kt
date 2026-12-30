@@ -137,6 +137,14 @@ class GlassesPrefs(context: Context) {
         get() = DevOptions.or(false) { prefs.getBoolean(KEY_HOME_PROVA, false) }
         set(v) = prefs.edit().putBoolean(KEY_HOME_PROVA, v).apply()
 
+    /**
+     * "Comandi veloci prima della live" (area Sviluppo, DESIGN-comandi-veloci.md): la frase detta dopo
+     * l'avvio passa prima dall'orchestrator. Spenta finché il server non c'è.
+     */
+    var quickCommands: Boolean
+        get() = DevOptions.or(false) { prefs.getBoolean(KEY_QUICK_COMMANDS, false) }
+        set(v) = prefs.edit().putBoolean(KEY_QUICK_COMMANDS, v).apply()
+
     /** Aperture del menu Casa in cui mostrare ancora il suggerimento sui gesti. */
     var homeHints: Int
         get() = prefs.getInt(KEY_HOME_HINTS, HOME_HINTS)
@@ -234,6 +242,7 @@ class GlassesPrefs(context: Context) {
         private const val KEY_NAV_VOICE = "nav_voice"
         private const val KEY_HOME = "home_menu"
         private const val KEY_HOME_PROVA = "home_prova"
+        private const val KEY_QUICK_COMMANDS = "quick_commands"
         private const val KEY_HOME_HINTS = "home_hints"
         private const val HOME_HINTS = 5
         private const val KEY_LENS_CONTENT_S = "lens_content_s"

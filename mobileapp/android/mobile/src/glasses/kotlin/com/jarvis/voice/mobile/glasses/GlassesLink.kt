@@ -239,6 +239,7 @@ object GlassesLink {
             // Navigazione a voce (DESIGN-nav-voce.md 3.2.1): i cinque nav_* e la capacità nav insieme
             it.liveNavTools = HubClient.NAV_PEER_TOOLS
             it.liveNavToolsEnabled = ::navVoiceAvailable
+            it.quickCommands = { prefs.quickCommands }
         }
     }
 
@@ -1155,6 +1156,7 @@ object GlassesLink {
         when {
             c.liveHub.value -> c.endLiveSession()
             c.state.value != HeadState.IDLE -> c.stopEverything()
+            else -> c.endLiveSession()   // a riposo: un comando veloce ancora senza esito non deve aprire la live
         }
         if (navActive()) {
             // La navigazione resta: chiude live o turno, e senza nessuno dei due nasconde la mappa
@@ -1240,6 +1242,7 @@ object GlassesLink {
             when {
                 c.liveHub.value -> c.endLiveSession()
                 c.state.value != HeadState.IDLE -> c.stopEverything()
+                else -> c.endLiveSession()   // come closeFromLens
             }
             lensKick.trySend(Unit)
             return

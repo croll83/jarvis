@@ -46,7 +46,20 @@ class CommandBuffer(
         }
     }
 
-    fun snapshot(): ByteArray = synchronized(lock) { buf.copyOf(size) }
+    fun snapshot(): ByteArray = from(0)
+
+    /** Copia dal byte [offset] in poi (vuota oltre la fine). */
+    fun from(offset: Int): ByteArray = synchronized(lock) { buf.copyOfRange(minOf(offset, size), size) }
+
+    /** Tiene solo gli ultimi [bytes]: fa posto a una frase nuova. */
+    fun keepLast(bytes: Int) {
+        synchronized(lock) {
+            val drop = size - bytes
+            if (drop <= 0) return
+            buf.copyInto(buf, 0, drop, size)
+            size = bytes
+        }
+    }
 
     /** Millisecondi di parlato nel buffer (VAD a energia). */
     fun speechMs(): Int = speechMs(snapshot(), skipBytes, marginDb, minDbfs)
@@ -77,6 +90,8 @@ class CommandBuffer(
         const val FRAME_SAMPLES = AudioFormat.SAMPLE_RATE / 50   // 20 ms
         const val BYTES_PER_MS = AudioFormat.SAMPLE_RATE * 2 / 1000
         const val DEFAULT_MAX_BYTES = 8 * AudioFormat.SAMPLE_RATE * 2        // 8 s
+        /** Con i comandi veloci: la frase più l'attesa della decisione dell'orchestrator. */
+        const val PHRASE_MAX_BYTES = 20 * AudioFormat.SAMPLE_RATE * 2        // 20 s
         const val DEFAULT_SKIP_BYTES = 200 * BYTES_PER_MS                    // 200 ms
         const val DEFAULT_MIN_SPEECH_MS = 300
         const val DEFAULT_MARGIN_DB = 10.0
