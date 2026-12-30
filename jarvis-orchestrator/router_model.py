@@ -792,6 +792,11 @@ _PAROLE_DI_TIPO = {
 }
 
 
+def parole_proprie(nome: str) -> List[str]:
+    """Le parole di un nome che dicono QUALE: "Tapparella" da sola non ne ha."""
+    return [w for w in re.findall(r"\w+", (nome or "").lower()) if w not in _PAROLE_DI_TIPO and len(w) >= 3]
+
+
 def bersaglio_nel_testo(testo: str, nome: str, soglia: float = 0.75) -> bool:
     """True se almeno una parola caratteristica di `nome` compare nel testo,
     anche storpiata. Senza parole caratteristiche (es. "Luce") vale True: non
@@ -799,7 +804,7 @@ def bersaglio_nel_testo(testo: str, nome: str, soglia: float = 0.75) -> bool:
     from difflib import SequenceMatcher
     if not testo or not nome:
         return True
-    chiave = [w for w in re.findall(r"\w+", nome.lower()) if w not in _PAROLE_DI_TIPO and len(w) >= 3]
+    chiave = parole_proprie(nome)
     if not chiave:
         return True
     parole = re.findall(r"\w+", testo.lower())
