@@ -66,7 +66,7 @@ CONFERMA_TTL_S = 20  # solo per la card sulla lente: la conferma la chiude phras
 CODA_PREROLL_S = 0.3
 
 # ── Testo ────────────────────────────────────────────────────────────────────
-_NOME = re.compile(r"^\W*(?:(?:ciao|ehi|hey|ok|okay)\W+)?\w*[rl]?vis\b[\s,.!:]*", re.IGNORECASE)
+_NOME = re.compile(r"^\W*(?:(?:ciao|ehi|hey|ok|okay)\W+)?\w*(?:vis|rbis)\b[\s,.!:]*", re.IGNORECASE)
 _CHIUDI = re.compile(
     r"^(?:(?:no|ok|dai|va bene|grazie)\s+)*"
     r"(?:annulla(?:to|re)?(?: tutto)?|a nulla|nulla|anula|niente|non fa niente|lascia (?:stare|perdere)|"
@@ -113,7 +113,7 @@ def risposta_conferma(testo: str) -> Optional[str]:
     """"si", "no" o None (non e' una risposta netta: si richiede una volta).
 
     "si' ma anche la luce" non e' un si' netto; "ok" da solo non basta."""
-    parole = [p for p in _norma(testo).split() if not p.endswith("rvis")]
+    parole = [p for p in _norma(testo).split() if not p.endswith(("rvis", "rbis"))]
     if not parole or len(parole) > 6:
         return None
     if any(p in _NO for p in parole):

@@ -721,7 +721,7 @@ def scenario_richiesto(testo: str) -> Optional[str]:
     if not testo:
         return None
     t = re.sub(r"[^\wàèéìòù ]", " ", testo.lower())
-    parole = [w for w in t.split() if not w.endswith("rvis")]
+    parole = [w for w in t.split() if not w.endswith(("rvis", "rbis"))]
     frase = " ".join(parole)
     for chiave, (_eid, _nome, modi) in SCENARI.items():
         for modo in sorted(modi, key=len, reverse=True):

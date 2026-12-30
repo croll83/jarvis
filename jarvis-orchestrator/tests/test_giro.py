@@ -55,6 +55,7 @@ class Parole(unittest.TestCase):
     def test_nome_in_testa(self):
         self.assertEqual(giro.senza_nome("Ciao Jarvis, accendi la luce"), "accendi la luce")
         self.assertEqual(giro.senza_nome("vis accendi la luce"), "accendi la luce")
+        self.assertEqual(giro.senza_nome("Ciao Giarbis spegni i lampioni!"), "spegni i lampioni!")
         self.assertEqual(giro.senza_nome("accendi la luce"), "accendi la luce")
         self.assertEqual(giro.senza_nome("avvia esco"), "avvia esco")
         self.assertEqual(giro.senza_nome("Ciao Jarvis"), "")
@@ -472,6 +473,13 @@ class Giro(_Base):
         self.assertEqual((m["req_id"], m["origin"], m["replay"]), ("r1", "wake", "none"))
         self.assertEqual(m["offer_extra"]["request"], {"testo": "che tempo fa domani", "esito": "non_domotica"})
         self.assertEqual((self.detto, self.bip, self.hermes), ([], [], []))
+
+    async def test_il_prompt_di_qwen_non_contiene_il_giro(self):
+        import ai_engines
+        cap = {"responses": [], "giro": giro.Giro(DEV)}
+        prompt = ai_engines._build_routing_prompt("che tempo fa", {"room": "Sala", "_capture": cap})
+        self.assertIn("Sala", prompt)
+        self.assertNotIn("_capture", prompt)
 
     async def test_buongiorno_e_un_saluto(self):
         with Fakes({"intent": "SIMPLE_CHAT", "confidence": 0.95, "payload": {}}) as f:
