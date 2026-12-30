@@ -134,3 +134,25 @@ async def test_tap_while_listening_cancels(atom, live_hub):
     await server._handle_text(atom, json.dumps({"type": "audio_start"}))
     assert sent(atom, "live_cancel") == [{"type": "live_cancel", "req_id": req}]
     assert atom.state == server.DeviceState.STREAMING and atom.wake_pending is None
+
+
+async def test_relay_lost_in_busy_rests(atom, live_hub):
+    req = await listening(atom)
+    await relay(atom).orch({"type": "phrase_turn", "req_id": req})
+    await server._relay_lost(atom, object())  # un relay vecchio non conta
+    assert atom.state == server.DeviceState.BUSY
+    await server._relay_lost(atom, atom.relay)
+    assert atom.state == server.DeviceState.IDLE and atom.ws.json[-1] == {"type": "tts_done"}
+
+
+async def test_session_right_after_pending_waits_for_the_firmware_guard(atom, live_hub, monkeypatch):
+    monkeypatch.setattr(server, "FW_DROP_GUARD_S", 0.4)
+    req = await listening(atom)
+    await relay(atom).orch({"type": "phrase_turn", "req_id": req})
+    start = hub_live_start(None, origin="phrase")
+    start.pop("req_id", None)
+    await relay(atom).orch(start)
+    import asyncio
+    await asyncio.sleep(0.2)
+    assert live_hub.connections == 0
+    assert await wait_for(lambda: live_hub.connections == 1)
