@@ -317,6 +317,25 @@ class WsAudioSession:
             return True
         return False
 
+    def rete_ferma(self, margine_ms: float, fermo_ms: float, lenta_ms: float) -> Optional[str]:
+        """I limiti contano l'audio ricevuto: qui l'orologio vero, per quando l'audio non arriva.
+        Finche' l'audio scorre decidono loro: il microfono degli occhiali parte anche 1,5 s dopo
+        live_listen, e chi parla in tempo non va tagliato. Comunque non oltre `lenta_ms` in piu'."""
+        lim = self.limiti
+        if lim is None or self._closed or self.fine is not None:
+            return None
+        ora = time.time()
+        aperto = (ora - self._created_at) * 1000
+        fermo = (ora - (self._last_audio_at or self._created_at)) * 1000
+        if not self._speech_started:
+            if aperto >= lim.attesa_voce_ms + (margine_ms if fermo >= margine_ms else lenta_ms):
+                return "silenzio"
+        elif fermo >= fermo_ms:
+            return "audio fermo"
+        elif lim.frase_max_ms and aperto >= lim.frase_max_ms + lenta_ms:
+            return "tetto"
+        return None
+
     def decode_opus_frame(self, opus_data: bytes) -> Optional[np.ndarray]:
         """
         Decode one Opus frame to PCM float32 at 16 kHz.
