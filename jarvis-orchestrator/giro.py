@@ -31,6 +31,7 @@ Due modi di entrare:
       orch -> peer  phrase_confirm{req_id, id, text, ttl_s}      insieme alla domanda a voce
       peer -> orch  phrase_confirm_reply{req_id, id, answer: "yes"|"no", source}
       orch -> peer  phrase_confirm_done{req_id, id, outcome: "yes"|"no"|"expired"|"cancelled"}
+                    (un trigger_listen non ancora servito a quel punto non vale piu')
 - turno classico: audio_start normale (telefono, orologio, pulsante, microfono riaperto da noi).
 
 La domotica gira con `_capture`, come /api/tools/voice_command: process_jarvis_logic non parla e
@@ -68,9 +69,9 @@ CODA_PREROLL_S = 0.3
 _NOME = re.compile(r"^\W*(?:(?:ciao|ehi|hey|ok|okay)\W+)?\w*[rl]?vis\b[\s,.!:]*", re.IGNORECASE)
 _CHIUDI = re.compile(
     r"^(?:(?:no|ok|dai|va bene|grazie)\s+)*"
-    r"(?:annulla(?:to|re)?|a nulla|nulla|anula|niente|non fa niente|lascia (?:stare|perdere)|"
-    r"chiudi(?: (?:la )?(?:sessione|chiamata|live|qui))?|basta(?: cosi| così)?|falso allarme)"
-    r"(?:\s+(?:grazie|jarvis))*$|^annulla tutto$")
+    r"(?:annulla(?:to|re)?(?: tutto)?|a nulla|nulla|anula|niente|non fa niente|lascia (?:stare|perdere)|"
+    r"chiudi(?: (?:la )?(?:sessione|chiamata|live|qui))?|basta(?: cosi| così| tutto)?|falso allarme)"
+    r"(?:\s+(?:grazie|jarvis))*$")
 # Senza un tipo il bersaglio sarebbe ogni cosa della casa, apriporta compresi
 _CHIUDI_TUTTO = re.compile(r"^(?:(?:no|ok|dai)\s+)*(?:chiudi|chiudere) tutto(?:\s+(?:grazie|per favore))*$")
 _LUCE = re.compile(r"\b(luc[ei]|lampad\w*|farett\w*|plafonier\w*|lampadin\w*|led|strip)\b")
@@ -454,14 +455,19 @@ class Giro:
             return
         if self.da_chiarire and not _VERBO.search(_norma(testo)):
             # "Quale intendi?" "quella del box": da sola non e' un comando
-            testo = self._unisci(testo, ctx)
+            unito = self._unisci(testo, ctx)
+            if unito is None:
+                self.testo = f"{self.testo} {testo}"
+                await self._a_gemini(self._richiesta("non_capito"), "tutte, ma non si sa dove")
+                return
+            testo = unito
         if _CHIUDI_TUTTO.match(_norma(testo)):
             testo = "chiudi tutte le tapparelle"
         self.testo = testo
         await self._valuta(await self._esegui(testo, ctx))
 
-    def _unisci(self, risposta: str, ctx: dict) -> str:
-        """Il comando di prima con la risposta a "quale?"."""
+    def _unisci(self, risposta: str, ctx: dict) -> Optional[str]:
+        """Il comando di prima con la risposta a "quale?". None = "tutte", senza sapere di dove."""
         import main as m
         import router_model as rm
         unito = f"{self.testo} {risposta}"
@@ -472,7 +478,7 @@ class Giro:
             return unito
         # "tutte" vuol dire tutte quelle della stanza, non della casa
         stanza = rm.stanza_valida(ctx.get("location"), ctx.get("room"))
-        return f"{unito} in {stanza}" if stanza else risposta
+        return f"{unito} in {stanza}" if stanza else None
 
     # ---- domotica -------------------------------------------------------------
 
@@ -626,10 +632,11 @@ class Giro:
         if self.finito or self.fase != "conferma" or not cid or cid != self.conferma_id \
                 or risposta not in ("yes", "no"):
             return False
-        from ws_audio_handler import chiudi_ascolto
+        from ws_audio_handler import chiudi_ascolto, dimentica_turno
         self.fase, self.occupato = "eseguo", True
         self._zitto()
         chiudi_ascolto(self.device_id)
+        dimentica_turno(self.device_id)  # il turno lo chiude il comando, non il turno della domanda
         lancia(self, self._risposta("sì" if risposta == "yes" else "no", {**self.ctx, **self.chi}, dal_tocco=True))
         return True
 
@@ -681,12 +688,14 @@ class Giro:
                 "ttl_s": CONFERMA_TTL_S})
         if self.finito or (ascolta and self.fase == "eseguo"):
             return  # ha gia' risposto col tocco
-        self.riaperto = False
-        self.consegna = asyncio.create_task(m.deliver_final_response(
+        if self.fase != "eseguo":
+            self.riaperto = False
+        # In una variabile: un tocco puo' far partire un'altra risposta prima che questa si svegli
+        consegna = self.consegna = asyncio.create_task(m.deliver_final_response(
             testo, {**self.ctx, "_capture": None, "_expect_reply": ascolta, "_turno_aperto": aperto}))
-        await asyncio.wait({self.consegna})
-        if not self.consegna.cancelled():
-            self.consegna.result()
+        await asyncio.wait({consegna})
+        if not consegna.cancelled():
+            consegna.result()
 
     async def _di_e_ascolta(self, testo: str) -> None:
         import main as m
