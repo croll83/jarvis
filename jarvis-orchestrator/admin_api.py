@@ -846,7 +846,7 @@ async def get_all_health_status() -> Dict[str, Any]:
     # Define services to check
     services = [
         ("Router LLM", f"{config.ROUTER_URL}/health" if config.ROUTER_ENGINE == "llamacpp" else f"{config.OLLAMA_URL}/api/tags"),
-        ("STT", f"{config.STT_URL}/health"),
+        ("STT", config.STT_HEALTH_URL),
         ("Home Assistant", f"{config.HASS_URL_DEFAULT}/api/"),
         ("AI Agent", health_url(config.AI_AGENT_ROUTING_MODE, config.AI_AGENT_URL, config.AI_AGENT_MUX_URL)),
     ]

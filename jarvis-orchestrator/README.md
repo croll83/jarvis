@@ -31,9 +31,9 @@ Il modulo Skill/Executor dell'architettura JARVIS: un FastAPI server che espone 
 │      ┌───────────────────┼──────────────────┐                │
 │      ▼                   ▼                  ▼                │
 │  ┌──────────┐    ┌──────────────┐   ┌──────────────┐        │
-│  │ Ollama   │    │Parakeet STT │   │Home Assistant │        │
-│  │ :11434   │    │  GX10:9000  │   │   :8123       │        │
-│  │ Qwen 3B  │    │ (Tailscale) │   │ (N locations) │        │
+│  │ Ollama   │    │ TinyASR STT  │   │Home Assistant │        │
+│  │ :11434   │    │ in-process   │   │   :8123       │        │
+│  │ Qwen 3B  │    │ (CPU, INT4)  │   │ (N locations) │        │
 │  └──────────┘    └──────────────┘   └──────────────┘        │
 │                                                               │
 │  ┌──────────────┐  ┌────────────────────┐                    │
@@ -348,7 +348,7 @@ Quando attivato:
 Riconoscimento vocale biometrico tramite Resemblyzer (deep speaker embeddings):
 
 ```
-Audio ──▶ Parakeet STT (GX10) ──▶ testo
+Audio ──▶ TinyASR STT (CPU, in-process) ──▶ testo
   │
   └─────▶ Resemblyzer ──▶ embedding 256-dim ──▶ cosine similarity ──▶ user_id
                                                     threshold: 0.75
@@ -387,7 +387,7 @@ Riferimento: `.env` nella root del progetto (vedi `docker-compose.yml`).
 # ============================
 AI_BACKEND=local                    # "local" (Ollama) o "api" (Cloud)
 OLLAMA_URL=http://ollama:11434
-STT_URL=http://100.98.187.12:9000
+STT_ENGINE=tinyasr                  # nel container; "parakeet" + STT_URL per il GX10
 
 # API keys (solo se AI_BACKEND=api)
 GROQ_API_KEY=gsk_xxx                # STT cloud
@@ -454,7 +454,7 @@ Definiti in `docker-compose.yml` nella root del progetto:
 | Servizio | Immagine | Porta | Ruolo |
 |----------|----------|-------|-------|
 | `ollama` | ollama/ollama | 11434 | Qwen 7B Q4 + nomic-embed-text (GPU) |
-| Parakeet STT | GX10 systemd | 9000 | Speech-to-text (nvidia/parakeet-tdt-0.6b-v3, unit `parakeet-stt`, via Tailscale) — esteso 2026-09-25 con DeepFilterNet3 enhance + Nemotron 3 Diarization |
+| TinyASR STT | in-process | 5000 | Speech-to-text su CPU (`tiny_stt.py`), anche per Hermes e Companion su `/v1/audio/transcriptions` |
 | CosyVoice3 | GX10 systemd | 9880 | TTS zero-shot voice cloning (Fun-CosyVoice3-0.5B, via Tailscale) |
 | `orchestrator` | build locale | 5000 | JARVIS Skill (questo progetto) |
 | `redis` | redis:7-alpine | 6379 | Context bus cross-system (su LXC Jarvis) |
@@ -553,7 +553,7 @@ pending_actions (action_id, payload, requester_id, source_channel, security_leve
 
 | Scenario | Target | Percorso |
 |----------|--------|----------|
-| Domotica certa (voce) | <500ms | Parakeet STT + Resemblyzer + Qwen locale + HA |
+| Domotica certa (voce) | <500ms | TinyASR STT + Resemblyzer + Qwen locale + HA |
 | Domotica certa (Telegram) | <200ms | Qwen locale + HA |
 | Domotica incerta | 1-3s | AI Agent + jarvis_home_control |
 | Chat / reasoning | 2-10s | AI Agent (Cloud LLM) |
@@ -583,7 +583,15 @@ cd security && docker compose -f docker-compose.security.yml up -d
 
 ## Novità luglio 2026 (voce & risoluzione)
 
-### STT: Parakeet-TDT-0.6b-v3 (storia degli swap)
+### STT: TinyASR nel container (dal 2026-12-30)
+`tiny_stt.py` carica il motore Rust e il modello INT4 en/es/it/pt che il
+Dockerfile mette in `/opt/tinyasr` (commit fissato, hash verificati). Lo stesso
+motore risponde a Hermes e Companion su `/v1/audio/transcriptions` (`stt_api.py`,
+formato OpenAI), con thread separati dai turni vocali. La pulizia del rumore
+DeepFilterNet3 e la diarizzazione erano nel servizio di Parakeet e non ci sono
+piu'. Rollback: `parakeet-stt.service` acceso sul GX10 e `STT_ENGINE=parakeet`.
+
+### STT prima di TinyASR: Parakeet-TDT-0.6b-v3 (storia degli swap)
 Parakeet-TDT v3 non espone kwargs lingua (`transcribe()` fa solo auto-LID) e su
 audio corti trascriveva l'italiano come russo, quindi giu-lug 2026 il backend fu
 swappato a `nvidia/canary-1b-v2` (multitask, `source_lang/target_lang` nativi).

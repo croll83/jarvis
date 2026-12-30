@@ -4,7 +4,7 @@
 > che gira sul **GX10 DGX Spark** (porta 9000, via Tailscale). La porta 7865 ospita ACE-Step (generazione musicale) — servizio diverso, mai stato STT.
 > Questo file è mantenuto come riferimento storico. Il Dockerfile è in `whisper-custom-deprecated/`.
 >
-> **Nuovo STT**: Parakeet — multilingue, auto-detection, 20x realtime, ~5.1 GiB VRAM su GX10.
+> **Dal 2026-12-30** anche Parakeet e' stato sostituito, da TinyASR sulla CPU dell'orchestrator (`jarvis-orchestrator/tiny_stt.py`).
 > Vedi `infrastructure/gb10/gx10-full-inventory.md` per la configurazione.
 
 ---

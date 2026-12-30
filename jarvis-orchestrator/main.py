@@ -64,6 +64,8 @@ from voice_recognition import voice_recognizer, get_speaker_context
 import live_wake
 from user_api import router as user_router, web_router
 from admin_api import router as admin_router, metrics as admin_metrics
+from stt_api import router as stt_router
+import tiny_stt
 from log_collector import router as log_router, init_log_db, haos_log_puller, log_prune_task
 from auth_api import router as auth_router
 from device_api import router as device_router, get_device_speaker_config
@@ -835,6 +837,13 @@ async def lifespan(app: FastAPI):
     # Inizializza security manager (richiede DB pronto)
     security = SecurityManager()
 
+    # Prima del controllo di salute, che altrimenti la darebbe per spenta
+    if config.STT_ENGINE == "tinyasr":
+        try:
+            await asyncio.to_thread(tiny_stt.carica)
+        except RuntimeError as e:
+            logger.error(f"STT non disponibile: {e}")
+
     # Avvia task periodici (salva riferimenti forti per evitare GC)
     def _keep(t):
         _background_tasks.add(t)
@@ -950,6 +959,7 @@ app.include_router(tools_router)
 app.include_router(glasses_show_router)
 app.include_router(casa_router)
 app.include_router(log_router)
+app.include_router(stt_router)
 
 
 # ===========================================================================
