@@ -35,7 +35,10 @@ _QUANTI = {"e", "quanti", "quante", "due", "tre", "quattro", "cinque"}
 _COMANDO = re.compile(r"^(?:accend|spegn|apr[ie]|chiud|alz|abbass|avvi|ferm|mett|impost|attiv|disattiv|luc[ei]$|"
                       r"lampad|tapparell|clima|presa$|prese$|tv$)")
 _ECCEZIONE = re.compile(r"\b(?:tranne|eccetto|salvo|fuorch[eé]|a\s+parte|ma\s+non|non\s+quell\w+|"
-                        r"meno\s+(?:quell\w+|il|la|le|i|gli)|lascia\w*\s+(?:acces|spent|apert|chius)\w*)\b", re.I)
+                        r"(?<!o\s)(?<!di\s)(?<!po\s)(?<!po'\s)(?<!a\s)meno\s+(?:quell\w+|il|la|le|i|gli)|lascia\w*\s+(?:acces|spent|apert|chius)\w*)\b", re.I)
+_GENERI = [re.compile(r"\b(?:" + g + r")\b", re.I) for g in (
+    r"luc[ei]|lampad\w+|farett\w+", r"tapparell\w+|serrand\w+", r"lam[ae]|tend[ae]|pergol\w+", r"tv|tele\w*",
+    r"clima|condizionator\w+|riscaldament\w+|termostat\w+", r"pres[ae]", r"port[ae]|cancell\w+")]
 _FINO_A = 8  # parole dopo la famiglia in cui la parola giusta puo' stare
 
 
@@ -48,6 +51,7 @@ class Lettura:
     capo: str = ""
     con: List[str] = field(default_factory=list)        # le altre dello stesso elenco: "della camera e del bagno"
     tranne: List[str] = field(default_factory=list)     # "tutte le luci tranne quella del bagno"
+    eccezione: str = ""                                 # le parole dopo "tranne"; tolte da `testo` se c'e' `tranne`
 
 
 def famiglie(stanze: List[str]) -> Dict[str, Dict[str, str]]:
@@ -85,6 +89,8 @@ def _in_elenco(fra: str) -> bool:
 
 def _con(testo: str, inizio: int, fine: int, luoghi) -> List[str]:
     """Le stanze dette nello stesso elenco di quella che sta in testo[inizio:fine]."""
+    if sum(bool(g.search(testo)) for g in _GENERI) > 1:
+        return []  # "la tv in salotto e le luci in camera": due comandi, non un elenco
     trovate, con, p = _nominate(testo, luoghi), [], fine
     for a, b, nome in trovate:
         if a >= p:
@@ -106,7 +112,7 @@ def _comandata(testo: str, pos: int) -> bool:
         p = m.group().lower()
         if _COMANDO.match(p):
             return True
-        if p not in _LEGANO and p not in _TUTTE and p != "anche":
+        if p not in _LEGANO and p not in _TUTTE and p not in ("tutto", "tutta", "anche"):
             return False
     return False
 
@@ -183,6 +189,8 @@ def _famiglia(testo: str, stanze: List[str], qui: str, altrove, luoghi) -> Lettu
                 _quale(testo, m.end(), parole[i + 1:], membri, altre, luoghi, plurale)
             if not trovata and (not vera or len(membri) < 2):
                 continue
+            if not trovata and any(x.group().lower() == capo for x in parole[i + 1:]):
+                continue  # "del bagno, il bagno della cucina": conta la seconda
             fine = trovata[2].end() if trovata else m.end()
             con = _con(testo, m.start(), fine, luoghi)
             if not _comandata(testo, m.start()):
@@ -191,8 +199,14 @@ def _famiglia(testo: str, stanze: List[str], qui: str, altrove, luoghi) -> Lettu
                               and n not in con and _comandata(testo, a)), None)
                 if altra:
                     return Lettura(testo, stanza=altra, capo=altra.lower())
+            elif any(b <= m.start() and n not in con and _comandata(testo, a)
+                     for a, b, n in _nominate(testo, luoghi)):
+                return vuota  # "accendi la luce in salotto e spegni quella del bagno": il primo comando e' un altro
             if trovata:
                 nome = membri[trovata[0]]
+                suoi = [membri.get(n.lower()) for n in con]
+                if plurale and con and all(suoi):  # "i bagni della camera e della cucina"
+                    return Lettura(testo, tutte=[nome, *suoi], capo=capo)
                 mezzo = "" if attaccate else _in_mezzo(testo[m.end():trovata[1].start()])
                 davanti, coda = testo[:m.start()] + nome.lower() + mezzo, testo[fine:]
                 altra = _famiglia(coda, stanze, "", altrove, luoghi)
@@ -203,11 +217,27 @@ def _famiglia(testo: str, stanze: List[str], qui: str, altrove, luoghi) -> Lettu
             seguono = {x.group().lower() for x in parole[i + 1:]}
             if plurale or (seguono & _TUTTE and seguono <= _TUTTE | _QUANTI):
                 return Lettura(testo, tutte=sorted(membri.values()), capo=capo, con=con)
-            if qui in membri or qui in (s.lower() for s in membri.values()):
-                nome = membri.get(qui) or next(s for s in membri.values() if s.lower() == qui)
+            # il microfono in Camera, nel Bagno Camera o in Sala Depandance: il bagno e' il suo
+            nome = membri.get(qui) or membri.get(qui.split()[-1] if qui else "")
+            if nome:
                 return Lettura(testo[:m.start()] + nome.lower() + testo[m.end():], stanza=nome, capo=capo, con=con)
             return Lettura(testo, dubbie=sorted(membri.values()), capo=capo, con=con)
     return vuota
+
+
+def _quelli(testo: str, stanze: List[str]) -> str:
+    """"la luce del bagno della camera e di quello della cucina": quello = il bagno. Solo con "quello" e un
+    apparecchio al femminile, altrimenti puo' essere l'apparecchio ("e quella della cucina" = la luce)."""
+    if not re.search(r"\b(?:luc[ei]|lampad\w+|tapparell\w+|pres[ae])\b", testo, re.I):
+        return testo
+    for capo, membri in famiglie(stanze).items():
+        if capo.endswith("a"):
+            continue
+        resti = "|".join(re.escape(r) for r in sorted(membri, key=len, reverse=True))
+        di = r"(?:(?:di|del|della|dello)\s+)?"
+        testo = re.sub(rf"(?i)(\b{capo}\s+{di}(?:{resti})\s*(?:,|\be\b)\s*(?:e\s+)?)(di|a|in|per)?\s*\bquello\s+{di}({resti})\b",
+                       lambda m: f"{m[1]}{'del ' if m[2] == 'di' else ''}{capo} {m[3]}", testo)
+    return testo
 
 
 def leggi(testo: str, stanze: List[str], stanza_qui: Optional[str] = None, altrove=(), luoghi=()) -> Lettura:
@@ -218,25 +248,39 @@ def leggi(testo: str, stanze: List[str], stanza_qui: Optional[str] = None, altro
         return Lettura(testo or "")
     luoghi = list(dict.fromkeys([*stanze, *luoghi]))
     qui = (stanza_qui or "").lower().strip()
+    testo = _quelli(testo, stanze)
     e = _ECCEZIONE.search(testo)
     if e and any(_COMANDO.match(m.group().lower()) for m in _parole(testo[:e.start()])):
         coda = testo[e.end():]
         if any(re.match(r"(?:accend|spegn|apr[ie]|chiud|alz|abbass)", m.group().lower()) for m in _parole(coda)):
             return Lettura(testo)  # due comandi: non e' roba da qui
+        prima = re.sub(r"[\s,;.:]+(?:e|ma)?$", "", testo[:e.start()].rstrip())
+        meglio = re.search(r"(?:,\s*(?:ma\s+)?|\bma\s+)(quell[oa]\s.*)$", coda)
+        if meglio and "non" in e.group().lower():  # "non quello della camera, quello della cucina"
+            prima, coda = f"{prima} {meglio.group(1)}", coda[:meglio.start()]
         l = _famiglia(coda, stanze, qui, altrove, luoghi)
         fuori = [l.stanza] if l.stanza else (l.tutte or l.dubbie)
         fuori = list(dict.fromkeys([*fuori, *l.con] if l.capo else [n for _a, _b, n in _nominate(coda, luoghi)]))
         if fuori:
-            prima = re.sub(r"[\s,;.:]+(?:e|ma)?$", "", testo[:e.start()].rstrip())
-            testa = _famiglia(prima, stanze, qui, altrove, luoghi)
+            ultimo = max((coda.lower().rfind(w) + len(w) for n in [*fuori, l.capo] if n
+                          for w in [n.lower().split()[-1]] if w in coda.lower()), default=len(coda))
+            valore = coda[ultimo:]
+            if any(_VALORE.match(m.group().lower()) for m in _parole(valore)):
+                prima += valore  # "tutte le luci tranne la cucina al 30 per cento"
+            testa = _una_o_piu(prima, stanze, qui, altrove, luoghi)
             # "i bagni tranne quello della cucina": non la cucina, il suo bagno
             fuori = [famiglie(stanze).get(testa.capo, {}).get(n.lower(), n) for n in fuori]
-            return replace(testa, tranne=fuori, tutte=[n for n in testa.tutte if n not in fuori],
+            return replace(testa, tranne=fuori, eccezione=coda, tutte=[n for n in testa.tutte if n not in fuori],
                            dubbie=[n for n in testa.dubbie if n not in fuori])
+        return replace(_una_o_piu(testo, stanze, qui, altrove, luoghi), eccezione=coda)
+    return _una_o_piu(testo, stanze, qui, altrove, luoghi)
+
+
+def _una_o_piu(testo: str, stanze: List[str], qui: str, altrove, luoghi) -> Lettura:
     l = _famiglia(testo, stanze, qui, altrove, luoghi)
     if not l.capo:
         # nessuna famiglia, ma due stanze: "le luci della cucina e del salotto" ne faceva una sola
-        for a, b, nome in _nominate(testo, stanze):
+        for a, b, nome in _nominate(testo, luoghi):
             con = _con(testo, a, b, luoghi) if _comandata(testo, a) else []
             if con:
                 return Lettura(testo, stanza=nome, capo=nome.lower(), con=con)
@@ -250,7 +294,11 @@ def completa(testo: str, capo: str, risposta: str) -> str:
     if not m:
         return f"{testo} {r}"
     if {x.group().lower() for x in _parole(r)} & _TUTTE:
-        return testo[:m.start()] + f"tutti i {capo[:-1]}i" + testo[m.end():]
+        e = _ECCEZIONE.search(r)
+        return testo[:m.start()] + f"tutti i {capo[:-1]}i" + testo[m.end():] + (f" {r[e.start():]}" if e else "")
+    # "il bagno della cucina", "cucina e camera": la famiglia c'e' gia', e vale per ogni parte
+    parti = [re.sub(rf"(?i)^.*\b(?:{capo}|quell[oa])\b\s*(?=\w)", "", x) for x in re.split(r"(?i)\s+e\s+", r)]
+    r = f" e {capo} ".join(x for x in parti if x)
     return f"{testo[:m.end()]} {r}{testo[m.end():]}"
 
 

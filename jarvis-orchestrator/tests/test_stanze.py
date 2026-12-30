@@ -113,13 +113,48 @@ class Lettura(unittest.TestCase):
         self.assertEqual((len(r.tutte), r.tranne), (4, ["Bagno Cucina"]))
         r = stanze.leggi("accendi la luce del bagno, non quella della cucina", MARE)
         self.assertEqual((len(r.dubbie), r.tranne), (4, ["Bagno Cucina"]))
-        for t in ("spegni tutto tranne la tv", "spegni le luci tranne in bagno e chiudi le tapparelle"):
+        t = "spegni le luci tranne in bagno e chiudi le tapparelle"
+        self.assertEqual(stanze.leggi(t, MARE), stanze.Lettura(t))
+        self.assertEqual(stanze.leggi("spegni tutto tranne la tv", MARE).testo, "spegni tutto tranne la tv")
+
+    def test_due_comandi_non_sono_un_elenco(self):
+        for t in ("chiudi la tapparella della camera e accendi la luce del bagno della camera",
+                  "accendi la luce in salotto e spegni quella del bagno della cucina",
+                  "accendi la luce in salotto e spegni quella del bagno",
+                  "spegni la tv in salotto e le luci in camera", "spegni la tv in salotto e in camera la luce"):
             self.assertEqual(stanze.leggi(t, MARE), stanze.Lettura(t))
+
+    def test_due_bagni(self):
+        for t in ("accendi la luce del bagno della camera e di quello della cucina",
+                  "spegni le luci dei bagni della camera e della cucina"):
+            self.assertEqual(stanze.leggi(t, MARE).tutte, ["Bagno Camera", "Bagno Cucina"], t)
+        self.assertEqual(stanze.leggi("accendi la luce del bagno grande e di quello piccolo", CITTA).tutte,
+                         ["Bagno Grande", "Bagno Piccolo"])
+        # "quella" e' la luce, non il bagno
+        r = stanze.leggi("accendi la luce del bagno della camera e quella della cucina", MARE)
+        self.assertEqual((r.stanza, r.con), ("Bagno Camera", ["Cucina"]))
+
+    def test_l_eccezione_non_si_porta_via_il_valore(self):
+        self.assertEqual(stanze.leggi("metti tutte le luci tranne quella della cucina al 30 per cento", MARE).testo,
+                         "metti tutte le luci al 30 per cento")
+        for t in ("accendi la luce del bagno, non quello della camera, quello della cucina",
+                  "accendi la luce del bagno non quello della camera ma quello della cucina"):
+            self.assertEqual(stanze.leggi(t, MARE).stanza, "Bagno Cucina", t)
+        for t in ("alza un po' meno la tapparella della camera", "metti più o meno la metà delle luci in cucina"):
+            self.assertEqual(stanze.leggi(t, MARE), stanze.Lettura(t))
+
+    def test_risposte_intere(self):
+        for r, s in {"il bagno della cucina": "Bagno Cucina", "bagno cucina": "Bagno Cucina", "la cucina": "Bagno Cucina"}.items():
+            self.assertEqual(stanze.leggi(stanze.completa("in bagno accendi la luce", "bagno", r), MARE).stanza, s, r)
+        r = stanze.leggi(stanze.completa("in bagno accendi la luce", "bagno", "quello della cucina e quello della camera"), MARE)
+        self.assertEqual(r.tutte, ["Bagno Cucina", "Bagno Camera"])
+        r = stanze.leggi(stanze.completa("in bagno accendi la luce", "bagno", "tutti tranne quello della cucina"), MARE)
+        self.assertEqual((len(r.tutte), r.tranne), (4, ["Bagno Cucina"]))
 
     def test_la_risposta_va_accanto_alla_famiglia(self):
         for t, r, s in (("in bagno accendi la luce", "Cucina.", "in bagno Cucina accendi la luce"),
                         ("metti la luce del bagno al 30 per cento", "quello della camera",
-                         "metti la luce del bagno quello della camera al 30 per cento")):
+                         "metti la luce del bagno della camera al 30 per cento")):
             self.assertEqual(stanze.completa(t, "bagno", r), s)
             self.assertTrue(stanze.leggi(s, MARE).stanza)
         self.assertEqual(len(stanze.leggi(stanze.completa("in bagno accendi la luce", "bagno", "tutti"), MARE).tutte), 5)
@@ -136,7 +171,11 @@ class Lettura(unittest.TestCase):
 
     def test_il_microfono_dice_quale(self):
         self.assertEqual(stanze.leggi("accendi la luce del bagno", MARE, "Depandance").stanza, "Bagno Depandance")
+        self.assertEqual(stanze.leggi("accendi la luce del bagno", MARE, "Sala Depandance").stanza, "Bagno Depandance")
         self.assertTrue(stanze.leggi("accendi la luce del bagno", MARE, "Salotto").dubbie)
+
+    def test_detto_due_volte(self):
+        self.assertEqual(stanze.leggi("accendi la luce del bagno, il bagno della cucina", MARE).stanza, "Bagno Cucina")
 
     def test_le_altre_stanze_non_si_toccano(self):
         for detto in ("accendi la luce della cucina", "spegni le luci della camera", "apri la tapparella della veranda",
@@ -247,6 +286,12 @@ class Bersaglio(unittest.TestCase):
         self.assertEqual((t["entity_ids"], t["description"]), (["light.e0", "light.e1", "light.e4", "light.e5"], "4 light in ovunque"))
         t = self._decidi("spegni tutte le luci tranne quella del bagno della camera", ["light.e2"])
         self.assertEqual(t["mode"], "clarify")
+        t = self._decidi("chiudi le tapparelle e lascia accesa la luce del bagno della camera", ["cover.e3"], "cover")
+        self.assertEqual(t["entity_ids"], ["cover.e3"])
+        t = self._decidi("spegni tutte le luci tranne la lampada della camera", ["light.e1", "light.e4"])
+        self.assertEqual(t["entity_ids"], ["light.e1"])
+        t = self._decidi("spegni tutte le luci tranne la lampada", ["light.e1", "light.e4"])
+        self.assertEqual(t["entity_ids"], ["light.e1"])
 
     def test_riaccendile_vale_per_quelle_di_prima(self):
         database.save_last_action(77, "Luce Bagno", "device", "light", "turn_off", CASA, ["light.e0", "light.e2"],
@@ -263,6 +308,7 @@ class Bersaglio(unittest.TestCase):
         self.assertTrue(detto("chiudi le tapparelle", ["cover.e3", "cover.x"], "2 dispositivi in ovunque", "type_in_scope"))
         self.assertTrue(detto("spegni le luci del piano notte", ["light.e5"], "Scale"))
         self.assertTrue(detto("spegni tutte le luci", ["light.e0", "light.e1"], "x"))
+        self.assertTrue(detto("accendi le luci di sopra", ["light.e5"], "1 light in Scale"))
         self.assertTrue(detto("accendi strip led", ["light.e4"], "Strip Led"))
         self.assertFalse(detto("buona notte, chiudi la tapparella", ["cover.e3"], "Tapparella"))
         for t in ("chiudi tutta la tapparella", "buona notte, chiudi la tapparella", "chiudi piano la tapparella",
