@@ -2878,6 +2878,9 @@ class VoiceCommandRequest(_BaseModel):
     # The needs_confirmation the yes was given for: the orchestrator executes only that (A2).
     confirm_target: Optional[dict] = None
     timeout_s: float = 20.0
+    # Con call_id: il numero della voce che ha fatto la richiesta (live_voices.py). Chi e' lo decide
+    # l'orchestrator; -1 = non attribuibile. None = chi ha aperto la sessione.
+    voce: Optional[int] = None
 
 
 def _agent_hint_for_route(intent: Optional[str], conf: float, text: str,
@@ -2926,7 +2929,7 @@ async def tool_voice_command(req: VoiceCommandRequest, _: None = Depends(verify_
         if live is None:
             return {"handled": False, "not_handled": f"sessione live sconosciuta: {req.call_id}",
                     "agent_hint": None}
-        speaker_ctx = _live_session_speaker_ctx(live)
+        speaker_ctx = await _live_voice_speaker_ctx(live, req.voce)
         if req.speaker and speaker_ctx.get("speaker_identified") \
                 and req.speaker.strip().lower() != str(speaker_ctx.get("speaker_name", "")).lower():
             logger.warning(f"voice_command {req.call_id}: speaker {req.speaker!r} dall'hub, "
@@ -3001,6 +3004,7 @@ class CasaStatoRequest(_BaseModel):
     nome: str = ""
     speaker: Optional[str] = None
     call_id: Optional[str] = None  # as in VoiceCommandRequest: the LiveSession is the authority
+    voce: Optional[int] = None     # as in VoiceCommandRequest
 
 
 CASA_STATO_TIMEOUT_S = 5.0
@@ -3019,7 +3023,7 @@ async def tool_casa_stato(req: CasaStatoRequest, _: None = Depends(verify_ai_age
         live = find_hub_session_by_call_id(req.call_id)
         if live is None:
             return {"errore": "sessione live sconosciuta", "motivo": "sessione"}
-        speaker_ctx = _live_session_speaker_ctx(live)
+        speaker_ctx = await _live_voice_speaker_ctx(live, req.voce)
         location = live.location_id or get_default_location_id()
     else:
         speaker_ctx = build_speaker_context(None, "voice_live", explicit_speaker=req.speaker)
@@ -3045,6 +3049,35 @@ async def tool_casa_stato(req: CasaStatoRequest, _: None = Depends(verify_ai_age
                 f" stanza={req.stanza[:40]!r} nome={req.nome[:40]!r} -> righe={len(out.get('righe', []))}"
                 f" {out.get('motivo') or 'ok'} {int((time.time() - t0) * 1000)}ms")
     return {"casa": nome_casa, "location_id": location, **out}
+
+
+async def _live_voice(session: "LiveSession", voce: int):
+    """live_voices.Chi for a voice of this session."""
+    import live_voices
+    device = get_device_speaker_config(session.device_id) or {}
+    owner = device.get("forced_user_id")
+    opened_by = session.user_id if _speaker_known(session.user_id, session.speaker_name) else None
+
+    def name_of(uid):
+        user = get_user_by_id(uid)
+        return user.name if user else None
+    return live_voices.decidi(await live_voices.scheda(session.hub_call_id, voce),
+                              aperta_da=int(opened_by) if opened_by is not None else None,
+                              proprietario=int(owner) if owner else None, nome_di=name_of)
+
+
+async def _live_voice_speaker_ctx(session: "LiveSession", voce: Optional[int]) -> dict:
+    """Speaker context of a request made during a hub session: whoever's voice asked for it.
+    Without a voice number (service off, older hub): whoever opened the session."""
+    if voce is None or not config.VOCI_URL:
+        return _live_session_speaker_ctx(session)
+    chi = await _live_voice(session, voce)
+    user = get_user_by_id(chi.user_id) if chi.user_id is not None else None
+    if user:
+        return {"speaker_id": user.id, "speaker_name": user.name, "is_admin": user.is_admin,
+                "speaker_identified": True, "identification_method": "live_voice"}
+    return {"speaker_id": None, "speaker_name": "Sconosciuto", "is_admin": False,
+            "speaker_identified": False, "identification_method": "none"}
 
 
 def _live_session_speaker_ctx(session: "LiveSession") -> dict:
@@ -3084,6 +3117,7 @@ async def verify_live_identify_token(authorization: Optional[str] = Header(None)
 class LiveIdentifyRequest(_BaseModel):
     audio_b64: str  # pcm_s16le mono 16 kHz, the speaker's last phrase
     claimed_name: Optional[str] = None  # a hint, never a proof
+    voce: Optional[int] = None  # the voice of that phrase (live_voices.py): already known = no scoring
 
 
 @app.post("/api/live/{call_id}/identify")
@@ -3117,9 +3151,16 @@ async def live_identify(call_id: str, req: LiveIdentifyRequest,
         # An unknown claimed name cannot be confirmed by any voice
         claimed_uid = claimed_user.id if claimed_user else -1
 
-    verdict = await live_wake.score_clip(pcm, cap_s=5.0)
-    uid = live_wake.decide(verdict, config.LIVE_IDENTIFY_THRESHOLD, config.LIVE_IDENTIFY_MARGIN,
-                           claimed_uid=claimed_uid)
+    import live_voices
+    known = await live_voices.scheda(call_id, req.voce) if req.voce is not None else None
+    if known and known.get("uid"):  # a voice voci-live already recognised (0 is Jarvis's own)
+        verdict = live_wake.VoiceVerdict(status="ok", scores={int(k): float(v) for k, v in known["punteggi"].items()
+                                                              if int(k)}, clip_s=known.get("secondi") or 0.0)
+        uid = int(known["uid"]) if claimed_uid in (None, int(known["uid"])) else None
+    else:
+        verdict = await live_wake.score_clip(pcm, cap_s=5.0)
+        uid = live_wake.decide(verdict, config.LIVE_IDENTIFY_THRESHOLD, config.LIVE_IDENTIFY_MARGIN,
+                               claimed_uid=claimed_uid)
     user = get_user_by_id(uid) if uid is not None else None
     logger.info(f"🎯 live identify {call_id} ({session.device_id}) tentativo {session.identify_attempts}"
                 f"/{max_attempts}, nome dichiarato {claimed or '-'}: {verdict.summary()} -> "
@@ -3143,6 +3184,21 @@ async def live_identify(call_id: str, req: LiveIdentifyRequest,
     profile, name = _hub_identity(user.id, user.name)
     return {"identified": True, "user_id": user.id, "name": name, "profile": profile,
             "confidence": round(verdict.best, 4), "attempts_left": attempts_left}
+
+
+@app.get("/api/live/{call_id}/voci/{voce}")
+async def live_voice(call_id: str, voce: int, _: None = Depends(verify_live_identify_token)):
+    """Who a voice of a hub session is, for the hub: the Hermes profile and name its requests run with
+    (`name`, `profile`, `identified`) and the name to tell the model (`etichetta`, "" = not recognised).
+    voce -1: someone who cannot be told apart. Same rules as voice_command (live_voices.py)."""
+    session = find_hub_session_by_call_id(call_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="unknown call_id")
+    chi = await _live_voice(session, voce)
+    user = get_user_by_id(chi.user_id) if chi.user_id is not None else None
+    profile, name = _hub_identity(user.id, user.name) if user else _hub_identity(None, "")
+    return {"identified": user is not None, "user_id": user.id if user else None, "name": name,
+            "profile": profile, "etichetta": chi.etichetta, "jarvis": chi.jarvis}
 
 
 @app.post("/camera_event")
