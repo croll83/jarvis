@@ -1646,8 +1646,10 @@ def get_last_intent(user_id: int, max_age_seconds: int = 900) -> Optional[Dict]:
 _ultima_azione: Dict[int, Dict] = {}
 
 def save_last_action(user_id: int, entity: str, tipo: str, dominio: str,
-                     azione: str, location_id: str = None, entity_ids: List[str] = None):
-    """Registra un comando andato a buon fine. Da chiamare SOLO su esito ok."""
+                     azione: str, location_id: str = None, entity_ids: List[str] = None,
+                     descrizione: str = None):
+    """Registra un comando andato a buon fine. Da chiamare SOLO su esito ok. Con `descrizione` il
+    bersaglio sono proprio gli `entity_ids`, non quello che si ricava da `entity`."""
     if not user_id or not entity:
         return
     _ultima_azione[user_id] = {
@@ -1657,6 +1659,7 @@ def save_last_action(user_id: int, entity: str, tipo: str, dominio: str,
         "azione": azione,
         "location_id": location_id,
         "entity_ids": list(entity_ids or []),
+        "descrizione": descrizione,
         "timestamp": time.time(),
     }
 

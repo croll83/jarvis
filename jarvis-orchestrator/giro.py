@@ -330,6 +330,7 @@ class Giro:
         self.annullato = False
         self.testo = ""
         self.da_chiarire = False
+        self.capo = ""  # chiesto "Quale bagno?": la risposta va accanto a "bagno"
         self.non_capiti = 0
         self.riprovato = False
         self.solleciti = 0
@@ -501,6 +502,9 @@ class Giro:
         """Il comando di prima con la risposta a "quale?". None = "tutte", senza sapere di dove."""
         import main as m
         import router_model as rm
+        if self.capo:
+            import stanze
+            return stanze.completa(self.testo, self.capo, risposta)
         unito = f"{self.testo} {risposta}"
         if not re.search(r"\btutt[ei]\b", _norma(risposta)):
             return unito
@@ -587,8 +591,20 @@ class Giro:
         import router_model as rm
         from database import get_entity_by_id
         from main import _detect_scope_phrase
-        if target.get("match_type") == "all" or rm.bersaglio_nel_testo(testo, str(target.get("description") or "")) \
-                or (re.search(r"\btutt[aeio]\b", testo.lower()) and not _detect_scope_phrase(testo)):
+        for storpiato, giusto in config.STT_TARGET_ALIASES.items():
+            testo = re.sub(rf"\b{re.escape(storpiato)}\b", giusto, testo, flags=re.I)
+        # "buongiorno" non e' il Piano Giorno, "chiudi piano" non e' un piano
+        testo = re.sub(r"(?i)\bbuon\s?giorno\b|\bbuona\s?(?:notte|sera)\b|\bpiano(?=\s+(?:la|le|il|i|gli)\b)", " ", testo)
+        descrizione, molti = str(target.get("description") or ""), len(target["entity_ids"]) > 1
+        def nomina(nome) -> bool:
+            if rm.parole_proprie(nome):
+                return rm.bersaglio_nel_testo(testo, nome)
+            # "Strip Led" detto intero si', "Tapparella" e basta non dice quale
+            return " " in nome.strip() and nome.lower().strip() in testo.lower()
+
+        if target.get("match_type") == "all" or nomina(descrizione) \
+                or (re.search(r"\btutt[aeio]\b" if molti else r"\btutt[ei]\b", testo.lower()) and not _detect_scope_phrase(testo)) \
+                or (molti and descrizione.endswith(" in ovunque") and rm.tipo_plurale(testo)):
             return True
         casa = self.ctx.get("location")
         for e in target["entity_ids"]:
@@ -596,7 +612,7 @@ class Giro:
             luoghi = [str(r.get(k)) for k in ("room", "area", "zone") if r.get(k)]
             if stanza and stanza in luoghi:
                 return True
-            if any(rm.bersaglio_nel_testo(testo, n) for n in [r.get("entity_name") or r.get("name") or e] + luoghi):
+            if any(nomina(n) for n in [r.get("entity_name") or r.get("name") or e] + luoghi):
                 return True
         return False
 
@@ -623,7 +639,7 @@ class Giro:
             if self.non_capiti > 1:
                 await self._a_gemini(self._richiesta("non_capito"), "non capito due volte")
                 return
-            self.fase, self.da_chiarire = "ripeti", bool(cap.get("chiarimento"))
+            self.fase, self.da_chiarire, self.capo = "ripeti", bool(cap.get("chiarimento")), cap.get("capo") or ""
             await self._di_e_ascolta(testo if testo.endswith("?") else "Non ho capito, puoi ripetere?")
         elif esito == "fallito":
             if self.riprovato:
