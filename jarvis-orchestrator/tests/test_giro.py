@@ -61,7 +61,7 @@ class Parole(unittest.TestCase):
     def test_frasi(self):
         f = giro.frase_azione
         self.assertEqual(f("press", [CARRABILE], "Carrabile"), "apro il cancello Carrabile")
-        self.assertEqual(f("turn_on", ["button.bticino_hometouch_unlock_door_1"], "Via Esempio"), "apro la porta Via Esempio")
+        self.assertEqual(f("turn_on", ["button.bticino_hometouch_unlock_door_1"], "Via Roma"), "apro la porta Via Roma")
         self.assertEqual(f("open_cover", ["cover.x_garage"], "Porta Box"), "apro la porta Box")
         self.assertEqual(f("open_cover", ["cover.x_garage"], "1 cover in Box"), "apro la porta Box")
         self.assertEqual(f("close_cover", ["cover.tapparella_camera"], "Tapparella Camera"), "chiudo la tapparella Camera")
