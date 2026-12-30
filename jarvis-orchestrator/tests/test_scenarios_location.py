@@ -34,7 +34,8 @@ class ScenarioRecognition(unittest.TestCase):
           "accendi la luce della sala", "quando esco ricordami le chiavi", "esco tra dieci minuti",
           "il rientro è previsto alle 8", "accendi rientro", "",
           # il nome da solo non basta: serve "avvia" (Marco, 30/12/2026)
-          "esco", "Jarvis, esco", "ciao Jarvis, buongiorno", "buonanotte", "rientro a casa", "sono rientrato"]
+          "esco", "Jarvis, esco", "ciao Jarvis, buongiorno", "buonanotte",
+          "Parto, buonanotte", "partiamo, esco", "farò rientro a casa", "rientro a casa", "sono rientrato"]
 
     def test_requests_are_recognised(self):
         for testo, chiave in self.SI.items():
@@ -48,7 +49,10 @@ class ScenarioRecognition(unittest.TestCase):
         for testo in ("chiudi la sessione", "esco", "buonanotte", "sto per partire"):
             self.assertTrue(rm.scenario_senza_ordine(testo, ["script.esco"]), testo)
         self.assertTrue(rm.scenario_senza_ordine("fuori casa", ["script.fuori_casa"]))
-        for testo in ("avvia esco", "attiva la modalità fuori casa", "fai partire buonanotte"):
+        self.assertFalse(rm.scenario_senza_ordine("accendi la lampada allattamento", ["scene.allattamento"]))
+        self.assertTrue(rm.scenario_senza_ordine("avvisami quando esco", ["script.esco"]))
+        for testo in ("avvia esco", "attiva la modalità fuori casa", "fai partire buonanotte",
+                      "fammi partire buonanotte", "puoi far partire buonanotte", "imposta modalità fuori casa"):
             self.assertFalse(rm.scenario_senza_ordine(testo, ["script.esco"]), testo)
         # gli script che muovono qualcosa hanno il loro verbo
         self.assertFalse(rm.scenario_senza_ordine("apri le lame", ["script.lamelle_90"]))
