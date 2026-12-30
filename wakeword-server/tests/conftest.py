@@ -253,3 +253,9 @@ def _no_onboard_gain(monkeypatch):
     guadagno fisso ha il suo test dedicato."""
     import server
     monkeypatch.setattr(server, "HUB_ONBOARD_GAIN_DB", 0.0)
+
+
+@pytest.fixture(autouse=True)
+def _no_cooldown_from_the_previous_test():
+    import server
+    server._multiroom._last_wake_time, server._multiroom._last_wake_device = 0.0, ""
