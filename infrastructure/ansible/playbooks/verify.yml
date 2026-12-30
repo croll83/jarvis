@@ -63,12 +63,12 @@
       failed_when: false
       when: deploy_type == "lxc_gpu" and ai_backend == "local"
 
-    - name: Check Canary STT health (GX10)
+    - name: Check STT health (TinyASR, nell'orchestrator)
       ansible.builtin.uri:
-        url: "http://100.98.187.12:9000/health"
+        url: "http://localhost:5000/v1/models"
         method: GET
         timeout: 10
-      register: parakeet_check
+      register: stt_check
       failed_when: false
       when: deploy_type == "lxc_gpu" and ai_backend == "local"
 
@@ -178,7 +178,7 @@
 
           SERVIZI AI (solo deploy locale):
             Ollama:          {{ 'OK' if (ollama_check.status | default(0)) == 200 else ('N/A (cloud)' if ai_backend == 'api' else 'FAIL') }}
-            Canary STT:      {{ 'OK' if (parakeet_check.status | default(0)) == 200 else ('N/A (cloud)' if ai_backend == 'api' else 'FAIL (GX10)') }}
+            TinyASR STT:     {{ 'OK' if (stt_check.status | default(0)) == 200 else ('N/A (cloud)' if ai_backend == 'api' else 'FAIL') }}
             CosyVoice3 TTS:  {{ 'OK' if (cosyvoice3_check.status | default(0)) == 200 else ('N/A (cloud)' if ai_backend == 'api' else 'FAIL (GX10)') }}
           {% if deploy_type == 'lxc_gpu' and ai_backend == 'local' %}
 

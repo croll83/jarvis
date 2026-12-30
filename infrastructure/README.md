@@ -68,7 +68,7 @@ HA remoti e il LXC AI Agent.
 |  +-- Qwen 2.5 3B Q4_K_M (weights+KV) . ~2.6 GB (@ ctx=32768)     |
 |  +-- TOTALE ........................... ~2.6 GB / 8.15 GB VRAM     |
 |  +-- LIBERI ........................... ~5.5 GB (per router upgrade)|
-|  Nota: STT (Parakeet) e TTS (CosyVoice3) su GX10 — zero VRAM locale|
+|  Nota: STT (TinyASR) su CPU, TTS (CosyVoice3) su GX10: zero VRAM   |
 |  Nota: Embeddings su fastembed CPU (:11435) — zero VRAM             |
 +---------------------------------------------------------------------+
 
@@ -182,7 +182,7 @@ systemd -> tailscaled.service -> ai-agent-chrome.service (Chrome CDP :18800)
                      deploy indipendente — consumato via MEM0_BASE_URL)
 3. orchestrator    -> aspetta ollama, poi parte (network_mode: host)
                       vede Tailscale direttamente, raggiunge GX10 + AI Agent
-                      STT (Parakeet :9000) e TTS (CosyVoice3 :9880) su GX10
+                      STT (TinyASR) al suo interno, TTS (CosyVoice3 :9880) su GX10
 4. nginx           -> started (TLS per jarvis.mintwork.it)
 5. cloudflared     -> started (tunnel per jarvis-pub.mintwork.it)
 ```
@@ -202,7 +202,7 @@ systemd -> tailscaled.service -> ai-agent-chrome.service (Chrome CDP :18800)
 | **Tailscale** | LXC-JARVIS | host-level (`tailscaled.service`) | - | 64 MB | - | VPN mesh per HA remoti + AI Agent |
 | **Ollama** | LXC-JARVIS | `jarvis_ollama` (Docker, `--gpus all`) | - | - | ~2.5 GB | Qwen 2.5 3B routing + tool calling (ctx=32768) — solo LLM |
 | **fastembed** | LXC-JARVIS | `jarvis_fastembed` (Docker, CPU) | 0.5 | 300 MB | - | nomic-embed-text-v1.5 ONNX embeddings (Ollama-compat :11435) |
-| **Parakeet STT** | GX10 DGX Spark | `parakeet-stt.service` (systemd) | - | - | ~5.1 GB | STT multilingue (nvidia/parakeet-tdt-0.6b-v3) |
+| **TinyASR STT** | LXC-JARVIS | nel container `orchestrator` | 5000 | ~110 MB | - | STT en/es/it/pt su CPU. Parakeet su GX10 spento, resta per il rollback |
 | **CosyVoice3** | GX10 DGX Spark | `cosyvoice3-tts.service` (systemd) | - | - | ~3.6 GB | TTS zero-shot voice cloning (Fun-CosyVoice3-0.5B, IT num2words) |
 | **Dark Jarvis (heavy LLM)** | GX10 DGX Spark | `dark-jarvis.service` (systemd) | - | - | ~30 GB | Qwopus3.6-27B-Abl-MTP-NVFP4 + MTP spec decode su `:30000` (`dark-jarvis`/`dark-opus`). Setup: [`gb10/dark-jarvis.md`](gb10/dark-jarvis.md) |
 | **Orchestrator** | LXC-JARVIS | `jarvis_core` (`network_mode: host`) | 1-2 | 2 GB | - | FastAPI, HA control, memory, security |
@@ -557,9 +557,8 @@ VOICE_SIMILARITY_THRESHOLD=0.75
 MEMORY_HOURLY_MINUTE=5
 MEMORY_DAILY_HOUR=3
 
-# STT/TTS (su GX10 via Tailscale)
-STT_URL=http://100.98.187.12:9000
-STT_ENGINE=parakeet
+# STT (TinyASR, nel container dell'orchestrator) e TTS (su GX10 via Tailscale)
+STT_ENGINE=tinyasr
 TTS_ENGINE=cosyvoice3
 COSYVOICE3_TTS_URL=http://100.98.187.12:9880
 COSYVOICE3_TTS_VOICE=sofia
@@ -602,7 +601,7 @@ Permette all'orchestrator di raggiungere HA remoti e il LXC-AI-Agent senza aprir
 | **Napoli (Wagmi)** | Host-level nel LXC-JARVIS | Gateway VPN per lo stack | `jarvis-wagmi` |
 | **LXC-AI-Agent** | Host-level nel LXC dedicato | Espone AI Agent sulla tailnet | `jarvis-ai-agent` |
 | **LXC-Wakeword** | Host-level nel LXC wakeword | Orchestrator → push config, trigger_listen | `jarvis-wakeword-<casa>` |
-| **GX10 DGX Spark** | Host-level (Ubuntu) | Parakeet STT, CosyVoice3, ACE-Step, ComfyUI | `gx10-dgx` |
+| **GX10 DGX Spark** | Host-level (Ubuntu) | CosyVoice3, ACE-Step, ComfyUI | `gx10-dgx` |
 | **Milano (Albani)** | Add-on HAOS o host-level | Espone HA sulla tailnet | `ha-albani` |
 
 ### Schema di rete
@@ -631,7 +630,7 @@ Permette all'orchestrator di raggiungere HA remoti e il LXC-AI-Agent senza aprir
 |   | gx10-dgx          |           | ha-albani         |        |
 |   | Tailscale (host)  |           | Home Assistant    |        |
 |   |                   |           | Zigbee/Z-Wave     |        |
-|   | Parakeet STT:9000 |           | Automazioni       |        |
+|   |                   |           | Automazioni       |        |
 |   | CosyVoice3  :9880  |           +-------------------+        |
 |   | ACE-Step   :8760  |                                        |
 |   | ComfyUI    :8188  |                                        |
@@ -646,7 +645,7 @@ Permette all'orchestrator di raggiungere HA remoti e il LXC-AI-Agent senza aprir
 |                                                                 |
 |   wagmi -> ai-agent: https://your-agent-host:18789 (TLS)      |
 |   wagmi -> albani: 100.x.x.x:8123 (HA API via Tailscale)     |
-|   wagmi -> gx10: 100.98.187.12:9000/9880 (STT/TTS Tailscale) |
+|   wagmi -> gx10: 100.98.187.12:9880 (TTS via Tailscale)      |
 |   wagmi -> wakeword: http://jarvis-wakeword-casa1:8200        |
 |   Zero porte aperte, NAT traversal automatico                  |
 +---------------------------------------------------------------+
@@ -677,8 +676,7 @@ Poiche l'orchestrator usa `network_mode: host`, vede l'interfaccia Tailscale dir
 
 | Porta Host | Servizio | Protocollo | Accesso |
 |------------|----------|------------|---------|
-| 5000 | Orchestrator + Admin UI | HTTP | LAN / Tailscale |
-| — | Parakeet STT (GX10 :9000) | HTTP | Via Tailscale |
+| 5000 | Orchestrator + Admin UI + STT (`/v1/audio/transcriptions`) | HTTP | LAN / Tailscale |
 | — | CosyVoice3 (GX10 :9880) | HTTP | Via Tailscale |
 | 11434 | Ollama API (LLM) | HTTP | Interno |
 | 11435 | fastembed API (embeddings) | HTTP | Interno / Tailscale |

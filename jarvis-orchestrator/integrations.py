@@ -9,6 +9,7 @@ from dataclasses import dataclass, replace
 from typing import Dict, List, Tuple, Optional, Any
 
 import config
+import tiny_stt
 import voice_corpus
 from database import log_event, get_default_location_id
 
@@ -549,6 +550,8 @@ async def denoise_audio(audio_bytes: bytes) -> bytes:
     nettamente superiore), servito centralmente sul GB10 e riusato anche da
     Hermes Agent — vedi /opt/jarvis/jarvis/jarvis-orchestrator/config.py:AUDIOFRONT_ENHANCE_URL.
     """
+    if not config.AUDIOFRONT_ENHANCE_URL:
+        return audio_bytes
     try:
         import io
         import wave
@@ -686,10 +689,10 @@ async def transcribe_audio(audio_bytes: bytes) -> SttResult:
     """
     Trascrive l'audio e dice anche PERCHE' non c'e' testo, quando non c'e'.
 
-    Backend: STT locale (Parakeet/audiofront sul GX10), oppure Groq se
-    AI_BACKEND="api". Con la STT locale un guasto di trasporto viene ritentato
-    una volta; se c'e' GROQ_API_KEY, Groq e' l'ultimo ripiego — e' un dominio di
-    guasto diverso (cloud contro GX10), quindi serve proprio quando il GX10 e' giu'.
+    Backend: STT locale (TinyASR in questo processo, o un servizio HTTP: vedi
+    STT_ENGINE), oppure Groq se AI_BACKEND="api". Con la STT via HTTP un guasto di
+    trasporto viene ritentato una volta; se c'e' GROQ_API_KEY, Groq e' l'ultimo
+    ripiego, su un dominio di guasto diverso.
     """
     if audio_bytes[:4] != b'RIFF':
         audio_bytes = _wrap_pcm_as_wav(audio_bytes)
@@ -738,8 +741,22 @@ async def _stt_local_with_retry(wav: bytes) -> SttResult:
     return res
 
 
+async def _stt_tinyasr(wav: bytes) -> SttResult:
+    """TinyASR, sulla CPU di questo container."""
+    try:
+        r = await asyncio.wait_for(tiny_stt.trascrivi(wav, config.STT_LANGUAGE),
+                                   timeout=config.TIMEOUTS["stt"])
+    except asyncio.TimeoutError:
+        return SttResult(STT_UNAVAILABLE, detail=f"nessuna risposta in {config.TIMEOUTS['stt']}s")
+    except (RuntimeError, ValueError) as e:
+        return SttResult(STT_UNAVAILABLE, detail=str(e))
+    return SttResult(STT_OK, text=r["text"]) if r["text"] else SttResult(STT_NO_SPEECH)
+
+
 async def _stt_local(wav: bytes) -> SttResult:
-    """Un tentativo sulla STT locale (Parakeet su GX10, o Whisper legacy)."""
+    """Un tentativo sulla STT locale (TinyASR qui, o Parakeet/Whisper via HTTP)."""
+    if config.STT_ENGINE == "tinyasr":
+        return await _stt_tinyasr(wav)
     data = aiohttp.FormData()
     data.add_field('file', wav, filename='audio.wav', content_type='audio/wav')
     # Parakeet: auto-detection multilingue, non serve model/language/prompt
