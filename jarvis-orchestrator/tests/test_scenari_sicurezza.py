@@ -79,7 +79,7 @@ class Scenari(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.05)  # lo script parte in un task
 
     async def test_rientro_by_voice_asks_and_runs_only_after_yes(self):
-        await self._say("rientro a casa")
+        await self._say("avvia rientro a casa")
         self.assertEqual(self.calls, [])
         self.assertIn("confermi di attivare lo scenario rientro a casa", self.said[-1][0].lower())
         self.assertTrue(self.said[-1][1], "il device deve riascoltare")
@@ -87,18 +87,18 @@ class Scenari(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.calls, [RIENTRO])
 
     async def test_rientro_no_cancels(self):
-        await self._say("rientro")
+        await self._say("avvia rientro")
         await self._say("no")
         self.assertEqual(self.calls, [])
         self.assertIn("annullato", self.said[-1][0].lower())
 
     async def test_esco_still_runs_without_questions(self):
-        await self._say("esco")
+        await self._say("avvia esco")
         self.assertEqual(self.calls, [("wagmi", "script", "turn_on", "script.esco")])
         self.assertEqual(main._l3_confirm_pending, {})
 
     async def test_rientro_from_telegram_goes_to_the_approval_bot(self):
-        await self._say("rientro a casa", source="Telegram")
+        await self._say("avvia rientro a casa", source="Telegram")
         self.assertEqual(self.calls, [])
         self.assertEqual(len(self.approvals), 1)
         (payload,) = self.saved_actions.values()
@@ -108,7 +108,7 @@ class Scenari(unittest.IsolatedAsyncioTestCase):
 
     async def test_rientro_from_voice_live_needs_confirmation(self):
         async def run(**kw):
-            req = main.VoiceCommandRequest(text="rientro a casa", speaker="Marco",
+            req = main.VoiceCommandRequest(text="avvia rientro a casa", speaker="Marco",
                                            location_id="wagmi", timeout_s=5, **kw)
             out = await main.tool_voice_command(req, None)
             await asyncio.sleep(0.05)

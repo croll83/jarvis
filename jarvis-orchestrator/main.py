@@ -1256,6 +1256,10 @@ class LiveSession:
     # Da dove l'utente ha avviato la live sul peer (DIAGNOSI-066, sez. 7): "hey_meta" |
     # "webapp" | "tap", solo diagnostico. Non cambia origin (che decide accept tardivo e mute).
     via: Optional[str] = None
+    # Giro a turni (giro.py): la frase gia' detta e com'e' andata, per l'apertura di Gemini, e
+    # quale audio il peer deve ridare all'hub ("all" | "none")
+    richiesta: Optional[dict] = None
+    replay: Optional[str] = None
 
 
 _live_sessions: Dict[str, LiveSession] = {}
@@ -1469,6 +1473,8 @@ def _hub_live_session_payload(session: LiveSession) -> dict:
     }
     if session.req_id:
         payload["req_id"] = session.req_id
+    if session.replay:
+        payload["replay"] = session.replay
     return payload
 
 
@@ -1489,6 +1495,10 @@ def _hub_offer_extra(session: LiveSession) -> dict:
     }
     if session.via:
         extra["via"] = session.via
+    if session.richiesta:
+        # La frase la sa gia' l'orchestrator: l'hub ne riceve il testo, non l'audio
+        extra["request"] = session.richiesta
+        extra["quick"] = config.VOICE_LIVE_QUICK_SESSION
     return extra
 
 
@@ -1503,6 +1513,8 @@ async def start_live_session(
     command: bool = False,
     requested_at: Optional[float] = None,
     via: Optional[str] = None,
+    richiesta: Optional[dict] = None,
+    replay: Optional[str] = None,
 ) -> LiveSession:
     """Registra una sessione live e dice al device di aprire la connessione all'hub.
 
@@ -1522,6 +1534,8 @@ async def start_live_session(
         command=bool(command),
         requested_at=requested_at,
         via=via,
+        richiesta=richiesta,
+        replay=replay,
     )
     _prev = _live_sessions.get(device_id)
     _live_sessions[device_id] = session
@@ -1705,9 +1719,37 @@ def live_on_wake_enabled(device_id: str) -> bool:
     L'orchestrator ricontrolla comunque tutto a ogni live_start."""
     if not config.VOICE_LIVE_ON_WAKE:
         return False
-    if not get_device_speaker_config(device_id):
+    cfg = get_device_speaker_config(device_id)
+    if not cfg:
+        return False
+    import giro
+    if cfg.get("device_type") in giro.TIPI_PERSONALI and giro.attivo(device_id):
+        # Telefono e orologio parlano all'orchestrator senza wakeword-server: col giro acceso
+        # fanno il turno classico, e se non e' un comando la sessione si apre da li'
         return False
     return _hub_available(device_id)
+
+
+def turno_riservato(device_id: str) -> bool:
+    """Il prossimo turno del device e' gia' di qualcuno: enrollment dalla dashboard, risposta a
+    Hermes, conferma L3 del percorso senza giro."""
+    return bool(_active_enrollments() or device_id in _ai_agent_followup_triggered
+                or device_id in _l3_confirm_pending)
+
+
+def contesto_device(device_id: str) -> dict:
+    """Contesto di un turno senza una frase (nessuno da riconoscere): solo l'utente fisso di
+    telefono e orologio e' noto."""
+    cfg = get_device_speaker_config(device_id) or {}
+    location = _voice_device_location(cfg) if cfg else get_default_location_id()
+    ctx = {"source": cfg.get("device_type", "AtomS3R"), "device_id": device_id, "mic_id": device_id,
+           "room": _voice_device_room(cfg, location), "location": location, "device_config": cfg,
+           "speaker_id": None, "speaker_name": "Sconosciuto", "is_admin": False, "speaker_identified": False}
+    user = get_user_by_id(cfg["forced_user_id"]) if cfg.get("forced_user_id") else None
+    if user:
+        ctx.update(speaker_id=user.id, speaker_name=user.name, is_admin=user.is_admin,
+                   speaker_identified=True, identification_method="forced_device")
+    return ctx
 
 
 def _hub_session_count() -> int:
@@ -1807,6 +1849,12 @@ async def handle_live_start(device_id: str, msg: dict) -> None:
     if not config.VOICE_LIVE_ON_WAKE or not cfg:
         await decline("disabled")
         return
+    import giro
+    caps = {str(c) for c in msg["caps"]} if isinstance(msg.get("caps"), list) else set()
+    col_giro = giro.attivo(device_id, caps)
+    if col_giro and giro.CAP_FRASE not in caps and cfg.get("device_type") in giro.TIPI_PERSONALI:
+        await decline("disabled")  # flag vecchio in cache: fa il turno classico, dove c'e' il giro
+        return
     if not _hub_eligible(device_id):
         await decline("hub_off")
         return
@@ -1834,7 +1882,13 @@ async def handle_live_start(device_id: str, msg: dict) -> None:
 
     req = LiveRequest(device_id=device_id, req_id=req_id, trigger=trigger, started_at=t0)
     _live_requests[device_id] = req
+    g = None
     try:
+        if col_giro and giro.CAP_FRASE in caps:
+            # L'ascolto parte subito, il voice ID sul pre-roll gli gira accanto
+            g = await giro.apri_davanti(device_id, req_id, trigger, caps, live_wake.decode_pcm(msg.get("preroll")))
+            if g is None:
+                return
         room = _voice_device_room(cfg, location)
         speaker_id, speaker_name, strong = None, "Sconosciuto", False
         forced = cfg.get("forced_user_id")
@@ -1869,6 +1923,19 @@ async def handle_live_start(device_id: str, msg: dict) -> None:
         if _live_requests.get(device_id) is not req or req.cancelled:
             logger.info(f"🎙️ live_start {device_id} (req={req_id}) annullato dal peer durante il voice ID")
             return
+        passaggio = None
+        if g is not None:
+            passaggio = await giro.verdetto(g, (config.GIRO_FRASE_MAX_MS + 6000) / 1000)
+            if _live_requests.get(device_id) is not req or req.cancelled:
+                return
+            if passaggio == giro.RIPOSO:
+                await decline("voice_gate")
+                return
+            if not isinstance(passaggio, giro.Passaggio):
+                return  # comando per la casa: il giro lo porta avanti da se'
+            if passaggio.speaker and not forced:
+                # La voce sulla frase vale piu' di quella sul pre-roll
+                speaker_id, speaker_name = passaggio.speaker["speaker_id"], passaggio.speaker["speaker_name"]
         _live_requests.pop(device_id, None)
         if device_id in _live_sessions:
             await decline("busy")
@@ -1884,7 +1951,9 @@ async def handle_live_start(device_id: str, msg: dict) -> None:
         session = await start_live_session(
             device_id=device_id, speaker_id=speaker_id, speaker_name=speaker_name,
             location_id=location, room=room, origin=trigger, req_id=req_id,
-            command=bool(msg.get("command")), requested_at=t0, via=via)
+            command=bool(msg.get("command")), requested_at=t0, via=via,
+            richiesta=passaggio.richiesta if passaggio else None,
+            replay=passaggio.replay if passaggio else None)
         if _live_sessions.get(device_id) is session:
             logger.info(f"🎙️ live_start {device_id} ({trigger}{via_log}, req={req_id}) -> live_session_start "
                         f"call_id={session.hub_call_id} speaker={speaker_name} "
@@ -1896,14 +1965,24 @@ async def handle_live_start(device_id: str, msg: dict) -> None:
     finally:
         if _live_requests.get(device_id) is req:
             _live_requests.pop(device_id, None)
+        if g is not None and g.davanti:
+            g.annulla("live_start chiuso")
 
 
-async def handle_live_cancel(device_id: str, req_id: Optional[str]) -> None:
+async def handle_live_cancel(device_id: str, req_id: Optional[str]) -> bool:
     """live_cancel dal peer (timeout di 2,5 s, tap, doppio tap, pressione lunga): scarta la
-    richiesta in volo o toglie in silenzio la sessione nata da quel req_id."""
+    richiesta in volo o toglie in silenzio la sessione nata da quel req_id. True se c'era un
+    giro a turni su quella richiesta (l'ascolto va chiuso)."""
     req_id = str(req_id or "").strip()
     if not req_id:
-        return
+        return False
+    import giro
+    nel_giro = giro.annulla(device_id, "live_cancel", req_id)
+    await _scarta_live(device_id, req_id, nel_giro)
+    return nel_giro
+
+
+async def _scarta_live(device_id: str, req_id: str, nel_giro: bool) -> None:
     req = _live_requests.get(device_id)
     if req is not None and req.req_id == req_id:
         req.cancelled = True
@@ -1913,6 +1992,8 @@ async def handle_live_cancel(device_id: str, req_id: Optional[str]) -> None:
     session = _live_sessions.get(device_id)
     if session is not None and session.req_id == req_id:
         _drop_hub_session_silently(device_id, session, "live_cancel")
+        return
+    if nel_giro:
         return
     _early_cancels[device_id] = (req_id[:64], time.monotonic())
     logger.info(f"🎙️ live_cancel {device_id} (req={req_id}) senza richiesta ne' sessione: ignorato")
@@ -3836,12 +3917,23 @@ async def _process_ws_audio(device_id: str, audio_bytes: bytes):
     _process_ws_audio_turn; qui c'e' solo la garanzia che il turno si chiuda,
     qualunque ramo si prenda e anche se solleva un'eccezione.
     """
+    import giro
+    from ws_audio_handler import sessione_audio
+    g = giro.su_frase(device_id, sessione_audio(device_id))
+    if g is not None:
+        giro.lancia(g, _elabora_turno(device_id, audio_bytes, g))
+        return
+    await _elabora_turno(device_id, audio_bytes)
+
+
+async def _elabora_turno(device_id: str, audio_bytes: bytes, giro_in_corso=None) -> None:
     import voice_corpus
     corpus = voice_corpus.start_turn(device_id, audio_bytes)
     try:
-        await _process_ws_audio_turn(device_id, audio_bytes)
+        await _process_ws_audio_turn(device_id, audio_bytes, giro_in_corso)
     finally:
-        await _ensure_voice_turn_closed(device_id)
+        if giro_in_corso is None or not giro_in_corso.annullato:
+            await _ensure_voice_turn_closed(device_id)
         # Dopo la chiusura del turno: la risposta e' gia' partita
         await voice_corpus.finish_turn(corpus)
 
@@ -3875,7 +3967,7 @@ def _voice_device_location(device_config: dict) -> str:
     return fixed
 
 
-async def _process_ws_audio_turn(device_id: str, audio_bytes: bytes):
+async def _process_ws_audio_turn(device_id: str, audio_bytes: bytes, giro_in_corso=None):
     """
     Un turno vocale arrivato dal WebSocket.
     Stessa pipeline di /voice_stream: device config → denoise → STT →
@@ -3900,6 +3992,10 @@ async def _process_ws_audio_turn(device_id: str, audio_bytes: bytes):
     # e va diretto a AI Agent. Speaker ID: se anonimo al turno 1, rifa
     # speaker ID; se già riconosciuto, usa identità bloccata.
     # SOLO se il mic è stato riattivato da trigger_device_listen (non bottone fisico).
+    if giro_in_corso is not None:
+        # Il giro parte solo da una wake o da un tap nuovi (turno_riservato): Hermes non aspetta piu'
+        _ai_agent_followup.pop(device_id, None)
+        _ai_agent_followup_triggered.discard(device_id)
     if device_id in _ai_agent_followup:
         followup = _ai_agent_followup[device_id]
         if device_id not in _ai_agent_followup_triggered:
@@ -4114,6 +4210,9 @@ async def _process_ws_audio_turn(device_id: str, audio_bytes: bytes):
         if not stt.ok:
             # Cancella speaker task se non serve
             speaker_task and speaker_task.cancel()
+            if giro_in_corso is not None:
+                await giro_in_corso.non_trascritta(stt, contesto_device(device_id))
+                return
             await _close_failed_voice_turn(stt, _voice_min_context(
                 device_id, _ws_device_type, room_value, location, device_config))
             return
@@ -4177,6 +4276,10 @@ async def _process_ws_audio_turn(device_id: str, audio_bytes: bytes):
         if speaker_ctx.get("speaker_id") and not _forced_uid:
             set_user_location(speaker_ctx["speaker_id"], location, "voice")
 
+        if giro_in_corso is not None:
+            await giro_in_corso.frase(text, context)
+            return
+
         # "Avvia una sessione live": riconosciuta dalle parole, prima del routing
         if _is_live_session_activation(text):
             logger.info(f"🎙️ Live session activation (keyword match) from {device_id}: '{text}'")
@@ -4202,6 +4305,8 @@ async def _process_ws_audio_turn(device_id: str, audio_bytes: bytes):
                 await _handle_ai_agent_voice(text, context, hint="")
 
     except Exception as e:
+        if giro_in_corso is not None:
+            raise  # lo chiude il giro
         logger.error(f"Error processing WS audio from {device_id}: {e}", exc_info=True)
         # Se una risposta e' gia' partita non se ne aggiunge una seconda; se
         # invece il turno e' ancora aperto l'utente deve sapere che e' fallito.
@@ -6134,6 +6239,28 @@ async def _scenario_sicurezza(scr: str, label: str, loc: str, text: str, context
     return True
 
 
+def _segna_esito(context: dict, esito: str, **altro) -> None:
+    """Giro a turni (giro.py): com'e' finito il comando, per decidere cosa dire. Senza `_capture`
+    non fa niente."""
+    cap = context.get("_capture")
+    if cap is not None:
+        cap["esito"] = esito
+        cap.update(altro)
+
+
+async def _giro_puo_agire(context: dict) -> bool:
+    """Da chiamare un istante prima di agire, dove il ramo non controlla gia' la `_capture`: il giro
+    a turni fa uscire il device dall'attesa del live, e se nel frattempo e' stato annullato non si
+    agisce. Fuori dal giro sempre True."""
+    cap = context.get("_capture")
+    if cap is None or not cap.get("giro"):
+        return True
+    if cap["closed"]:
+        return False
+    cap["executing"] = True
+    return await cap["giro"].via_libera()
+
+
 async def process_jarvis_logic(text: str, context: dict):
     """Main processing logic per tutti i comandi."""
     context["_user_text"] = text  # Per VirtualMic response tracking
@@ -6220,12 +6347,15 @@ async def process_jarvis_logic(text: str, context: dict):
             logger.info(f"Scenario {_scr} assente in '{_scen_loc}' — non eseguo niente")
             _msg = f"Lo scenario {_label} non c'è in {_casa}."
             save_chat_message("assistant", _msg, "JARVIS", None, "Jarvis")
+            _segna_esito(context, "detto")
             await deliver_final_response(_msg, context, sound_type="negative")
             return
         # Livelli e conferma come per un comando diretto: Rientro a casa di Wagmi preme
         # l'apriporta del Carrabile ed e' L3 (decisione di Marco del 14/12/2026). Prima questo
         # percorso eseguiva senza controllo su ogni canale, voice_live compreso.
         if await _scenario_sicurezza(_scr, _label, _scen_loc, text, context):
+            return
+        if not await _giro_puo_agire(context):
             return
         _resp = {"buonanotte": "Buonanotte! Avvio lo scenario.",
                  "buongiorno": "Buongiorno! Avvio lo scenario."}.get(_scen, f"Avvio lo scenario {_label}.")
@@ -6240,12 +6370,14 @@ async def process_jarvis_logic(text: str, context: dict):
 
         asyncio.create_task(_run_scenario())
         save_chat_message("assistant", _resp, "JARVIS", None, "Jarvis")
+        _segna_esito(context, "riuscito", annuncio=_resp)
         await deliver_final_response(_resp, context, sound_type="positive")
         return
 
     # 0c. CHECK CRITICAL SERVICES
     if not service_status.is_critical_online():
         logger.error("Router model offline - cannot process request")
+        _segna_esito(context, "non_domotica")
         await deliver_final_response(
             "Mi dispiace, il mio cervello è temporaneamente offline. Riprova tra qualche minuto.",
             context,
@@ -6280,6 +6412,7 @@ async def process_jarvis_logic(text: str, context: dict):
             _quick = f"Sei nella location {_loc}, ma non so in quale stanza."
     if _quick:
         logger.info(f"Quick contextual answer: '{_text_lower}'")
+        _segna_esito(context, "non_domotica")
         save_chat_message("assistant", _quick, "JARVIS", None, "Jarvis")
         await deliver_final_response(_quick, context, sound_type="neutral")
         return
@@ -6391,6 +6524,7 @@ async def process_jarvis_logic(text: str, context: dict):
     # branches would forward to the AI Agent, which the caller is already talking to.
     if context.get("_capture") is not None and not (intent == "HOME_CONTROL" and conf >= conf_high):
         context["_capture"]["not_handled"] = f"intent {intent} conf {conf:.2f}"
+        _segna_esito(context, "non_capito" if intent in ("HOME_CONTROL", "RETRY") else "non_domotica")
         # The hint the branches below would give Hermes, so the caller forwards with it
         context["_capture"]["agent_hint"] = _agent_hint_for_route(intent, conf, text, conf_low)
         return
@@ -6449,6 +6583,10 @@ async def process_jarvis_logic(text: str, context: dict):
                 _room_hint = str(ha_params["room"])
             elif context.get("room"):
                 _room_hint = str(context["room"])
+            if (context.get("_capture") or {}).get("giro"):
+                # Che musica mettere lo sceglie Gemini, che puo' chiedere e cercare
+                _segna_esito(context, "non_domotica", not_handled="musica")
+                return
             player, _room_label = _resolve_music_player(_mloc, _room_hint)
             if not player:
                 response = "Non ho un player musicale configurato per questa casa."
@@ -6506,6 +6644,11 @@ async def process_jarvis_logic(text: str, context: dict):
                 k in _hint_l or _hint_l in k
                 for k in _MUSIC_PLAYERS.get(_mloc, {}) if k)
             if not _tvish and _known:
+                if _t_action == "now_playing" and (context.get("_capture") or {}).get("giro"):
+                    _segna_esito(context, "non_domotica", not_handled="domanda")
+                    return
+                if not await _giro_puo_agire(context):
+                    return
                 player, _room_label = _resolve_music_player(_mloc, _room_hint)
                 if not player:
                     response = "Non ho un player musicale configurato per questa casa."
@@ -6565,6 +6708,7 @@ async def process_jarvis_logic(text: str, context: dict):
                         response = "Non ci sono riuscito."
                 # niente smart_cache: azioni, non risposte replayabili
                 save_chat_message("assistant", response, "JARVIS", None, "Jarvis")
+                _segna_esito(context, "detto" if response.startswith(("Non ", "A che")) else "riuscito")
                 await deliver_final_response(
                     response, context,
                     sound_type="negative" if response.startswith(("Non ", "A che")) else "positive")
@@ -6597,6 +6741,9 @@ async def process_jarvis_logic(text: str, context: dict):
         _text_lower = text.lower()
         _is_query = any(p in _text_lower for p in _query_patterns)
         if action not in _valid_ha_actions or _is_query:
+            if (context.get("_capture") or {}).get("giro"):
+                _segna_esito(context, "non_domotica" if _is_query else "non_capito", not_handled="domanda")
+                return
             logger.info(f"HOME_CONTROL redirected to entity_discover: action='{action}' is_query={_is_query}")
             _disc_params = {"domain": domain_raw} if domain_raw else {}
             if entity_raw and entity_raw != "unknown":
@@ -6727,6 +6874,7 @@ async def process_jarvis_logic(text: str, context: dict):
             else:
                 # Nessuna location configurata/disponibile
                 response = "Non ho case Home Assistant configurate. Vai nella dashboard per aggiungere una location."
+                _segna_esito(context, "detto")
                 save_chat_message("assistant", response, "JARVIS", None, "Jarvis")
                 await deliver_final_response(response, context, sound_type="negative")
                 return
@@ -6734,6 +6882,7 @@ async def process_jarvis_logic(text: str, context: dict):
         # Check se Home Assistant per questa location è disponibile
         if not service_status.can_do_home_control(target_location):
             response = service_status.get_offline_message("HOME_CONTROL", target_location)
+            _segna_esito(context, "detto")
             save_chat_message("assistant", response, "JARVIS", None, "Jarvis")
             await deliver_final_response(response, context, sound_type="negative")
             return
@@ -6761,6 +6910,7 @@ async def process_jarvis_logic(text: str, context: dict):
             if target["mode"] == "single" and target.get("entity_ids") \
                     and await _tv_spenta(target_location, target["entity_ids"][0], target.get("room")):
                 response = f"{target['description'][0].upper()}{target['description'][1:]} è spenta: prima accendila."
+                _segna_esito(context, "detto")
                 save_chat_message("assistant", response, "JARVIS", None, "Jarvis")
                 await deliver_final_response(response, context, sound_type="negative")
                 return
@@ -6780,10 +6930,13 @@ async def process_jarvis_logic(text: str, context: dict):
                     names_list += f" e altri {more}"
                 response = f"Non sono sicuro a quale ti riferisci. Ho trovato: {names_list}. Quale intendi?"
             logger.info(f"HOME_CONTROL clarification: {len(target['entity_ids'])} candidates → asking user")
+            _segna_esito(context, "non_capito", chiarimento=True)
             save_chat_message("assistant", response, "JARVIS", None, "Jarvis")
             await deliver_final_response(response, context)
-            # Multi-turn: override post-TTS handler with multi-turn=True for clarification
-            if source in config.VOICE_SOURCES:
+            # Multi-turn: override post-TTS handler with multi-turn=True for clarification.
+            # Non con la voce del device: li' il microfono l'ha gia' riaperto deliver_final_response
+            if source in config.VOICE_SOURCES and context.get("_capture") is None \
+                    and not (context.get("device_config") or {}).get("use_internal_speaker"):
                 cl_device_id = context.get("device_id")
                 cl_device_cfg = context.get("device_config")
                 if cl_device_id and cl_device_cfg:
@@ -6818,8 +6971,25 @@ async def process_jarvis_logic(text: str, context: dict):
         # Nessuna entità risolta → risposta onesta (mai chiamare HA con id sintetici)
         if not target.get("entity_ids"):
             response = f"Non ho trovato nessun dispositivo chiamato {target.get('description') or entity}."
+            _segna_esito(context, "non_capito")
             save_chat_message("assistant", response, "JARVIS", None, "Jarvis")
             await deliver_final_response(response, context, sound_type="negative")
+            return
+
+        # Uno scenario vuole l'ordine di avviarlo ("avvia ..."): il nome da solo, o una frase che il
+        # modello ha scambiato per uno scenario ("chiudi la sessione" → Esco), e' conversazione
+        import router_model as _rm_sc
+        if router_data.get("_via") != "coreferenza" and _rm_sc.scenario_senza_ordine(text, target["entity_ids"]):
+            logger.info(f"Scenario {target['entity_ids']} senza 'avvia' in {text[:60]!r}: non parte")
+            if context.get("_capture") is not None:
+                _segna_esito(context, "non_domotica", not_handled="scenario senza avvia", agent_hint="")
+            elif source in config.VOICE_SOURCES:
+                await _handle_ai_agent_voice(text, context, hint="")
+            else:
+                response, _ = await forward_to_ai_agent(text, context)
+                if response:
+                    save_chat_message("assistant", response, "JARVIS", None, "Jarvis")
+                    await deliver_final_response(response, context)
             return
 
         # Funzioni oltre on/off (funzioni_casa): azione e parametri definitivi dal testo e
@@ -6831,6 +7001,7 @@ async def process_jarvis_logic(text: str, context: dict):
             target = {**target, "entity_ids": _senza, "mode": "single" if len(_senza) == 1 else "bulk"}
             if not _senza:
                 response = "Non ho trovato niente da comandare."
+                _segna_esito(context, "non_capito")
                 save_chat_message("assistant", response, "JARVIS", None, "Jarvis")
                 await deliver_final_response(response, context, sound_type="negative")
                 return
@@ -6871,6 +7042,14 @@ async def process_jarvis_logic(text: str, context: dict):
         # yes is bound to what was described (A2): a re-route that reaches another L3 entity, or a
         # different action, asks again. No execution, no Telegram.
         _cap = context.get("_capture")
+        if _cap is not None and _cap.get("giro"):
+            _freno = _cap["giro"].controlla(
+                text, action, target, room_hint, l3_ids=_l3_ids, coreferenza=router_data.get("_via") == "coreferenza",
+                regola=bool(payload.get("_antifurto") or payload.get("_dominio") or payload.get("_tasti")))
+            if _freno:
+                _segna_esito(context, "non_capito")
+                await deliver_final_response(_freno, context)
+                return
         _ckey_l3 = _l3_confirm_key(context)
         if (_cap is None and not _ckey_l3 and source in config.VOICE_SOURCES and allowed
                 and domain_level >= SecurityLevel.L3_PROTECTED):
@@ -6932,6 +7111,7 @@ async def process_jarvis_logic(text: str, context: dict):
                 log_event("APPROVAL", f"L3 azione {action_id} proposta: {sec_reason}", speaker_id, speaker_name)
                 # Chi ha chiesto lo deve sapere (dal 14/12 ci passano anche porte e antifurto
                 # chiesti dal bot diretto): prima il turno finiva senza risposta.
+                _segna_esito(context, "detto")
                 response = ("Per sicurezza va approvato: ti ho mandato la richiesta sul bot." if _sent
                             else "Per sicurezza va approvato, ma non riesco a mandare la richiesta.")
                 save_chat_message("assistant", response, "JARVIS", None, "Jarvis")
@@ -6939,6 +7119,7 @@ async def process_jarvis_logic(text: str, context: dict):
                                              sound_type="neutral" if _sent else "negative")
             else:
                 # L4 blocked or other denial
+                _segna_esito(context, "detto")
                 response = f"Azione bloccata per sicurezza: {sec_domain}.{action} non è consentito da {source}."
                 log_event("SECURITY", f"BLOCKED: {sec_reason}", speaker_id, speaker_name)
                 save_chat_message("assistant", response, "JARVIS", None, "Jarvis")
@@ -6951,6 +7132,10 @@ async def process_jarvis_logic(text: str, context: dict):
                     logger.info("voice_command: timed out before execution, nothing executed")
                     return
                 _cap["executing"] = True
+                if not await _giro_puo_agire(context):
+                    return
+                _cap["azione"] = {"action": action, "entity_ids": list(target["entity_ids"]),
+                                  "description": target.get("description") or entity}
             hass_start = time.time()
 
             # ── COVER "PREFERITO" (Cherubini): premi il button per-tapparella ──
@@ -6971,6 +7156,7 @@ async def process_jarvis_logic(text: str, context: dict):
                     target_location, "button", "press", {"entity_id": _preset_btns}
                 )
                 logger.info(f"Cover favourite: pressed {len(_preset_btns)} preset buttons ok={_ok}")
+                _segna_esito(context, "riuscito" if _ok else "incerto")
                 _n = len(_preset_btns)
                 response = (
                     f"Ho messo {'la tapparella' if _n == 1 else f'le {_n} tapparelle'} alla posizione preferita."
@@ -7288,6 +7474,21 @@ async def process_jarvis_logic(text: str, context: dict):
                     _executed, _reason = True, None
                 _cap["outcome"] = {"executed": _executed, "reason": _reason,
                                    "offline_entity_ids": list(offline_ids)}
+                if _executed:
+                    _segna_esito(context, "detto" if _reason else "riuscito")
+                elif _executed is None:
+                    _segna_esito(context, "incerto")
+                elif err == "unavailable":
+                    _segna_esito(context, "fallito")
+                elif "non supporta" in str(err) or "non supportato" in str(err):
+                    _segna_esito(context, "detto")
+                else:
+                    # Errore dopo aver chiamato HA: rifarlo e' innocuo solo dove due volte e' come
+                    # una (accendi, chiudi), mai su porte, cancelli e comandi relativi
+                    _ripetibile = not _l3_ids and domain_level < SecurityLevel.L3_PROTECTED and action in (
+                        "turn_on", "turn_off", "open_cover", "close_cover", "open", "close", "set_cover_position",
+                        "set_temperature", "set_hvac_mode", "volume_set", "set_percentage")
+                    _segna_esito(context, "fallito" if _ripetibile else "incerto")
 
             if success:
                 action_verb = {
@@ -7359,7 +7560,7 @@ async def process_jarvis_logic(text: str, context: dict):
             quick_feedback_enabled = get_global_preference("ha_quick_feedback", "True") == "True"
             device_cfg = context.get("device_config")
             use_internal_speaker = device_cfg.get("use_internal_speaker", False) if device_cfg else False
-            if source in config.VOICE_SOURCES and quick_feedback_enabled:
+            if source in config.VOICE_SOURCES and quick_feedback_enabled and _cap is None:
                 # VirtualMic: manda testo alla dashboard (no TTS)
                 if source == "VirtualMic":
                     vmic_req_id = context.get("vmic_request_id")
@@ -7634,7 +7835,10 @@ async def deliver_final_response(text: str, context: dict, sound_type: str = Non
     # answer (scenario watcher, background music task) after the endpoint returned is dropped:
     # it must never come out of a house speaker or Telegram behind the caller's back.
     _cap = context.get("_capture")
-    if _cap is not None:
+    if _cap is not None and _cap["closed"] and _cap.get("giro") and not _cap["giro"].annullato:
+        # Giro a turni gia' chiuso: l'avviso tardivo (scenario fallito) si dice, come un annuncio
+        context = {**context, "_capture": None, "_expect_reply": False}
+    elif _cap is not None:
         if _cap["closed"]:
             logger.info(f"voice_command: late answer dropped: {str(text)[:80]!r}")
         elif text:
@@ -7715,8 +7919,14 @@ async def deliver_final_response(text: str, context: dict, sound_type: str = Non
                 if success:
                     logger.info(f"Audio delivered to internal speaker: {dev_id} ({duration:.1f}s)")
                     await asyncio.sleep(0.15)  # flush DMA buffer
-                    # Multi-turn: se la risposta finisce con ?, riapri ascolto
-                    if _needs_followup(text) and source in config.VOICE_SOURCES and source != "VirtualMic":
+                    if context.get("_turno_aperto"):
+                        return  # giro a turni: il turno continua (sta riprovando il comando)
+                    # Multi-turn: riapre l'ascolto se lo dice il chiamante, altrimenti se la
+                    # risposta finisce con ?
+                    _riapri = context.get("_expect_reply")
+                    if _riapri is None:
+                        _riapri = _needs_followup(text)
+                    if _riapri and source in config.VOICE_SOURCES and source != "VirtualMic":
                         await trigger_device_listen(dev_id, silent=True)
                         logger.info(f"🔄 Multi-turn (internal speaker fallback): triggered listen on {dev_id}")
                     else:
@@ -7779,6 +7989,8 @@ async def deliver_final_response(text: str, context: dict, sound_type: str = Non
     if target_player and not target_player.startswith("telegram:") and not use_local_speaker:
         device_id = context.get("device_id", "unknown")
         await set_speaking_state(room, True, device_id)
+        if context.get("_turno_aperto"):
+            return
 
         # Schedule post-TTS handler (estimate-based, future-proofed for polling).
         # Multi-turn solo se la risposta aspetta un si' (conferma L3): il device riascolta.

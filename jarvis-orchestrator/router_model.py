@@ -709,11 +709,11 @@ _SCENARIO_AVVIO = re.compile(r"^(avvi|avia|attiv|lanci|esegu|segu|fai|far|part|i
 def scenario_richiesto(testo: str) -> Optional[str]:
     """La chiave di SCENARI se il testo chiede di avviare uno scenario, altrimenti None.
 
-    Stretta di proposito: la frase deve FINIRE con il nome dello scenario, e
-    davanti puo' esserci solo un verbo di avvio piu' parole di cornice ("avvia
-    lo scenario esco", "jarvis buonanotte", "esco"). "Domani esco" o
-    "buongiorno, che tempo fa?" non sono richieste di scenario e restano al
-    router. Il nome di Jarvis si toglie anche storpiato (darvis, cervis): lo
+    Stretta di proposito: serve un verbo di avvio, la frase deve FINIRE con il
+    nome dello scenario, e in mezzo possono esserci solo parole di cornice
+    ("avvia lo scenario esco", "avvia buonanotte"). Il nome da solo non basta
+    (Marco, 30/12/2026): "ciao Jarvis, buongiorno" e' un saluto e avviava lo
+    scenario. "Domani esco" resta al router. Il nome di Jarvis si toglie anche storpiato (darvis, cervis): lo
     STT lo rovina spesso, e tutte le varianti finiscono in "rvis".
     """
     if not testo:
@@ -727,9 +727,25 @@ def scenario_richiesto(testo: str) -> Optional[str]:
                 continue
             davanti = [w for w in frase[: len(frase) - len(modo)].split()
                        if w not in _SCENARIO_CORNICE]
-            if len(davanti) <= 2 and all(_SCENARIO_AVVIO.match(w) for w in davanti):
+            if 1 <= len(davanti) <= 2 and all(_SCENARIO_AVVIO.match(w) for w in davanti):
                 return chiave
     return None
+
+
+_SCENARIO_ORDINE = re.compile(
+    r"\b(avvi\w*|avia\w*|attiv\w*|lanci\w*|esegu\w*|segui|metti|inizia|start|(?:fai|fa) partire)\b")
+
+
+def scenario_senza_ordine(testo: str, entity_ids) -> bool:
+    """True se il bersaglio scelto dal router sono solo scenari e la frase non ordina di avviarli:
+    "esco" (o "chiudi la sessione") diventava uno scenario anche passando da Qwen. Gli script che
+    muovono qualcosa (lamelle, telecamere) hanno il loro verbo e non contano."""
+    noti = {eid for eid, _nome, _modi in SCENARI.values()}
+    ids = list(entity_ids or [])
+    if not ids or not all(e in noti or e.startswith("scene.") or "fuori_casa" in e or "in_casa" in e
+                          for e in ids if e) or not all(e.split(".")[0] in ("script", "scene") for e in ids):
+        return False
+    return not _SCENARIO_ORDINE.search((testo or "").lower())
 
 
 # ── Il bersaglio scelto ha appoggio nel testo? ─────────────────────────────
