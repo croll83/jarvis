@@ -905,7 +905,23 @@ async def apri_davanti(device_id: str, req_id: str, trigger: str, caps, preroll:
                           "max_ms": config.GIRO_FRASE_MAX_MS + 1000}):
         g.annulla("peer non raggiungibile")
         return None
+    _in_background(_sorveglia(g))
     return g
+
+
+async def _sorveglia(g: Giro) -> None:
+    """La rete del peer si ferma: Gemini si apre lo stesso, con l'audio che il peer ha da parte."""
+    from ws_audio_handler import chiudi_ascolto, sessione_audio
+    s = sessione_audio(g.device_id)
+    while s is not None and not s._closed and g.davanti and not g.finito and not g.occupato:
+        motivo = s.rete_ferma(config.GIRO_MARGINE_RETE_MS, config.GIRO_AUDIO_FERMO_MS, config.GIRO_RETE_LENTA_MS)
+        if motivo:
+            logger.info(f"giro {g.device_id}: {motivo} con {s._ascolto_ms:.0f} ms di audio ricevuti")
+            g.voce_dopo_ms = s.voce_dopo_ms
+            chiudi_ascolto(g.device_id)
+            await su_ascolto_vuoto(g.device_id, motivo)
+            return
+        await asyncio.sleep(0.1)
 
 
 async def verdetto(g: Giro, attesa_s: float) -> Any:

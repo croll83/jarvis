@@ -170,6 +170,14 @@ GIRO_ATTESA_VOCE_MS = int(os.getenv("GIRO_ATTESA_VOCE_MS", "1000"))
 # Occhiali: "Ti ascolto" compare sulla lente circa 1 s dopo che il microfono e' aperto, e chi lo
 # aspetta comincia dopo (prova di Marco, 30/12/2026: con 1 s la frase finiva a Gemini)
 GIRO_ATTESA_VOCE_LENTE_MS = int(os.getenv("GIRO_ATTESA_VOCE_LENTE_MS", "2500"))
+# I tempi dell'ascolto contano l'audio ricevuto: se la rete si ferma si fermano anche loro (occhiali,
+# 30/12/2026: 9 s senza audio, live partita dopo 12). Con l'orologio vero: MARGINE_RETE = quanto in
+# piu' si aspetta la prima voce se l'audio non arriva; AUDIO_FERMO = frase rimasta a meta';
+# RETE_LENTA = quanto in piu' si concede a un audio che arriva piano. Poi Gemini, che riceve
+# l'audio dal peer. Con la frase massima restano sotto i 13 s del verdetto (handle_live_start)
+GIRO_MARGINE_RETE_MS = int(os.getenv("GIRO_MARGINE_RETE_MS", "500"))
+GIRO_AUDIO_FERMO_MS = int(os.getenv("GIRO_AUDIO_FERMO_MS", "2000"))
+GIRO_RETE_LENTA_MS = int(os.getenv("GIRO_RETE_LENTA_MS", "3000"))
 # Dalla wake: oltre e' la TV o un discorso, va a Gemini con l'audio. Il firmware aspetta 15 s
 # in tutto (ascolto, decisione e apertura dell'hub)
 GIRO_FRASE_MAX_MS = int(os.getenv("GIRO_FRASE_MAX_MS", "7000"))
