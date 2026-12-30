@@ -3051,6 +3051,15 @@ def discover_entities_for_voice(
     c.execute(query, params)
     rows = c.fetchall()
     conn.close()
+    # Il nome intero vince sul pezzo di nome, la stanza su zona e piano: "le luci della cucina" non
+    # sono anche quelle di Bagno Cucina, e "Camera" a Napoli e' sia la stanza sia la zona col suo
+    # bagno. "Depandance" non e' una stanza: resta la zona. Il piano prima della zona: "Piano Notte"
+    # e' tutti e due, ma come zona contiene solo le scale.
+    for livello in ("room", "zone", "area"):
+        esatte = [r for r in rows if (r[livello] or "").strip().lower() == target_lower]
+        if esatte:
+            rows = esatte
+            break
     if rows:
         return [{"entity_id": r["entity_id"], "entity_name": r["entity_name"],
                  "room": r["room"], "area": r["area"], "zone": r["zone"],

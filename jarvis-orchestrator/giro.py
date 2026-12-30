@@ -214,6 +214,36 @@ def frase_azione(azione: str, entity_ids: list, descrizione: str) -> str:
     return verbo.format(d=nome) if "{d}" in verbo else f"{verbo} {nome}"
 
 
+def gia_cosi(azione: str, stati: Dict[str, dict], descrizione: str) -> Optional[str]:
+    """Cosa dire se OGNI apparecchio era gia' come chiesto ("la luce Bagno Piscina era già spenta"),
+    altrimenti None. Il comando parte lo stesso: lo stato di Home Assistant puo' essere vecchio."""
+    domini = {e.split(".")[0] for e in stati}
+    if not stati or len(domini) != 1 or azione not in ("turn_on", "turn_off", "open_cover", "close_cover"):
+        return None
+    dominio = domini.pop()
+    if dominio not in ("light", "switch", "cover"):
+        return None
+    for s in stati.values():
+        stato, posizione = (s or {}).get("state"), ((s or {}).get("attributes") or {}).get("current_position")
+        if stato != {"turn_on": "on", "turn_off": "off", "open_cover": "open", "close_cover": "closed"}[azione] \
+                or (azione == "open_cover" and posizione is not None and posizione < 100):
+            return None
+    parola = {"turn_on": "acces", "turn_off": "spent", "open_cover": "apert", "close_cover": "chius"}[azione]
+    molti = re.match(r"^\d+ \w+ in (.+)$", str(descrizione or ""))
+    if len(stati) > 1:
+        dove = f" in {molti.group(1)}" if molti and molti.group(1).count(",") < 2 else ""
+        cosa = {"light": f"Le luci{dove} erano", "cover": f"Le tapparelle{dove} erano"}.get(dominio)
+        return f"{cosa} già {parola}e." if cosa else f"Erano già {parola}i."
+    nome = molti.group(1) if molti else str(descrizione or "")
+    if dominio == "light":
+        if nome.lower().startswith("luci "):
+            return f"Le {nome[0].lower()}{nome[1:]} erano già {parola}e."
+        return f"La luce {re.sub(r'(?i)^luce ', '', nome)} era già {parola}a."
+    if dominio == "cover":
+        return f"{_maiuscola(nome_parlato(list(stati), nome))} era già {parola}a."
+    return f"{nome} era già {parola}o."
+
+
 def _maiuscola(testo: str) -> str:
     return testo[:1].upper() + testo[1:]
 
@@ -544,12 +574,31 @@ class Giro:
             if (apre and not chiude and azione in _AZIONI_CHIUDE) or (chiude and not apre and azione in _AZIONI_APRE):
                 logger.warning(f"giro {self.device_id}: verso contrario, {azione} per {testo!r}: scartato")
                 return "Non ho capito se devo aprire o chiudere. Puoi ripetere?"
-        if not regola and not coreferenza and len(ids) == 1 and stanza in (None, "", "Unknown"):
-            import router_model as rm
-            if not rm.bersaglio_nel_testo(testo, str(target.get("description") or "")):
-                # Dal telefono non c'e' una stanza: "accendi la luce" prendeva la prima della casa
-                return "Quale luce, e in che stanza?" if _LUCE.search(t) else "Non ho capito dove. Puoi ripetere?"
+        if not regola and not coreferenza and ids and not (accessi and stanza not in (None, "", "Unknown")) \
+                and not self._detto(testo, target, stanza):
+            # "accendi la luce" senza una stanza prendeva la prima della casa, "la tapparella della
+            # vera" (veranda, sentita male) le lame della pergotenda
+            return "Quale luce, e in che stanza?" if _LUCE.search(t) else "Non ho capito dove. Puoi ripetere?"
         return None
+
+    def _detto(self, testo: str, target: dict, stanza: Optional[str]) -> bool:
+        """Il bersaglio e' nominato nella frase (per nome, stanza, zona o piano), e' tutta la casa,
+        o sta nella stanza del microfono."""
+        import router_model as rm
+        from database import get_entity_by_id
+        from main import _detect_scope_phrase
+        if target.get("match_type") == "all" or rm.bersaglio_nel_testo(testo, str(target.get("description") or "")) \
+                or (re.search(r"\btutt[aeio]\b", testo.lower()) and not _detect_scope_phrase(testo)):
+            return True
+        casa = self.ctx.get("location")
+        for e in target["entity_ids"]:
+            r = get_entity_by_id(casa, e) or {}
+            luoghi = [str(r.get(k)) for k in ("room", "area", "zone") if r.get(k)]
+            if stanza and stanza in luoghi:
+                return True
+            if any(rm.bersaglio_nel_testo(testo, n) for n in [r.get("entity_name") or r.get("name") or e] + luoghi):
+                return True
+        return False
 
     async def _valuta(self, cap: dict) -> None:
         if self.finito:
@@ -592,7 +641,10 @@ class Giro:
     async def _riuscito(self, cap: dict, testo: str) -> None:
         agito = cap.get("azione") or {}
         ids = agito.get("entity_ids") or []
-        if self.needs is None and cap.get("annuncio"):
+        if self.needs is None and cap.get("gia"):
+            # Era gia' cosi': il bip direbbe "fatto" anche quando la stanza era un'altra
+            await self._di_e_chiudi(cap["gia"], "riuscito")
+        elif self.needs is None and cap.get("annuncio"):
             await self._di_e_chiudi(cap["annuncio"], "riuscito")
         elif self.needs is None and ids and all(str(e).startswith("cover.") for e in ids):
             frase = frase_azione(agito.get("action"), ids, agito.get("description"))
