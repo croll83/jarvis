@@ -5002,6 +5002,146 @@ def _narrow_scope_by_device_type(location_id: str, scope_name: str, user_text: s
             "description": f"ambiguous in {scope_name}", "match_type": "ambiguous"}
 
 
+def _leggi_stanza(text: str, location_id: Optional[str], room: Optional[str]):
+    """stanze.leggi con le stanze vere della casa. Senza mappa non tocca niente."""
+    import stanze as st
+    try:
+        import router_model
+        case = {l.id: router_model.carica_bersagli(l.id) for l in get_all_locations(enabled_only=True)}
+        qui = case.pop(location_id, None)
+        if qui is None:
+            return st.Lettura(text)
+        return st.leggi(text, qui.stanze, room, [s for b in case.values() for s in b.stanze],
+                       [s for s in qui.scopes if s != "ovunque"])
+    except Exception as e:
+        logger.warning(f"stanze di {location_id} non leggibili: {e}")
+        return st.Lettura(text)
+
+
+def _entita_nel_luogo(location_id: str, nome: str, visible_only: bool = True) -> list:
+    """Tutto cio' che sta in una stanza (solo quella), o in una zona o piano se `nome` non e' una stanza."""
+    import router_model as rm
+    from database import discover_entities_for_voice
+    trovate = discover_entities_for_voice(location_id, nome, domain=None, visible_only=visible_only)
+    if nome in rm.carica_bersagli(location_id).stanze:
+        return [e for e in trovate if (e.get("room") or "").strip().lower() == nome.lower()]
+    return trovate
+
+
+def _bersaglio_fra_omonime(target: dict, luogo, location_id: str, domain: Optional[str], text: str) -> dict:
+    """Ultima parola sulle stanze che si somigliano (vedi stanze.py), per qualunque router."""
+    target = _stanza_giusta(target, luogo, location_id, domain, text)
+    if not luogo.eccezione or not target.get("entity_ids") or target["mode"] == "clarify":
+        return target
+    import router_model as rm
+    from database import get_entity_by_id
+    coda, via = luogo.eccezione.lower(), set()
+    for n in luogo.tranne:
+        li = [(e["entity_id"], (e["entity_name"], e["entity_id"].split(".")[0]))
+              for e in _entita_nel_luogo(location_id, n, visible_only=False)]
+        scelti = rm.apparecchi_del_tipo(coda, [c for _e, c in li], n)  # "tranne la lampada della camera"
+        via |= {e for e, c in li if scelti is None or c in scelti}
+    # "chiudi le tapparelle e lascia accesa la luce in camera": la tapparella della camera si chiude
+    tipo = rm.tipo_nel_testo(coda)
+    domini = set(tipo.domini) if tipo else {"light"} if re.search(r"\bluc[ei]\b", coda) else None
+    if domini:
+        via = {e for e in via if e.split(".")[0] in domini}
+    # "tranne la strip led": l'apparecchio per nome
+    for e in target["entity_ids"] if not luogo.tranne else ():
+        nome = str((get_entity_by_id(location_id, e) or {}).get("entity_name") or "").lower().strip()
+        if nome and re.search(rf"\b{re.escape(nome)}\b", coda):
+            via.add(e)
+    if not via & set(target["entity_ids"]):
+        return target
+    ids = [e for e in target["entity_ids"] if e not in via]
+    logger.info(f"Entity resolution [stanze]: tranne {luogo.tranne}, da {len(target['entity_ids'])} a {len(ids)}")
+    if not ids:
+        return {"mode": "clarify", "entity_ids": [], "description": target.get("description"),
+                "match_type": "ambiguous", "clarify_message": "Non ho capito cosa lasciare fuori. Puoi ripetere?"}
+    return {**target, "entity_ids": ids, "sostituito": True,
+            "description": re.sub(r"^\d+", str(len(ids)), str(target.get("description") or ""))}
+
+
+def _stanza_giusta(target: dict, luogo, location_id: str, domain: Optional[str], text: str) -> dict:
+    """Stanza sicura: il bersaglio deve starci dentro. Famiglia nominata senza dire quale: si tiene
+    solo se il comando ha senso in una stanza sola, altrimenti si chiede. Un dispositivo chiamato
+    per nome ("il boiler del bagno") resta quello che e', e un apparecchio che nella stanza non
+    c'e' non si sostituisce con un altro."""
+    if not (luogo.stanza or luogo.tutte or luogo.dubbie):
+        return target
+    import router_model as rm
+    import stanze as st
+    ids = list(target.get("entity_ids") or [])
+    tipo = rm.tipo_nel_testo(text)
+    if tipo:
+        domini = set(tipo.domini)
+    elif re.search(r"\bluc[ei]\b", text.lower()):
+        domini = {"light"}
+    elif domain:
+        domini = {domain}
+    elif ids:
+        domini = {e.split(".")[0] for e in ids}  # "spegni tutto": di tutto
+        if luogo.tutte and "light" in domini and not re.search(r"\btutto\b", text.lower()):
+            domini = {"light"}  # "spegni tutti i bagni": sono tutti i bagni, non tutto quello che c'e'
+    else:
+        return target
+    if luogo.con and not tipo and domain not in (None, "light", "cover", "climate", "fan"):
+        return target  # "la musica in cucina e in salotto": quale apparecchio lo sa il router, non la stanza
+
+    def dentro(nome) -> list:
+        tutte = _entita_nel_luogo(location_id, nome)
+        coppie = [(e["entity_name"], e["entity_id"].split(".")[0]) for e in tutte]
+        scelti = rm.apparecchi_del_tipo(text, coppie, nome)
+        if scelti is not None:
+            return [e for e, c in zip(tutte, coppie) if c in scelti]
+        return [e for e, c in zip(tutte, coppie) if c[1] in domini]
+
+    nomi = [luogo.stanza] if luogo.stanza else (luogo.tutte or luogo.dubbie)
+    per_stanza = {n: v for n in nomi for v in [dentro(n)] if v}
+    if not per_stanza:
+        # "la presa del balcone": non c'e' in nessun balcone, e l'interruttore della telecamera non e' una presa
+        if tipo and ids and target.get("mode") == "single" and rm.apparecchi_del_tipo(
+                text, [(str(target.get("description") or ""), ids[0].split(".")[0])]) == []:
+            return {"mode": "clarify", "entity_ids": [], "description": luogo.capo, "match_type": "type_not_in_scope",
+                    "clarify_message": f"In {luogo.stanza or luogo.capo} non trovo {tipo.nome}."}
+        return target
+    # Le parole che non dicono ne' la stanza ne' il tipo: "lo specchio", "il boiler", "la doccia"
+    # (non quelle di un altro discorso: "accendi la luce in bagno che faccio la doccia")
+    comuni = {w for s in rm.carica_bersagli(location_id).stanze for w in s.lower().split()} | {luogo.capo}
+    frase = re.split(r"\b(?:che|perch[eé]|mentre|quando|cos[iì]|se)\b", text.lower())[0]
+    proprie = {w for w in re.findall(r"[^\W\d_]{4,}", frase)
+               if w not in comuni and not rm.e_parola_di_tipo(w)}
+
+    def nominato(nome) -> bool:
+        return bool(proprie & set(re.findall(r"[^\W\d_]{4,}", str(nome or "").lower())))
+
+    fuori = not set(ids) & {e["entity_id"] for v in per_stanza.values() for e in v}
+    if ids and fuori and nominato(target.get("description")):
+        return target
+    chiamati = {n: [e for e in v if nominato(e["entity_name"])] for n, v in per_stanza.items()}
+    if any(chiamati.values()):
+        per_stanza = {n: v for n, v in chiamati.items() if v}
+    if luogo.stanza or luogo.tutte or len(per_stanza) == 1:
+        altre = {n: dentro(n) for n in luogo.con}
+        per_stanza.update({n: v for n, v in altre.items() if v})
+        scelte = list({e["entity_id"]: e for v in per_stanza.values() for e in v}.values())
+        if fuori and any(not v and set(n.lower().split()) & set(str(target.get("description") or "").lower().split())
+                         for n, v in altre.items()):
+            # "le luci della piscina e del bagno della piscina": "Luci Piscina" sta in giardino
+            scelte += [{"entity_id": e, "entity_name": target.get("description")} for e in ids]
+        if ids and set(ids) <= {e["entity_id"] for e in scelte} and not luogo.tutte and not luogo.con:
+            return target
+        logger.info(f"Entity resolution [stanze]: {ids} → {[e['entity_id'] for e in scelte]} in {list(per_stanza)}")
+        return {"mode": "single" if len(scelte) == 1 else "bulk", "entity_ids": [e["entity_id"] for e in scelte],
+                "description": scelte[0]["entity_name"] if len(scelte) == 1
+                else f"{len(scelte)} dispositivi in {', '.join(per_stanza)}", "match_type": "stanza",
+                "sostituito": True}
+    logger.info(f"Entity resolution [stanze]: {luogo.capo!r} senza dire quale, chiedo fra {list(per_stanza)}")
+    return {"mode": "clarify", "entity_ids": [], "entity_names": list(per_stanza), "description": luogo.capo,
+            "match_type": "ambiguous", "clarify_message": st.domanda(luogo.capo, list(per_stanza)),
+            "capo": luogo.capo}
+
+
 def _resolve_home_control_target(
     location_id: str, domain: str, entity_name: str,
     room_hint: str = None, user_text: str = None, target_kind: str = None
@@ -6163,6 +6303,9 @@ def _risolvi_coreferenza(text: str, speaker_id: Optional[int], location: str) ->
         return None
     payload = {"domain": ultima["dominio"], "action": azione,
                "entity": ultima["entity"], ultima["tipo"]: ultima["entity"]}
+    if ultima.get("descrizione") and ultima.get("location_id") == location:
+        # Il bersaglio non era quello del router (stanza corretta dopo): ricostruirlo dal nome sbaglierebbe
+        payload.update(_ids=ultima["entity_ids"], _descrizione=ultima["descrizione"])
     logger.info(
         f"Coreferenza risolta senza modello: {text!r} → {azione} su "
         f"{ultima['entity']!r} ({ultima['tipo']}, azione precedente {ultima['azione']})"
@@ -6493,10 +6636,25 @@ async def process_jarvis_logic(text: str, context: dict):
     # rispondere — mandarla a un modello costa un secondo per riscoprire un
     # dato che ha in memoria, e con lo STT rovinato spesso non lo riscopre.
     router_data = _risolvi_coreferenza(text, speaker_id, location)
+    # "il bagno della cucina", "il bagno dei pannanzi": da qui in poi il testo ha il nome vero
+    if router_data is None:
+        text = _rm_scen.raddrizza_spegni(text)
+    _testo_detto = text
+    _luogo = _leggi_stanza(text, location if router_data is None else None, context.get("room"))
+    if _luogo.testo != text:
+        logger.info(f"Stanza: {text[:80]!r} → {_luogo.testo[:80]!r}")
+        text = _luogo.testo
     if router_data is None:
         router_data = _comando_deterministico(text)
     if router_data is None:
         router_data = await get_routing(text, router_context)
+        _p = router_data.get("payload") or {}
+        if _luogo.tranne and router_data.get("intent") == "HOME_CONTROL" and _p.get("domain") \
+                and not (_p.get("entity") or _p.get("scope") or _p.get("device")) \
+                and re.search(r"\btutt[eiao]\b|\bovunque\b", text, re.I):
+            # Qwen legge la frase intera nella cronologia e mette l'eccezione in un campo suo, senza
+            # bersaglio: l'eccezione la applica _bersaglio_fra_omonime, il bersaglio e' tutto
+            router_data["payload"] = {**{k: v for k, v in _p.items() if k != "parameters"}, "entity": "tutte"}
     admin_metrics.record_routing((time.time() - routing_start) * 1000)
 
     intent = router_data.get("intent")
@@ -6520,6 +6678,9 @@ async def process_jarvis_logic(text: str, context: dict):
 
     # Recupera soglie confidenza da DB
     conf_high, conf_low = get_confidence_thresholds()
+
+    if _luogo.tranne and not (intent == "HOME_CONTROL" and conf >= conf_high):
+        text = _testo_detto  # l'eccezione e' stata tolta per il router: a chi risponde serve intera
 
     # /api/tools/voice_command handles confident home commands only. Anything else (chat,
     # questions, AI_AGENT, low confidence) goes back to the caller, which asks Hermes: the later
@@ -6916,11 +7077,24 @@ async def process_jarvis_logic(text: str, context: dict):
                 save_chat_message("assistant", response, "JARVIS", None, "Jarvis")
                 await deliver_final_response(response, context, sound_type="negative")
                 return
+        elif payload.get("_ids"):  # "riaccendile": proprio quelle di prima
+            target = {"mode": "single" if len(payload["_ids"]) == 1 else "bulk", "entity_ids": list(payload["_ids"]),
+                      "description": payload.get("_descrizione") or entity, "match_type": "coreferenza"}
         else:
             target = _resolve_home_control_target(
                 target_location, domain, entity, room_hint, user_text=text,
                 target_kind=_target_kind
             )
+
+        if target_location == location and not payload.get("_antifurto") and not payload.get("_tasti"):
+            if _luogo.dubbie and (context.get("_capture") or {}).get("giro") and not _rm_scen.sembra_comando(text):
+                # "devo andare in bagno" e' una frase, non un comando
+                _segna_esito(context, "non_domotica", not_handled="nessun comando")
+                return
+            target = _bersaglio_fra_omonime(target, _luogo, target_location, domain, text)
+        elif _luogo.tranne:  # tolta dal testo per il router, ma qui non si sa applicare: mai far finta di niente
+            target = {"mode": "clarify", "entity_ids": [], "description": "", "match_type": "ambiguous",
+                      "clarify_message": "Con le eccezioni qui non ci riesco. Dimmi le stanze una per una."}
 
         # ── CLARIFICATION: ambiguous entity → ask user to specify ──
         if target["mode"] == "clarify":
@@ -6933,6 +7107,8 @@ async def process_jarvis_logic(text: str, context: dict):
                 response = f"Non sono sicuro a quale ti riferisci. Ho trovato: {names_list}. Quale intendi?"
             logger.info(f"HOME_CONTROL clarification: {len(target['entity_ids'])} candidates → asking user")
             _segna_esito(context, "non_capito", chiarimento=True)
+            if target.get("capo") and context.get("_capture") is not None:
+                context["_capture"]["capo"] = target["capo"]
             save_chat_message("assistant", response, "JARVIS", None, "Jarvis")
             await deliver_final_response(response, context)
             # Multi-turn: override post-TTS handler with multi-turn=True for clarification.
@@ -7285,6 +7461,11 @@ async def process_jarvis_logic(text: str, context: dict):
                         if _is_offline(_st):
                             offline_ids.append(eid)
                             offline_names.append(_ename(eid, _st))
+                    if _cap is not None and _cap.get("giro") and not offline_ids and not ha_params \
+                            and len(_gated) == len(target["entity_ids"]):
+                        import giro
+                        _cap["gia"] = giro.gia_cosi(_map_action_for_domain(action, _gated[0].split(".")[0]),
+                                                    {e: _states.get(e) for e in _gated}, target["description"])
                     if offline_ids:
                         logger.warning(
                             f"[{target_location}] pre-check: {len(offline_ids)} entità "
@@ -7392,6 +7573,9 @@ async def process_jarvis_logic(text: str, context: dict):
                         f"{mapped_action} NON inviato"
                     )
                 else:
+                    if _cap is not None and _cap.get("giro") and eid_domain in _STATEFUL_DOMAINS and not ha_params:
+                        import giro
+                        _cap["gia"] = giro.gia_cosi(mapped_action, {entity_id: _st}, target["description"])
                     _attrs_fc = ((_st or {}).get("attributes") or {}) if eid_domain in _STATEFUL_DOMAINS else {}
                     _calls = funzioni_casa.chiamate(eid_domain, mapped_action, entity_id, _attrs_fc, ha_params)
                     if _calls == []:
@@ -7452,14 +7636,18 @@ async def process_jarvis_logic(text: str, context: dict):
             # Riferimento per il turno dopo ("ora spegnila"). Si registra solo
             # l'esito riuscito: un comando fallito non deve diventare il
             # bersaglio a cui punta il pronome successivo.
-            if success and entity_raw and entity_raw != "unknown":
+            # Di un tipo solo: "riaccendile" dopo "spegni tutto" non deve alzare le tapparelle
+            _esatte = (target.get("sostituito") or target.get("match_type") == "coreferenza") \
+                and len({e.split(".")[0] for e in target["entity_ids"]}) == 1
+            if success and ((entity_raw and entity_raw != "unknown") or _esatte):
                 try:
                     _dom = (target["entity_ids"][0].split(".")[0]
                             if target.get("entity_ids") else (domain or "light"))
                     save_last_action(
-                        speaker_id, entity_raw,
+                        speaker_id, entity_raw or target.get("description"),
                         _target_kind or ("scope" if target["mode"] == "bulk" else "device"),
-                        _dom, action, target_location, target.get("entity_ids"))
+                        _dom, action, target_location, target.get("entity_ids"),
+                        descrizione=target.get("description") if _esatte else None)
                 except Exception as _e:
                     logger.debug(f"save_last_action failed: {_e}")
 

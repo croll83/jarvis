@@ -1646,8 +1646,10 @@ def get_last_intent(user_id: int, max_age_seconds: int = 900) -> Optional[Dict]:
 _ultima_azione: Dict[int, Dict] = {}
 
 def save_last_action(user_id: int, entity: str, tipo: str, dominio: str,
-                     azione: str, location_id: str = None, entity_ids: List[str] = None):
-    """Registra un comando andato a buon fine. Da chiamare SOLO su esito ok."""
+                     azione: str, location_id: str = None, entity_ids: List[str] = None,
+                     descrizione: str = None):
+    """Registra un comando andato a buon fine. Da chiamare SOLO su esito ok. Con `descrizione` il
+    bersaglio sono proprio gli `entity_ids`, non quello che si ricava da `entity`."""
     if not user_id or not entity:
         return
     _ultima_azione[user_id] = {
@@ -1657,6 +1659,7 @@ def save_last_action(user_id: int, entity: str, tipo: str, dominio: str,
         "azione": azione,
         "location_id": location_id,
         "entity_ids": list(entity_ids or []),
+        "descrizione": descrizione,
         "timestamp": time.time(),
     }
 
@@ -3051,6 +3054,15 @@ def discover_entities_for_voice(
     c.execute(query, params)
     rows = c.fetchall()
     conn.close()
+    # Il nome intero vince sul pezzo di nome, la stanza su zona e piano: "le luci della cucina" non
+    # sono anche quelle di Bagno Cucina, e "Camera" a Napoli e' sia la stanza sia la zona col suo
+    # bagno. "Depandance" non e' una stanza: resta la zona. Il piano prima della zona: "Piano Notte"
+    # e' tutti e due, ma come zona contiene solo le scale.
+    for livello in ("room", "zone", "area"):
+        esatte = [r for r in rows if (r[livello] or "").strip().lower() == target_lower]
+        if esatte:
+            rows = esatte
+            break
     if rows:
         return [{"entity_id": r["entity_id"], "entity_name": r["entity_name"],
                  "room": r["room"], "area": r["area"], "zone": r["zone"],

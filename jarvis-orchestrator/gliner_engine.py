@@ -129,6 +129,7 @@ _PREFISSO_DEVICE = "il singolo apparecchio "   # per i device omonimi di una sta
 # (un'azione di massa su tutti i dispositivi). Si passa la mano a Qwen, che e'
 # il comportamento gia' in produzione e gia' provato.
 _WILDCARD = re.compile(r"\b(tutta la casa|in tutta casa|ovunque|dappertutto|"
+                       r"tutt[eiao]\s+(?:le\s+|i\s+|gli\s+)?\w+\s+(?:di|della|in)\s+casa|"
                        r"tutto\s*$|tutti\s*$|tutte\s*$)", re.I)
 _CACHE_VOCAB: Dict[str, Tuple[float, dict]] = {}
 _VOCAB_TTL = 300
