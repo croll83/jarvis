@@ -159,6 +159,19 @@ LIVE_ACTIVE_TIMEOUT_S = float(os.getenv("LIVE_ACTIVE_TIMEOUT_S", "30"))
 # Sessione rapida (19.12 D3): con offer_extra.command=true l'hub puo' chiudere dopo 4 s di
 # silenzio dalla risposta. Vale solo per le origini wake e tap.
 VOICE_LIVE_QUICK_SESSION = os.getenv("VOICE_LIVE_QUICK_SESSION", "true").lower() in ("1", "true", "yes")
+
+# Giro a turni davanti a Gemini (giro.py): la frase dopo la wake passa prima dalla domotica.
+# "off", "all" o elenco di device_id; la preferenza globale `giro_a_turni` vince e vale subito.
+GIRO_A_TURNI = os.getenv("GIRO_A_TURNI", "off")
+# Device esclusi anche con "all", finche' la loro app non sa mandare la frase (caps "phrase")
+GIRO_ESCLUSI = {d.strip().upper() for d in os.getenv("GIRO_ESCLUSI", "").split(",") if d.strip()}
+# Entro quanto deve cominciare la voce dopo la wake, prima di aprire Gemini (Marco, 30/12/2026)
+GIRO_ATTESA_VOCE_MS = int(os.getenv("GIRO_ATTESA_VOCE_MS", "1000"))
+# Dalla wake: oltre e' la TV o un discorso, va a Gemini con l'audio. Il firmware aspetta 15 s
+# in tutto (ascolto, decisione e apertura dell'hub)
+GIRO_FRASE_MAX_MS = int(os.getenv("GIRO_FRASE_MAX_MS", "7000"))
+# Silenzio massimo dopo una nostra domanda ("confermi?", "puoi ripetere?")
+GIRO_ATTESA_RISPOSTA_MS = int(os.getenv("GIRO_ATTESA_RISPOSTA_MS", "6000"))
 # POST /api/live/{call_id}/identify: token DEDICATO dell'hub, mai AI_AGENT_TOKEN (lo ha anche
 # Hermes). Vuoto = endpoint spento (503). Soglia e distacco non scendono mai, nemmeno col nome.
 VOICE_LIVE_IDENTIFY_TOKEN = os.getenv("VOICE_LIVE_IDENTIFY_TOKEN", "")
