@@ -165,6 +165,9 @@ VOICE_LIVE_IDENTIFY_TOKEN = os.getenv("VOICE_LIVE_IDENTIFY_TOKEN", "")
 LIVE_IDENTIFY_THRESHOLD = float(os.getenv("LIVE_IDENTIFY_THRESHOLD", "0.75"))
 LIVE_IDENTIFY_MARGIN = float(os.getenv("LIVE_IDENTIFY_MARGIN", "0.05"))
 LIVE_IDENTIFY_MAX_ATTEMPTS = int(os.getenv("LIVE_IDENTIFY_MAX_ATTEMPTS", "2"))
+# Chi sta parlando durante la sessione (live_voices.py, servizio voci-live). Vuoto = spento: vale chi
+# ha aperto la sessione, chiunque parli dopo.
+VOCI_URL = os.getenv("VOCI_URL", "").strip().rstrip("/")
 # Shadow del pre-roll (wake_preroll dal wakeword-server): solo i punteggi del voice ID nei
 # log, nessun cambio di comportamento. L'audio non si salva, salvo VOICE_CORPUS_ENABLED.
 WAKE_PREROLL_SHADOW = os.getenv("WAKE_PREROLL_SHADOW", "true").lower() in ("1", "true", "yes")
