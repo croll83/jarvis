@@ -77,16 +77,13 @@ class CommandBufferTest {
         assertFalse(b.hasCommand())
     }
 
-    @Test fun from_eKeepLast() {
-        val b = CommandBuffer(maxBytes = 8)
-        b.add(byteArrayOf(1, 2, 3, 4, 5, 6, 7, 8))
-        assertArrayEquals(byteArrayOf(7, 8), b.from(6))
+    @Test fun from_eDropOldest() {
+        val b = CommandBuffer(maxBytes = 8, dropOldest = true)
+        assertEquals(0, b.add(byteArrayOf(1, 2, 3, 4, 5, 6)))
+        assertArrayEquals(byteArrayOf(5, 6), b.from(4))
         assertEquals(0, b.from(20).size)
-        b.keepLast(20)
-        assertEquals(8, b.length)
-        b.keepLast(4)   // posto per una frase nuova
-        b.add(byteArrayOf(9, 10))
-        assertArrayEquals(byteArrayOf(5, 6, 7, 8, 9, 10), b.snapshot())
+        assertEquals(2, b.add(byteArrayOf(7, 8, 9, 10)))   // al tetto esce il più vecchio
+        assertArrayEquals(byteArrayOf(3, 4, 5, 6, 7, 8, 9, 10), b.snapshot())
     }
 
     @Test fun cappedAtMaxBytes_keepsTheBeginning() {

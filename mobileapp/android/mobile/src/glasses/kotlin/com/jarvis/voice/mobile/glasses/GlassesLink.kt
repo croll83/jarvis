@@ -316,11 +316,11 @@ object GlassesLink {
     }
 
     /**
-     * Conferma a tocco in corso (C3): id del Pending dell'hub, testo, scadenza, fuoco (iniziale su
-     * Conferma: un pinch conferma), arrivo della richiesta, comparsa sulla lente ([shownAt], 0 =
-     * non è sulla lente: [ConfirmFocus.tooEarly] si conta da lì).
+     * Conferma a tocco in corso (C3), dell'hub o dell'orchestrator (comandi veloci): id, testo,
+     * scadenza, fuoco (iniziale su Conferma: un pinch conferma), arrivo della richiesta, comparsa
+     * sulla lente ([shownAt], 0 = non è sulla lente: [ConfirmFocus.tooEarly] si conta da lì).
      */
-    private class Confirm(val id: String, val text: String, val until: Long, val at: Long) {
+    private class Confirm(val id: String, val text: String, @Volatile var until: Long, val at: Long) {
         @Volatile var focus = ConfirmFocus.INITIAL
         @Volatile var shownAt = 0L
     }
@@ -934,6 +934,8 @@ object GlassesLink {
             autoOff.dismiss()   // niente risposta finale sulla lente: si è passati al telefono
             c.stopEverything()
             lensKick.trySend(Unit)
+        } else {
+            c.dropQuickCommand()   // a riposo, ma la live chiesta prima potrebbe ancora aprirsi
         }
     }
 
@@ -1156,7 +1158,7 @@ object GlassesLink {
         when {
             c.liveHub.value -> c.endLiveSession()
             c.state.value != HeadState.IDLE -> c.stopEverything()
-            else -> c.endLiveSession()   // a riposo: un comando veloce ancora senza esito non deve aprire la live
+            else -> c.dropQuickCommand()   // a riposo: un comando veloce ancora senza esito non deve aprire la live
         }
         if (navActive()) {
             // La navigazione resta: chiude live o turno, e senza nessuno dei due nasconde la mappa
@@ -1242,7 +1244,7 @@ object GlassesLink {
             when {
                 c.liveHub.value -> c.endLiveSession()
                 c.state.value != HeadState.IDLE -> c.stopEverything()
-                else -> c.endLiveSession()   // come closeFromLens
+                else -> c.dropQuickCommand()   // come closeFromLens
             }
             lensKick.trySend(Unit)
             return
@@ -1541,6 +1543,7 @@ object GlassesLink {
             autoOff.hide()
         } else {
             autoOff.dismiss()
+            c.dropQuickCommand()   // come closeFromLens
             // Con la navigazione la sessione la decide il pilota (resta la mappa)
             if (navActive()) Log.i(TAG, "tocco o Back a riposo con la navigazione: resta la mappa")
             else session.close()
@@ -1810,10 +1813,10 @@ object GlassesLink {
 
     /** Stato del controller tradotto in card, risposta finale compresa ([LensFrames]). */
     private fun frames(c: JarvisController): Flow<LensFrames.Frame> =
-        combine(c.state, c.liveHub, c.liveLine, c.statusMessage, c.history) { st, live, line, err, hist ->
+        combine(c.state, c.liveHub, c.liveLine, c.statusMessage, c.history.combine(c.quickPending, ::Pair)) { st, live, line, err, (hist, quick) ->
             val last = hist.lastOrNull()
             lensFrames.next(st, live, line?.text, line?.fromUser == true, err, last, last?.jarvis,
-                lineTag = line?.takeIf { it.turn >= 0 }?.let { LensStatus.turnTag(it.turn) } ?: "")
+                lineTag = line?.takeIf { it.turn >= 0 }?.let { LensStatus.turnTag(it.turn) } ?: "", cancels = quick)
         }
 
     private fun startLoops() {
@@ -2380,12 +2383,18 @@ object GlassesLink {
 
     // ── C3: conferma a tocco ────────────────────────────────────────────────────
 
-    /** Dall'hub (thread di lettura): solo stato e sveglia della lente. */
+    /** Dall'hub o dall'orchestrator (thread di lettura): solo stato e sveglia della lente. */
     private val confirmHooks = object : JarvisController.ConfirmHandler {
         override fun onRequest(id: String, text: String, ttlS: Int) {
             val now = SystemClock.elapsedRealtime()
             val until = now + ttlS * 1_000L
-            confirm = Confirm(id, text, until, now)
+            // Rinnovo (sollecito): la card è già sulla lente, cambia solo la scadenza
+            val renewed = confirm?.takeIf { it.id == id && it.text == text }
+            if (renewed != null) renewed.until = until
+            else {
+                lensConfirmId = null   // la comparsa si conta da questa card
+                confirm = Confirm(id, text, until, now)
+            }
             refreshWide()
             Log.i(TAG, "conferma $id sulla lente per $ttlS s")
             lensKick.trySend(Unit)
@@ -2393,17 +2402,21 @@ object GlassesLink {
                 delay(ttlS * 1_000L)
                 if (confirm?.id == id && confirm?.until == until) {
                     Log.i(TAG, "conferma $id scaduta sulla lente")
-                    confirm = null
-                    refreshWide()
-                    lensKick.trySend(Unit)
+                    removeConfirm()
                 }
             }
         }
 
         override fun onDone(id: String, outcome: String) {
             if (confirm?.id != id) return
-            Log.i(TAG, "conferma $id chiusa dall'hub: $outcome")
+            Log.i(TAG, "conferma $id chiusa: $outcome")
+            removeConfirm()
+        }
+
+        private fun removeConfirm() {
             confirm = null
+            // Fuori dalla live un pinch partito verso la card appena sparita fermerebbe il turno
+            if (!controller.liveHub.value) confirmAnsweredAt = SystemClock.elapsedRealtime()
             refreshWide()
             lensKick.trySend(Unit)
         }

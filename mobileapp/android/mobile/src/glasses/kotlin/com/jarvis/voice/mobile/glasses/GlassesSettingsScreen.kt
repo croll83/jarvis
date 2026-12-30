@@ -253,6 +253,16 @@ private fun StartGroup(
             VoiceChannelState.NO_DEVICE -> "Occhiali non collegati."
         }
     )
+
+    var quickCommands by remember { mutableStateOf(GlassesLink.prefs.quickCommands) }
+    SwitchRow(
+        title = "Comandi veloci prima della live",
+        subtitle = "Avviando la live Jarvis ascolta la prima frase: un comando per la casa lo esegue subito e chiude, " +
+            "il resto (o il silenzio) apre la live. Porte e cancelli chiedono conferma, a voce o con un tocco. " +
+            "Spento: si apre sempre la live.",
+        checked = quickCommands,
+        onChange = { quickCommands = it; GlassesLink.prefs.quickCommands = it },
+    )
 }
 
 @Composable
@@ -360,7 +370,6 @@ private fun ColumnScope.GlassesDevSection(resumeTick: Int) {
     var idSaved by remember { mutableStateOf(false) }
     var hfp by remember { mutableStateOf(prefs.hfpRoute) }
     var homeProva by remember { mutableStateOf(prefs.homeProva) }
-    var quickCommands by remember { mutableStateOf(prefs.quickCommands) }
     var restored by remember { mutableStateOf(false) }
 
     GroupLabel("Stato tecnico")
@@ -414,14 +423,6 @@ private fun ColumnScope.GlassesDevSection(resumeTick: Int) {
         checked = homeProva,
         onChange = { homeProva = it; restored = false; GlassesLink.setHomeProva(it) },
     )
-    SwitchRow(
-        title = "Comandi veloci prima della live",
-        subtitle = "Dopo l'avvio della live Jarvis ascolta la prima frase: se è un comando per la casa lo esegue e " +
-            "chiude, altrimenti (o se non dici niente) apre la live. Serve la parte server; senza, la live parte come " +
-            "sempre. Spenta (consigliato).",
-        checked = quickCommands,
-        onChange = { quickCommands = it; restored = false; prefs.quickCommands = it },
-    )
     ExportLogButton()
     Hint("Gesti e tempi del menu Casa, navigazione e lente dell'ultimo uso, senza nomi, indirizzi né coordinate.")
 
@@ -431,14 +432,12 @@ private fun ColumnScope.GlassesDevSection(resumeTick: Int) {
         prefs.hfpRoute = true
         homeProva = false
         GlassesLink.setHomeProva(false)
-        quickCommands = false
-        prefs.quickCommands = false
         RemoteControl.refreshState()
         restored = true
     }, modifier = Modifier.heightIn(min = 48.dp)) { Text("Ripristina i valori consigliati") }
     Hint(
-        if (restored) "Fatto: HFP acceso, Casa di prova e comandi veloci spenti. Il device_id resta com'è."
-        else "HFP acceso, Casa di prova e comandi veloci spenti; il device_id non si tocca."
+        if (restored) "Fatto: HFP acceso, Casa di prova spenta. Il device_id resta com'è."
+        else "HFP acceso, Casa di prova spenta; il device_id non si tocca."
     )
 }
 

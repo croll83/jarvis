@@ -138,11 +138,11 @@ class GlassesPrefs(context: Context) {
         set(v) = prefs.edit().putBoolean(KEY_HOME_PROVA, v).apply()
 
     /**
-     * "Comandi veloci prima della live" (area Sviluppo, DESIGN-comandi-veloci.md): la frase detta dopo
-     * l'avvio passa prima dall'orchestrator. Spenta finché il server non c'è.
+     * "Comandi veloci prima della live" (DESIGN-comandi-veloci-v2.md): la frase detta dopo l'avvio
+     * passa prima dall'orchestrator. Accesa di default: con un server che non li ha non cambia niente.
      */
     var quickCommands: Boolean
-        get() = DevOptions.or(false) { prefs.getBoolean(KEY_QUICK_COMMANDS, false) }
+        get() = prefs.getBoolean(KEY_QUICK_COMMANDS, true)
         set(v) = prefs.edit().putBoolean(KEY_QUICK_COMMANDS, v).apply()
 
     /** Aperture del menu Casa in cui mostrare ancora il suggerimento sui gesti. */
