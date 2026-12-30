@@ -672,7 +672,13 @@ STT_NORMALIZE_ENABLED = os.getenv("STT_NORMALIZE_ENABLED", "false").lower() == "
 STT_TARGET_ALIASES = {
     # frasi multi-parola PRIMA delle singole (applicate in ordine di inserimento)
     "de pandance": "depandance",
+    # sentite dagli occhiali il 30/12/2026
     "dei panns": "depandance",
+    "dei pannanzi": "depandance",
+    "de pannanzi": "depandance",
+    "di pannanzi": "depandance",
+    "dei pandanzi": "depandance",
+    "dei pandance": "depandance",
     "di pandance": "depandance",
     "la pandance": "depandance",
     "de pandanzi": "depandance",
@@ -700,6 +706,8 @@ STT_TARGET_ALIASES = {
     "pandanze": "depandance",
     "pandanzi": "depandance",
     "pandance": "depandance",
+    "pannanzi": "depandance",
+    "pannanza": "depandance",
     "vergotenda": "pergotenda",
     "bergotenda": "pergotenda",
     "per godenda": "pergotenda",
