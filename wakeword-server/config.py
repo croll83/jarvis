@@ -146,8 +146,8 @@ LIVE_COMMAND_CHIRP_SKIP_MS = int(os.getenv("LIVE_COMMAND_CHIRP_SKIP_MS", "250") 
 # Comandi veloci (giro a turni dell'orchestrator): il live_start dichiara di saper mandare la frase, e
 # l'orchestrator, se ha il giro acceso, la chiede con live_listen prima di decidere se aprire Gemini.
 # Tempo massimo per la decisione dopo la fine dell'ascolto, e in tutto dalla wake: il firmware lascia
-# il LIVE_PENDING da solo a 15 s
-LIVE_FRONT_VERDICT_S = float(os.getenv("LIVE_FRONT_VERDICT_S", "5") or "5")
+# il LIVE_PENDING da solo a 15 s. Dopo un riavvio la prima risposta di Qwen e' arrivata a 4,4 s
+LIVE_FRONT_VERDICT_S = float(os.getenv("LIVE_FRONT_VERDICT_S", "8") or "8")
 LIVE_PENDING_MAX_S = float(os.getenv("LIVE_PENDING_MAX_S", "14") or "14")
 
 # --- Wake word lato server per la NabuVoice (cap "pcm_wake", nabuvoice SERVER_WAKE_SPEC.md) ---
