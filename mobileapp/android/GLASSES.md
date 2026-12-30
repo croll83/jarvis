@@ -396,7 +396,6 @@ Tutto quello che esiste solo per le prove sta nel gruppo "Sviluppo", chiuso, in 
 - Per eliminarla: si cancella `DevOptions.kt` e il compilatore indica ogni punto da togliere; nei getter resta il valore consigliato.
 - Negli occhiali contiene: stato tecnico (registrazione, sessione, comandi, canale "Hey Meta" con ultimo errore e ultimo avvio), Firebase, `device_id` degli occhiali, voce e microfono HFP. Il `device_id` serve a chi registra gli occhiali nel pannello dell'orchestrator (`forced_user_id` e casa): annotarlo prima di nascondere l'area.
 - Nella navigazione contiene (`NavDevSection.kt`): simulazioni e velocità, partenza, percorsi pronti, anteprima della lente, "Lente spenta fra le svolte" (`NavPrefs.darkBetweenManeuvers`, accesa), collegamento veloce, fotogramma ridotto, audio Bluetooth, microfono muto, stato tecnico, contatori, log. In più "Simula" nella scheda del posto, dietro lo stesso interruttore e spento finché non lo si accende lì (`NavPrefs.simulateInPlace`).
-- Sempre negli occhiali, "Comandi veloci prima della live" (`GlassesPrefs.quickCommands`, spenta, consigliata spenta): la frase detta dopo l'avvio della live passa prima dall'orchestrator (`caps:["phrase"]` nel `live_start`, poi `live_listen`, `phrase_turn`, `phrase_done` e `replay` in `live_session_start`). Un comando per la casa si esegue e chiude con un suono breve (`DoneChime`), il resto apre la live. Contratto provvisorio, nomi e tempi in `QuickCommand` (`Protocol.kt`); con un server che non lo conosce la live parte come sempre. Solo test JVM, niente ancora sugli occhiali.
 
 ### Lente nera fra le manovre e un avvio solo per posto (dopo la prova su strada del 16/12)
 
@@ -450,3 +449,13 @@ Comando `casa` di glasses-remote (pulsante "Casa" della Web App del telecomando,
 - **Menu già aperto**: ok, si rinnova solo il suo tempo.
 - **CPU sveglia a menu aperto** (`homeWake`, da qualunque ingresso): a telefono bloccato e senza audio la chiusura dopo un minuto, le letture e i comandi resterebbero fermi con la CPU. Si lascia alla chiusura.
 - **Compatibilità**: un'app più vecchia risponde `unknown_cmd` e mostra "Comando non riconosciuto: aggiorna Jarvis"; la pagina dice di aggiornare. L'orologio non manda `casa`.
+
+## 0.11.0 (versionCode 26): comandi veloci prima della live
+
+Contratto in `ai-glasses/DESIGN-comandi-veloci-v2.md`, nomi e tempi in `QuickCommand` (`Protocol.kt`). Telefono e orologio passano a 0.11.0 (versionCode 26) ma non cambiano. Solo build e test JVM: niente ancora sugli occhiali né contro il server vero.
+
+- **Prima la frase, poi la live.** Il `live_start` degli occhiali dichiara `caps:["phrase","confirm_tap"]`. Con `live_listen` l'app manda all'orchestrator il buffer dal tap e poi il microfono, fino a `speech_end`. Un comando per la casa si esegue e chiude con un suono breve (`DoneChime`, solo se Jarvis non ha già parlato) e l'esito sulla lente; il resto, o il silenzio, apre la live con `replay` ("all" = all'hub tutto l'audio, "none" = solo quello detto dopo la frase, che arriva come testo in `offer_extra.request`).
+- **Conferma con la Neural Band.** `phrase_confirm` mostra la card sì/no della live, con gli stessi gesti e lo stesso blocco dei primi 800 ms. La risposta va all'orchestrator (`phrase_confirm_reply`), zittisce la domanda e chiude il microfono; il sì a voce resta valido.
+- **Zeri in testa.** I frame nulli prima che il microfono degli occhiali sia pronto non partono, al più per 1,5 s. Nel log "primo audio della frase N ms dopo live_listen": è il ritardo da misurare sugli occhiali.
+- **Annulla.** Finché la richiesta è in attesa il tasto della card dice "Annulla" invece di "Ho finito": il tocco manda `live_cancel`.
+- **Interruttore** in Impostazioni occhiali, Avvio (`GlassesPrefs.quickCommands`), acceso di default. Spento, o con un server che non li conosce, la live parte come nella 0.10.2.
