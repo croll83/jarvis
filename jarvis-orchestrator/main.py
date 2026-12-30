@@ -5002,6 +5002,75 @@ def _narrow_scope_by_device_type(location_id: str, scope_name: str, user_text: s
             "description": f"ambiguous in {scope_name}", "match_type": "ambiguous"}
 
 
+def _leggi_stanza(text: str, location_id: Optional[str], room: Optional[str]):
+    """stanze.leggi con le stanze vere della casa. Senza mappa non tocca niente."""
+    import stanze as st
+    try:
+        import router_model
+        case = {l.id: router_model.carica_bersagli(l.id).stanze for l in get_all_locations(enabled_only=True)}
+        return st.leggi(text, case.pop(location_id, []), room, [s for v in case.values() for s in v])
+    except Exception as e:
+        logger.warning(f"stanze di {location_id} non leggibili: {e}")
+        return st.Lettura(text)
+
+
+def _bersaglio_fra_omonime(target: dict, luogo, location_id: str, domain: Optional[str], text: str) -> dict:
+    """Ultima parola sulle stanze che si somigliano (vedi stanze.py), per qualunque router.
+
+    Stanza sicura: il bersaglio deve starci dentro. Famiglia nominata senza dire quale: si tiene
+    solo se il comando ha senso in una stanza sola, altrimenti si chiede. Un dispositivo chiamato
+    per nome ("il boiler del bagno") resta quello che e'."""
+    if not (luogo.stanza or luogo.tutte or luogo.dubbie):
+        return target
+    import router_model as rm
+    import stanze as st
+    from database import discover_entities_for_voice
+    ids = list(target.get("entity_ids") or [])
+    tipo = rm.tipo_nel_testo(text)
+    if tipo:
+        domini = set(tipo.domini)
+    elif re.search(r"\bluc[ei]\b", text.lower()):
+        domini = {"light"}
+    elif domain or ids:
+        domini = {domain or ids[0].split(".")[0]}
+    else:
+        return target
+    nomi = [luogo.stanza] if luogo.stanza else (luogo.tutte or luogo.dubbie)
+    per_stanza = {}
+    for nome in nomi:
+        dentro = [e for e in discover_entities_for_voice(location_id, nome, domain=None, visible_only=True)
+                  if (e.get("room") or "").strip().lower() == nome.lower() and e["entity_id"].split(".")[0] in domini]
+        if dentro:
+            per_stanza[nome] = dentro
+    if not per_stanza:
+        return target
+    # Le parole che non dicono ne' la stanza ne' il tipo: "lo specchio", "il boiler", "la doccia"
+    comuni = {w for n in nomi for w in n.lower().split()} | {luogo.capo}
+    proprie = {w for w in re.findall(r"[^\W\d_]{4,}", text.lower())
+               if w not in comuni and not rm.e_parola_di_tipo(w)}
+
+    def nominato(nome) -> bool:
+        return bool(proprie & set(re.findall(r"[^\W\d_]{4,}", str(nome or "").lower())))
+
+    fuori = not set(ids) & {e["entity_id"] for v in per_stanza.values() for e in v}
+    if ids and fuori and nominato(target.get("description")):
+        return target
+    chiamati = {n: [e for e in v if nominato(e["entity_name"])] for n, v in per_stanza.items()}
+    if any(chiamati.values()):
+        per_stanza = {n: v for n, v in chiamati.items() if v}
+    if luogo.stanza or luogo.tutte or len(per_stanza) == 1:
+        scelte = [e for v in per_stanza.values() for e in v]
+        if ids and set(ids) <= {e["entity_id"] for e in scelte} and not luogo.tutte:
+            return target
+        logger.info(f"Entity resolution [stanze]: {ids} → {[e['entity_id'] for e in scelte]} in {list(per_stanza)}")
+        return {"mode": "single" if len(scelte) == 1 else "bulk", "entity_ids": [e["entity_id"] for e in scelte],
+                "description": scelte[0]["entity_name"] if len(scelte) == 1
+                else f"{len(scelte)} dispositivi in {', '.join(per_stanza)}", "match_type": "stanza"}
+    logger.info(f"Entity resolution [stanze]: {luogo.capo!r} senza dire quale, chiedo fra {list(per_stanza)}")
+    return {"mode": "clarify", "entity_ids": [], "entity_names": list(per_stanza), "description": luogo.capo,
+            "match_type": "ambiguous", "clarify_message": st.domanda(luogo.capo, list(per_stanza))}
+
+
 def _resolve_home_control_target(
     location_id: str, domain: str, entity_name: str,
     room_hint: str = None, user_text: str = None, target_kind: str = None
@@ -6493,6 +6562,13 @@ async def process_jarvis_logic(text: str, context: dict):
     # rispondere — mandarla a un modello costa un secondo per riscoprire un
     # dato che ha in memoria, e con lo STT rovinato spesso non lo riscopre.
     router_data = _risolvi_coreferenza(text, speaker_id, location)
+    # "il bagno della cucina", "il bagno dei pannanzi": da qui in poi il testo ha il nome vero
+    if router_data is None:
+        text = _rm_scen.raddrizza_spegni(text)
+    _luogo = _leggi_stanza(text, location if router_data is None else None, context.get("room"))
+    if _luogo.testo != text:
+        logger.info(f"Stanza: {text[:80]!r} → {_luogo.testo[:80]!r}")
+        text = _luogo.testo
     if router_data is None:
         router_data = _comando_deterministico(text)
     if router_data is None:
@@ -6922,6 +6998,13 @@ async def process_jarvis_logic(text: str, context: dict):
                 target_kind=_target_kind
             )
 
+        if target_location == location and not payload.get("_antifurto") and not payload.get("_tasti"):
+            if _luogo.dubbie and (context.get("_capture") or {}).get("giro") and not _rm_scen.sembra_comando(text):
+                # "devo andare in bagno" e' una frase, non un comando
+                _segna_esito(context, "non_domotica", not_handled="nessun comando")
+                return
+            target = _bersaglio_fra_omonime(target, _luogo, target_location, domain, text)
+
         # ── CLARIFICATION: ambiguous entity → ask user to specify ──
         if target["mode"] == "clarify":
             response = target.get("clarify_message")
@@ -7285,6 +7368,11 @@ async def process_jarvis_logic(text: str, context: dict):
                         if _is_offline(_st):
                             offline_ids.append(eid)
                             offline_names.append(_ename(eid, _st))
+                    if _cap is not None and _cap.get("giro") and not offline_ids and not ha_params \
+                            and len(_gated) == len(target["entity_ids"]):
+                        import giro
+                        _cap["gia"] = giro.gia_cosi(_map_action_for_domain(action, _gated[0].split(".")[0]),
+                                                    {e: _states.get(e) for e in _gated}, target["description"])
                     if offline_ids:
                         logger.warning(
                             f"[{target_location}] pre-check: {len(offline_ids)} entità "
@@ -7392,6 +7480,9 @@ async def process_jarvis_logic(text: str, context: dict):
                         f"{mapped_action} NON inviato"
                     )
                 else:
+                    if _cap is not None and _cap.get("giro") and eid_domain in _STATEFUL_DOMAINS and not ha_params:
+                        import giro
+                        _cap["gia"] = giro.gia_cosi(mapped_action, {entity_id: _st}, target["description"])
                     _attrs_fc = ((_st or {}).get("attributes") or {}) if eid_domain in _STATEFUL_DOMAINS else {}
                     _calls = funzioni_casa.chiamate(eid_domain, mapped_action, entity_id, _attrs_fc, ha_params)
                     if _calls == []:
