@@ -6,16 +6,19 @@ import com.jarvis.voice.mobile.config.ControllerConfig
 import com.jarvis.voice.mobile.config.httpBaseUrl
 import com.jarvis.voice.mobile.live.LiveAudioPort
 import com.jarvis.voice.shared.HeadState
+import com.jarvis.voice.shared.audio.DoneChime
 import com.jarvis.voice.shared.audio.LiveAudio
 import com.jarvis.voice.shared.audio.TtsPlayer
 import com.jarvis.voice.shared.hub.CommandBuffer
 import com.jarvis.voice.shared.hub.HubClient
 import com.jarvis.voice.shared.hub.HubLiveStart
 import com.jarvis.voice.shared.hub.LiveGeo
+import com.jarvis.voice.shared.protocol.AudioFormat
 import com.jarvis.voice.shared.protocol.Codec
 import com.jarvis.voice.shared.protocol.EndReason
 import com.jarvis.voice.shared.protocol.LiveWake
 import com.jarvis.voice.shared.protocol.MsgType
+import com.jarvis.voice.shared.protocol.QuickCommand
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -34,6 +37,7 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
 import okio.ByteString.Companion.toByteString
+import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
@@ -64,6 +68,11 @@ import java.util.concurrent.atomic.AtomicLong
  * live_declined (salvo duplicate/voice_gate), timeout (con live_cancel) o hub che fallisce prima
  * dell'accept → subito lo [startTurn] di oggi: l'orchestrator con origine tap non ripiega.
  * Flag spento (o interruttore dell'app spento): il tap fa lo startTurn di oggi, identico.
+ *
+ * Comandi veloci prima della live ([quickCommands], DESIGN-comandi-veloci.md): il live_start dichiara
+ * `caps:["phrase"]` e l'orchestrator può ascoltare la frase prima di decidere:
+ *   live_listen → buffer dal tap e poi mic dal vivo sulla WS → speech_end → una di
+ *   phrase_done (comando eseguito) | phrase_turn (turno classico, esito dopo) | live_session_start.
  */
 class JarvisController(
     private val config: ControllerConfig,
@@ -76,6 +85,8 @@ class JarvisController(
     private val commandWindowMs: Long = COMMAND_WINDOW_MS,
     /** Frasi del modello sulla lente: al più una ogni tanto (C1, solo con `captions_phrase` preso). */
     private val phraseMinMs: Long = PHRASE_MIN_MS,
+    private val totalListenMs: Long = QuickCommand.TOTAL_LISTEN_MS,
+    private val holdMs: Long = QuickCommand.HOLD_MS,
 ) {
     private val tag = "JarvisController"
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -183,6 +194,12 @@ class JarvisController(
     /** Conferme a tocco dell'hub (thread di lettura dell'hub: solo cose brevi); null = ignorate. */
     @Volatile var confirmHandler: ConfirmHandler? = null
 
+    /**
+     * Comandi veloci prima della live, letto a ogni richiesta: false = `live_start` senza `caps` e
+     * messaggi nuovi ignorati, tutto come prima (telefono, watch).
+     */
+    @Volatile var quickCommands: () -> Boolean = { false }
+
     interface ConfirmHandler {
         fun onRequest(id: String, text: String, ttlS: Int)
         fun onDone(id: String, outcome: String)
@@ -229,22 +246,55 @@ class JarvisController(
     val liveVideoActive: Boolean get() = hub != null && hubVideo
 
     // ── Fase 3: tap che chiede la sessione hub ───────────────────────────────
-    private enum class Phase { ORCH, HUB }
+    private enum class Phase { ORCH, LISTEN, HUB }
 
     /**
      * Tap in attesa: [Phase.ORCH] = live_start mandato, attesa della risposta (2,5 s);
+     * [Phase.LISTEN] = l'orchestrator ascolta la frase (solo [quick], dal primo live_listen);
      * [Phase.HUB] = handshake con l'hub, fino all'accept. Il buffer del comando cresce dal tap
      * all'accept. Transizioni sotto hubLock.
      */
     /** [via]: da dove è partita (`via` di live_start e di offer_extra, [LiveWake.VIA_TAP] e gli altri). */
-    private class LivePending(val reqId: String, val t0: Long, val via: String) {
+    private class LivePending(
+        val reqId: String, val t0: Long, val via: String,
+        /** Comandi veloci accesi per questa richiesta. */
+        val quick: Boolean,
+        /** Ultimo turno dello storico prima della frase: quelli dopo sono suoi. */
+        var lastTurn: DialogTurn?,
+    ) {
         @Volatile var phase = Phase.ORCH
-        val buffer = CommandBuffer()
+        val buffer = CommandBuffer(if (quick) CommandBuffer.PHRASE_MAX_BYTES else CommandBuffer.DEFAULT_MAX_BYTES)
         @Volatile var captured = false
         @Volatile var timer: Job? = null
+
+        // ── comandi veloci, tutto sotto hubLock ──
+        /** I frame del mic vanno sulla WS: da live_listen a speech_end. */
+        var listening = false
+        /** Inizio della frase in corso e byte già mandati all'orchestrator, posizioni nel [buffer]. */
+        var segment = 0
+        var sent = 0
+        /** Primo byte del [buffer] che va all'hub (`replay`). */
+        var replayFrom = 0
+        var replayNone = false
+        /** Primo live_listen di questo ascolto, per il tetto dei rinnovi. */
+        var listenSince = 0L
+        /** C'è stato phrase_turn: il turno è già andato, niente classico nuovo se la live non parte. */
+        @Volatile var turned = false
+        /** Jarvis ha già parlato (TTS) dopo l'ultima frase. */
+        @Volatile var spoke = false
+        /** Cresce a ogni [disarm]: una scadenza già scattata riconosce di essere vecchia. */
+        var timerSeq = 0
+
+        fun disarm() { timer?.cancel(); timer = null; timerSeq++ }
     }
 
     @Volatile private var pending: LivePending? = null
+
+    /**
+     * Comando veloce passato al turno classico (phrase_turn), in attesa di phrase_done, della live o
+     * di una riprova. Mai insieme a [pending]: così gli eventi del turno valgono. Sotto hubLock.
+     */
+    @Volatile private var phraseHold: LivePending? = null
 
     /** Flag live_on_wake in memoria (device_id → valore); senza, quello persistito in config. */
     @Volatile private var liveFlag: Pair<String, Boolean>? = null
@@ -325,10 +375,13 @@ class JarvisController(
         if (hub != null) { endHubSession(null, EndReason.BUTTON); return }
         when (_state.value) {
             // tap su errore = ritenta
-            HeadState.IDLE, HeadState.ERROR -> when {
-                intent == TapIntent.ACTIVE_ONLY -> Log.i(tag, "tap a riposo (turno già finito): niente")
-                wantsLiveOnTap(intent) -> startLiveRequest(via)
-                else -> startTurn()
+            HeadState.IDLE, HeadState.ERROR -> {
+                dropHold("tap a riposo")
+                when {
+                    intent == TapIntent.ACTIVE_ONLY -> Log.i(tag, "tap a riposo (turno già finito): niente")
+                    wantsLiveOnTap(intent) -> startLiveRequest(via)
+                    else -> startTurn()
+                }
             }
             HeadState.LISTENING -> flush()          // secondo tap
             HeadState.THINKING, HeadState.SPEAKING -> bargeStop()
@@ -351,7 +404,8 @@ class JarvisController(
     fun endLiveSession() {
         scope.launch {
             val p = pending
-            if (p != null) abortPending(p, "ui") else endHubSession(null, EndReason.BUTTON)
+            if (p != null) abortPending(p, "ui")
+            else if (!dropHold("ui")) endHubSession(null, EndReason.BUTTON)
         }
     }
 
@@ -364,6 +418,7 @@ class JarvisController(
         val p = pending
         if (p != null) abortPending(p, "audio: $reason")   // live mai partita: live_cancel e a riposo
         else if (hub != null) endHubSession(null, reason)
+        else dropHold("audio: $reason")
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -400,6 +455,19 @@ class JarvisController(
             return
         }
         val p = pending
+        if (p != null && p.quick) {
+            // Sotto hubLock come live_listen, che manda prima il buffer: ordine e nessun frame perso
+            synchronized(hubLock) {
+                if (pending !== p) return
+                p.buffer.add(frame)
+                if (p.listening) {
+                    ws?.send(frame.toByteString())   // anche a buffer pieno
+                    p.sent = p.buffer.length
+                }
+            }
+            if (_state.value == HeadState.LISTENING) _amplitude.value = frameLevel(frame, LiveAudio.LIVE_LEVEL_BOOST)
+            return
+        }
         if (p != null) {
             // Attesa della risposta dell'orchestrator: il comando detto dopo il tap
             p.buffer.add(frame)
@@ -408,6 +476,7 @@ class JarvisController(
         }
         if (streaming) {
             ws?.send(frame.toByteString())
+            phraseHold?.buffer?.add(frame)   // riprova dopo trigger_listen: serve al replay della live
             _amplitude.value = frameLevel(frame)
         }
     }
@@ -450,8 +519,17 @@ class JarvisController(
         awaitingReady = false
         onLocalMicStop?.invoke()
         sendJson(JSONObject().put("type", MsgType.SPEAKER_STOP))
+        dropHold("turno fermato")
         localPlayer.stop()
         setState(HeadState.IDLE)
+    }
+
+    /** Turno classico fuori dal giro: mic e TTS spenti, stato invariato. */
+    private fun stopClassicAudio() {
+        streaming = false
+        awaitingReady = false
+        onLocalMicStop?.invoke()
+        localPlayer.stop()
     }
 
     private suspend fun ensureConnected() {
@@ -492,6 +570,7 @@ class JarvisController(
         touch()
         val msg = runCatching { JSONObject(text) }.getOrNull() ?: return
         val type = msg.optString("type")
+        if (type == MsgType.SPEECH_END && onPhraseSpeechEnd()) return
         // Sessione hub: il turn-loop dell'orchestrator è fuori dal giro, i suoi eventi di
         // turno non devono toccare stato/mic (altrimenti tts_done → IDLE e lo watch si chiude).
         // Stessa cosa con un tap in attesa della sessione live: nessun turno è stato chiesto.
@@ -503,6 +582,9 @@ class JarvisController(
             MsgType.WELCOME -> { updateLiveFlag(msg); flushPendingLiveEnd() }
             MsgType.LIVE_ON_WAKE -> updateLiveFlag(msg)
             MsgType.LIVE_DECLINED -> onLiveDeclined(msg.optString("req_id"), msg.optString("reason"))
+            MsgType.LIVE_LISTEN -> onLiveListen(msg)
+            MsgType.PHRASE_TURN -> onPhraseTurn(msg.optString("req_id"))
+            MsgType.PHRASE_DONE -> onPhraseDone(msg)
             MsgType.ANNOUNCE -> relayAnnounce(msg)
             MsgType.CONFIG_UPDATE -> {
                 val spk = msg.optString("speaker_type", "internal")
@@ -527,6 +609,7 @@ class JarvisController(
                 setState(HeadState.THINKING)
             }
             MsgType.TTS_START -> {
+                phraseHold?.spoke = true
                 if (remoteTtsWriter == null) localPlayer.start()
                 setState(HeadState.SPEAKING)
             }
@@ -539,12 +622,17 @@ class JarvisController(
                 if (!relayMode) onLocalMicStop?.invoke()
                 setState(HeadState.IDLE)
             }
-            MsgType.TRIGGER_LISTEN -> scope.launch {
-                // Multiturn: l'orchestrator manda trigger_listen ma il device sta ancora
-                // riproducendo la coda del TTS della domanda → attendo che finisca di suonare,
-                // altrimenti il mic la ricattura come risposta ("...intendi?").
-                delay(TRIGGER_LISTEN_DELAY_MS)
-                startTurn()
+            MsgType.TRIGGER_LISTEN -> {
+                // Comando veloce da ripetere: la risposta è una frase nuova nel suo buffer
+                val h = phraseHold
+                synchronized(hubLock) { h?.let(::newSegment) }
+                scope.launch {
+                    // Multiturn: l'orchestrator manda trigger_listen ma il device sta ancora
+                    // riproducendo la coda del TTS della domanda → attendo che finisca di suonare,
+                    // altrimenti il mic la ricattura come risposta ("...intendi?").
+                    delay(TRIGGER_LISTEN_DELAY_MS)
+                    if (h == null || phraseHold === h) startTurn()   // chiuso intanto (tap, live): niente turno
+                }
             }
             MsgType.LIVE_SESSION_START -> if (!onLiveSessionStartForRequest(msg)) when (val start = HubLiveStart.parse(msg)) {
                 HubLiveStart.Legacy -> {
@@ -630,6 +718,7 @@ class JarvisController(
             // Tap in attesa della sessione live senza orchestrator: niente live e niente classico
             // (fallirebbe anche lui); il live_cancel parte alla prossima connessione.
             pending?.let { abortPending(it, "ws persa", toIdle = false) }
+            dropHold("ws persa")
             // Sessione hub senza WS: l'orchestrator non potrebbe più chiuderla né sapere che
             // finisce. Si chiude qui; il live_session_end parte alla prossima connessione.
             if (hub != null) endHubSession(null, EndReason.ERROR)
@@ -644,6 +733,7 @@ class JarvisController(
             if (ws === webSocket) {
                 ws = null; streaming = false; awaitingReady = false
                 pending?.let { abortPending(it, "ws chiusa") }   // come onFailure
+                if (dropHold("ws chiusa")) { stopClassicAudio(); setState(HeadState.IDLE) }
                 if (hub != null) endHubSession(null, EndReason.ERROR)   // come onFailure
             }
         }
@@ -656,14 +746,11 @@ class JarvisController(
     private fun startHubSession(spec: HubLiveStart.Start, p: LivePending? = null) {
         if (hub != null) endHubSession(null, null)   // sessione precedente orfana
         // Chiudi il turno half-duplex in corso: da qui il mic lo gestisce la modalità live.
-        streaming = false
-        awaitingReady = false
-        onLocalMicStop?.invoke()
-        localPlayer.stop()
+        stopClassicAudio()
         if (liveAudio == null) {
             Log.w(tag, "sessione hub senza lato audio (service/relay non pronti)")
             sendLiveEnd(spec.callId, EndReason.ERROR)
-            if (p != null && takePending(p)) { releaseCapture(p); fallbackToClassic("lato audio assente"); return }
+            if (p != null && takePending(p)) { releaseCapture(p); fallbackToClassic("lato audio assente", p); return }
             setState(HeadState.IDLE)
             return
         }
@@ -699,7 +786,8 @@ class JarvisController(
             if (p != null) {
                 if (pending !== p) return   // annullato nel frattempo (tap, timeout)
                 p.phase = Phase.HUB
-                p.timer?.cancel(); p.timer = null
+                p.listening = false
+                p.disarm()
             }
             hub = client; hubAudioOn = false
             hubSpec = spec; hubAccepted = false
@@ -720,7 +808,11 @@ class JarvisController(
     }
 
     private fun decideCommand(p: LivePending): Boolean {
-        val command = p.buffer.awaitCommand(p.t0 + commandWindowMs)
+        val command = when {
+            p.replayNone -> false   // l'audio detto non va all'hub: per Gemini non c'è nessun comando
+            p.replayFrom > 0 -> CommandBuffer.speechMs(p.buffer.from(p.replayFrom)) >= CommandBuffer.DEFAULT_MIN_SPEECH_MS
+            else -> p.buffer.awaitCommand(p.t0 + commandWindowMs)
+        }
         Log.i(tag, "buffer del comando ${p.buffer.length / CommandBuffer.BYTES_PER_MS} ms, " +
             "parlato ${p.buffer.speechMs()} ms → command=$command (req ${p.reqId})")
         return command
@@ -734,6 +826,7 @@ class JarvisController(
         val c: HubClient
         val spec: HubLiveStart.Start?
         val accepted: Boolean
+        var request: LivePending? = null
         synchronized(hubLock) {
             c = hub ?: return
             if (expected != null && c !== expected) return
@@ -741,7 +834,7 @@ class JarvisController(
             hubAudioOn = false
             spec = hubSpec; hubSpec = null
             accepted = hubAccepted; hubAccepted = false
-            pending?.let { p -> if (p.phase == Phase.HUB) { pending = null; p.timer?.cancel(); p.timer = null } }
+            pending?.let { p -> if (p.phase == Phase.HUB) { pending = null; p.disarm(); request = p } }
             c.end()   // "ended" all'hub, no-op se ha già chiuso lui
             // Sotto hubLock come lo start() dell'accept: uno stop tardivo non può spegnere
             // il lato audio di una sessione nuova. Idempotente (anche dopo il solo prepare()).
@@ -769,7 +862,7 @@ class JarvisController(
             }
             sendLiveEnd(c.callId, reason, c.rejectDetail)
             if (hub == null) {
-                if (EndReason.awaitsFallback(c.callId, reason)) fallbackToClassic("hub: $reason")
+                if (EndReason.awaitsFallback(c.callId, reason)) fallbackToClassic("hub: $reason", request)
                 else setState(HeadState.IDLE)
             }
             return
@@ -901,8 +994,8 @@ class JarvisController(
                     val p = pending
                     if (p != null && p.phase == Phase.HUB) {
                         pending = null
-                        p.timer?.cancel(); p.timer = null
-                        primedMs = client.prime(p.buffer.snapshot()) / CommandBuffer.BYTES_PER_MS
+                        p.disarm()
+                        primedMs = client.prime(p.buffer.from(p.replayFrom), keep = p.quick) / CommandBuffer.BYTES_PER_MS
                     }
                 }
                 hubAudioOn = started
@@ -1002,19 +1095,18 @@ class JarvisController(
     private suspend fun startLiveRequest(via: String) {
         ensureConnected()
         if (ws == null) return   // connessione fallita: ensureConnected ha già segnalato
-        val p = LivePending(newReqId(), System.currentTimeMillis(), via)
+        val p = LivePending(newReqId(), System.currentTimeMillis(), via, quickCommands(), _history.value.lastOrNull())
         synchronized(hubLock) { pending = p }
         onLiveRequest?.invoke()
         // Mic della modalità live subito (watch: PATH_LIVE start, mai il mic di oggi): il comando
         // detto dopo il tap finisce nel buffer
-        p.captured = liveAudio?.capture() == true
-        if (!p.captured) Log.w(tag, "live_start senza buffer del comando (mic non disponibile)")
-        if (pending !== p) { releaseCapture(p); return }   // annullato mentre partiva il mic
+        if (!captureFor(p)) return
         // Watch: CONNECTING, non LISTENING, così non apre il mic di oggi prima di PATH_LIVE
         setState(if (relayMode) HeadState.CONNECTING else HeadState.LISTENING)
         val sent = ws?.send(
             JSONObject().put("type", MsgType.LIVE_START).put("req_id", p.reqId).put("trigger", LiveWake.TRIGGER_TAP)
                 .put("via", p.via)
+                .apply { if (p.quick) put(QuickCommand.CAPS, JSONArray().put(QuickCommand.CAP_PHRASE)) }
                 .toString()
         ) == true
         if (!sent) {
@@ -1042,44 +1134,66 @@ class JarvisController(
      */
     private fun onLiveSessionStartForRequest(msg: JSONObject): Boolean {
         val reqId = msg.optString("req_id")
-        val p = pending
+        val held = phraseHold
         if (reqId.isEmpty()) {
-            if (p != null) abortPending(p, "live_session_start senza req_id", toIdle = false)
+            pending?.let { abortPending(it, "live_session_start senza req_id", toIdle = false) }
+            dropHold("live_session_start senza req_id")
             return false
         }
-        if (p == null || p.reqId != reqId || p.phase != Phase.ORCH) {
+        // Dopo phrase_turn: la richiesta torna in attesa
+        val resumed = held != null && held.reqId == reqId && resumeHold(held)
+        val p = pending
+        if (p == null || p.reqId != reqId || p.phase == Phase.HUB) {
             Log.i(tag, "live_session_start per req $reqId ignorato (in attesa: ${p?.reqId ?: "-"})")
             return true
         }
+        val phase = p.phase
+        if (resumed) stopClassicAudio()
         when (val start = HubLiveStart.parse(msg)) {
-            is HubLiveStart.Start -> startHubSession(start, p)
+            is HubLiveStart.Start -> {
+                if (p.quick) setReplay(p, msg.optString(QuickCommand.REPLAY))
+                // Mic della live di nuovo acceso, in parallelo all'handshake
+                if (resumed) scope.launch { captureFor(p) }
+                startHubSession(start, p)
+            }
             is HubLiveStart.Invalid -> {
                 Log.w(tag, "live_session_start (req $reqId) non valido: ${start.reason}")
-                if (!takePending(p, Phase.ORCH)) return true
+                if (!takePending(p, phase)) return true
                 releaseCapture(p)
                 if (start.callId.isNotEmpty()) sendLiveEnd(start.callId, start.reason) else sendLiveCancel(reqId)
-                fallbackToClassic("live_session_start non valido")
+                fallbackToClassic("live_session_start non valido", p)
             }
             HubLiveStart.Legacy -> {
                 // Risposta a un live_start senza backend hub: non prevista, come il wakeword-server
-                if (!takePending(p, Phase.ORCH)) return true
+                if (!takePending(p, phase)) return true
                 releaseCapture(p)
                 sendLiveCancel(reqId)
-                fallbackToClassic("live_session_start senza hub")
+                fallbackToClassic("live_session_start senza hub", p)
             }
         }
         return true
     }
 
     private fun onLiveDeclined(reqId: String, reason: String) {
+        val h = phraseHold
+        if (h != null && h.reqId == reqId) {
+            // Il turno classico c'è già stato: a riposo, ma una risposta che suona finisce
+            if (!takeHold(h)) return
+            Log.i(tag, "live_declined ($reason) dopo phrase_turn: niente live")
+            if (_state.value != HeadState.SPEAKING && _state.value != HeadState.IDLE) {
+                stopClassicAudio()
+                setState(HeadState.IDLE)
+            }
+            return
+        }
         val p = pending
-        if (p == null || p.reqId != reqId || p.phase != Phase.ORCH) {
+        if (p == null || p.reqId != reqId || p.phase == Phase.HUB) {
             Log.i(tag, "live_declined per req $reqId ignorato")
             return
         }
-        if (!takePending(p, Phase.ORCH)) return
+        if (!takePending(p, p.phase)) return
         releaseCapture(p)
-        if (reason in LiveWake.SILENT_DECLINES) {
+        if (reason in LiveWake.SILENT_DECLINES || p.turned) {
             Log.i(tag, "live_declined ($reason): a riposo senza turno classico")
             setState(HeadState.IDLE)
         } else {
@@ -1097,7 +1211,7 @@ class JarvisController(
         synchronized(hubLock) {
             if (pending !== p) return
             pending = null
-            p.timer?.cancel(); p.timer = null
+            p.disarm()
             wasHub = p.phase == Phase.HUB
             if (wasHub) {
                 hub?.end()
@@ -1118,21 +1232,229 @@ class JarvisController(
         if (pending !== p) return false
         if (phase != null && p.phase != phase) return false
         pending = null
-        p.timer?.cancel(); p.timer = null
+        p.disarm()
         true
     }
 
-    /** Spegne il mic acceso al tap, se nessuna sessione hub lo ha preso in carico. */
+    /** Accende il mic della live per [p]. false = richiesta chiusa mentre partiva (mic già rispento). */
+    private fun captureFor(p: LivePending): Boolean {
+        p.captured = liveAudio?.capture() == true
+        if (!p.captured) Log.w(tag, "richiesta live ${p.reqId} senza buffer del comando (mic non disponibile)")
+        if (pending !== p) { releaseCapture(p); return false }
+        return true
+    }
+
+    /** Spegne il mic acceso al tap, se nessuna sessione hub (o richiesta nuova) lo ha preso in carico. */
     private fun releaseCapture(p: LivePending) {
         if (!p.captured) return
-        synchronized(hubLock) { if (hub == null) liveAudio?.stop() }
+        synchronized(hubLock) { if (hub == null && pending == null) liveAudio?.stop() }
     }
 
     /** Ripiego: il turno classico di oggi, subito (con origine tap l'orchestrator non ripiega). */
-    private fun fallbackToClassic(why: String) {
-        Log.i(tag, "live dal tap non disponibile ($why): turno classico")
+    private fun fallbackToClassic(why: String, p: LivePending? = null) {
         liveSession = false
+        if (p?.turned == true) {
+            Log.w(tag, "live non disponibile ($why) dopo phrase_turn: niente turno classico nuovo")
+            flashError("La live non è partita. Riprova.")
+            return
+        }
+        Log.i(tag, "live dal tap non disponibile ($why): turno classico")
         scope.launch { startTurn() }
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Comandi veloci prima della live (DESIGN-comandi-veloci.md)
+    // ─────────────────────────────────────────────────────────────────────────
+
+    /** "Ti ascolto": primo ascolto, rinnovo del timer o (retry) una frase nuova. */
+    private fun onLiveListen(msg: JSONObject) {
+        val reqId = msg.optString("req_id")
+        val retry = msg.optBoolean(QuickCommand.RETRY)
+        val maxMs = msg.optLong(QuickCommand.MAX_MS, QuickCommand.MAX_LISTEN_MS)
+            .coerceIn(QuickCommand.MIN_LISTEN_MS, QuickCommand.MAX_LISTEN_MS)
+        val p = pending
+        val h = phraseHold
+        when {
+            p != null && p.quick && p.reqId == reqId -> listen(p, maxMs, retry)
+            h != null && h.reqId == reqId && retry -> {
+                val tail = if (h.spoke) TRIGGER_LISTEN_DELAY_MS else 0L
+                if (!resumeHold(h)) return
+                synchronized(hubLock) { newSegment(h) }
+                scope.launch {
+                    delay(tail)   // la coda del TTS non deve finire nella frase nuova
+                    if (pending !== h) return@launch
+                    stopClassicAudio()
+                    if (captureFor(h)) listen(h, maxMs)
+                }
+            }
+            else -> Log.i(tag, "live_listen per req $reqId ignorato (in attesa: ${p?.reqId ?: h?.reqId ?: "-"})")
+        }
+    }
+
+    /** Manda all'orchestrator quello che non ha ancora sentito; da qui [feedMicFrame] continua dal vivo. */
+    private fun listen(p: LivePending, maxMs: Long, retry: Boolean = false): Unit = synchronized(hubLock) {
+        if (pending !== p || p.phase == Phase.HUB) return
+        val now = System.currentTimeMillis()
+        if (retry && p.phase == Phase.LISTEN) newSegment(p)
+        p.phase = Phase.LISTEN
+        if (p.listenSince == 0L) p.listenSince = now
+        val audio = p.buffer.from(p.sent)
+        for (off in audio.indices step AudioFormat.FRAME_BYTES) {
+            ws?.send(audio.toByteString(off, minOf(AudioFormat.FRAME_BYTES, audio.size - off)))
+        }
+        p.sent += audio.size
+        p.listening = true
+        armTimer(p, minOf(maxMs, p.listenSince + totalListenMs - now)) {
+            Log.w(tag, "nessuna decisione sulla frase della richiesta ${p.reqId}: annullata")
+            releaseCapture(p)
+            sendLiveCancel(p.reqId)
+            // Non il turno classico: ha già parlato, un microfono riaperto in silenzio confonde
+            flashError("Jarvis non ha risposto. Riprova.")
+        }
+        setState(HeadState.LISTENING)
+        Log.i(tag, "live_listen req ${p.reqId}: ${audio.size / CommandBuffer.BYTES_PER_MS} ms dal buffer, poi dal vivo")
+    }
+
+    /** Fine della frase in ascolto: da qui i frame restano nel buffer. false = non è la nostra. */
+    private fun onPhraseSpeechEnd(): Boolean = synchronized(hubLock) {
+        val p = pending ?: return false
+        if (!p.listening) return false
+        p.listening = false
+        setState(HeadState.THINKING)
+        true
+    }
+
+    /** Da qui è un turno classico: il mic della live si spegne e la richiesta resta da parte. */
+    private fun onPhraseTurn(reqId: String) {
+        synchronized(hubLock) {
+            val p = pending
+            if (p == null || !p.quick || p.reqId != reqId || p.phase == Phase.HUB) {
+                Log.i(tag, "phrase_turn per req $reqId ignorato (in attesa: ${p?.reqId ?: "-"})")
+                return
+            }
+            pending = null
+            phraseHold = p
+            p.turned = true
+            p.listening = false
+            if (p.captured) liveAudio?.stop()
+            p.captured = false
+            armTimer(p, holdMs) {
+                Log.w(tag, "nessun esito per la richiesta ${p.reqId} in $holdMs ms")
+                sendLiveCancel(p.reqId)
+            }
+            setState(HeadState.THINKING)
+        }
+        Log.i(tag, "phrase_turn req $reqId: turno classico")
+    }
+
+    /** Comando finito: suono (solo se Jarvis non ha già parlato) ed esito sulla lente. Il testo mai nel log. */
+    private fun onPhraseDone(msg: JSONObject) {
+        val reqId = msg.optString("req_id")
+        val p = (pending ?: phraseHold)?.takeIf { it.quick && it.reqId == reqId && it.phase != Phase.HUB }
+        if (p == null || !(takePending(p) || takeHold(p))) {
+            Log.i(tag, "phrase_done per req $reqId ignorato")
+            return
+        }
+        releaseCapture(p)
+        val ok = msg.optBoolean(QuickCommand.OK)
+        val text = if (msg.isNull(QuickCommand.TEXT)) "" else msg.optString(QuickCommand.TEXT).trim()
+        val speaking = _state.value == HeadState.SPEAKING
+        Log.i(tag, "phrase_done req $reqId: ok=$ok${if (speaking) ", il TTS suona ancora" else ""}")
+        if (ok || speaking) showOutcome(p, text, if (ok) "Fatto" else "Non riuscito")
+        if (speaking) return   // a riposo ci porta il suo tts_done
+        streaming = false
+        awaitingReady = false
+        onLocalMicStop?.invoke()
+        if (!ok) { flashError(text.ifEmpty { "Non riuscito" }); return }
+        if (!p.spoke) playDone()
+        setState(HeadState.IDLE)
+    }
+
+    /** Esito nello storico, da dove la lente prende l'ultima risposta. Senza [text] non copre quella già data. */
+    private fun showOutcome(p: LivePending, text: String, default: String) {
+        val list = _history.value
+        val last = list.lastOrNull()?.takeIf { it !== p.lastTurn }   // solo il turno di questa frase
+        when {
+            last != null && last.jarvis == null -> _history.value = list.dropLast(1) + last.copy(jarvis = text.ifEmpty { default })
+            last != null && (text.isEmpty() || text == last.jarvis) -> Unit
+            else -> _history.value = (list + DialogTurn(jarvis = text.ifEmpty { default })).takeLast(MAX_HISTORY)
+        }
+    }
+
+    private fun playDone() {
+        val remote = remoteTtsWriter
+        if (remote != null) { remote(DoneChime.pcm); return }
+        scope.launch {   // la scrittura blocca finché suona
+            localPlayer.start()
+            localPlayer.write(DoneChime.pcm)
+        }
+    }
+
+    /**
+     * Quale audio va all'hub, più quello detto durante l'handshake. Senza un valore valido: tutto,
+     * oppure niente dopo phrase_turn (un comando già partito non va rieseguito da Gemini).
+     */
+    private fun setReplay(p: LivePending, replay: String) = synchronized(hubLock) {
+        val r = when (replay) {
+            QuickCommand.REPLAY_ALL, QuickCommand.REPLAY_LAST, QuickCommand.REPLAY_NONE -> replay
+            else -> if (p.turned) QuickCommand.REPLAY_NONE else QuickCommand.REPLAY_ALL
+        }
+        p.replayNone = r == QuickCommand.REPLAY_NONE
+        p.replayFrom = when (r) {
+            QuickCommand.REPLAY_ALL -> 0
+            QuickCommand.REPLAY_LAST -> p.segment
+            else -> p.buffer.length
+        }
+    }
+
+    /** Sotto hubLock: comincia una frase nuova; se serve l'audio più vecchio le fa posto. */
+    private fun newSegment(p: LivePending) {
+        p.buffer.keepLast(CommandBuffer.PHRASE_MAX_BYTES / 2)
+        p.segment = p.buffer.length
+        p.sent = p.segment
+        p.spoke = false
+        p.lastTurn = _history.value.lastOrNull()
+    }
+
+    /**
+     * Sotto hubLock: scadenza della fase di [p], che chiude la richiesta e poi chiama [onExpired].
+     * Ogni passaggio di fase o rinnovo la annulla ([LivePending.disarm]), anche se sta già scattando.
+     */
+    private fun armTimer(p: LivePending, ms: Long, onExpired: () -> Unit) {
+        p.disarm()
+        val seq = p.timerSeq
+        p.timer = scope.launch {
+            delay(ms)
+            val ours = synchronized(hubLock) { p.timerSeq == seq && (takePending(p) || takeHold(p)) }
+            if (ours) onExpired()
+        }
+    }
+
+    /** Toglie [h] se è ancora il comando veloce da parte. */
+    private fun takeHold(h: LivePending): Boolean = synchronized(hubLock) {
+        if (phraseHold !== h) return false
+        phraseHold = null
+        h.disarm()
+        true
+    }
+
+    /** Rinuncia al comando veloce da parte (tap, stop, richiesta nuova, WS caduta): live_cancel. false = non c'era. */
+    private fun dropHold(why: String): Boolean {
+        val h = phraseHold ?: return false
+        if (!takeHold(h)) return false
+        Log.i(tag, "comando veloce ${h.reqId} chiuso ($why)")
+        sendLiveCancel(h.reqId)
+        return true
+    }
+
+    /** Dopo phrase_turn arriva la live o una riprova: [h] torna in attesa. false = chiuso nel frattempo. */
+    private fun resumeHold(h: LivePending): Boolean = synchronized(hubLock) {
+        if (!takeHold(h)) return false
+        pending = h
+        h.phase = Phase.LISTEN
+        h.listenSince = 0L
+        setState(HeadState.THINKING)
+        true
     }
 
     /** announce{call_id,text,urgent} dall'orchestrator (19.12 D6): all'hub, lo legge Gemini. */
@@ -1342,7 +1664,7 @@ class JarvisController(
         while (true) {
             delay(1_000)
             if (ws == null) continue
-            if (liveSession || _state.value != HeadState.IDLE) { touch(); continue }
+            if (liveSession || phraseHold != null || _state.value != HeadState.IDLE) { touch(); continue }
             if (System.currentTimeMillis() - lastActivity.get() > config.ttlMillis) {
                 closeConnection("idle > ${config.ttlMillis}ms")
             }
