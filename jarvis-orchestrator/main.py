@@ -7,7 +7,9 @@ JARVIS Core Orchestrator
 
 from ai_agent_routing import RoutingError, select_target
 import asyncio
+import json
 import os
+import struct
 import time
 import re
 import uuid
@@ -1260,6 +1262,7 @@ class LiveSession:
     # quale audio il peer deve ridare all'hub ("all" | "none")
     richiesta: Optional[dict] = None
     replay: Optional[str] = None
+    preparata: bool = False               # l'hub ha gia' aperto Gemini per questo call_id (_hub_prepara)
 
 
 _live_sessions: Dict[str, LiveSession] = {}
@@ -1478,6 +1481,33 @@ def _hub_live_session_payload(session: LiveSession) -> dict:
     return payload
 
 
+async def _hub_messaggio(msg: dict, dopo: Optional[asyncio.Task] = None) -> None:
+    """Un messaggio all'hub fuori da ogni sessione (prewarm, prewarm_cancel). Facoltativo: se non
+    arriva la sessione si apre come sempre. `dopo`: il messaggio che deve arrivare prima."""
+    if dopo is not None:
+        await asyncio.wait({dopo})
+    try:
+        async with asyncio.timeout(1.0):
+            _, w = await asyncio.open_connection(config.VOICE_LIVE_HUB_HOST, config.VOICE_LIVE_HUB_PORT)
+            try:
+                dati = json.dumps(msg, separators=(",", ":")).encode()
+                w.write(struct.pack(">BI", 1, len(dati)) + dati)  # 1 = messaggio JSON
+                await w.drain()
+            finally:
+                w.close()
+    except Exception as e:
+        logger.warning(f"🎙️ {msg.get('type')} all'hub non arrivato: {type(e).__name__} {e}")
+
+
+def _hub_prepara(session: LiveSession) -> asyncio.Task:
+    """Mentre si ascolta la prima frase l'hub apre gia' Gemini per la sessione che puo' seguire: se la
+    frase e' un comando per la casa si butta via (prewarm_cancel), altrimenti e' pronta."""
+    p = _hub_live_session_payload(session)
+    return _spawn_live_bg(_hub_messaggio({
+        "type": "prewarm", "device_id": session.device_id,
+        **{k: p[k] for k in ("call_id", "profile", "name", "location_id", "room", "offer_extra")}}))
+
+
 def _hub_offer_extra(session: LiveSession) -> dict:
     """Campi opachi per l'offer all'hub.
 
@@ -1515,6 +1545,7 @@ async def start_live_session(
     via: Optional[str] = None,
     richiesta: Optional[dict] = None,
     replay: Optional[str] = None,
+    call_id: Optional[str] = None,
 ) -> LiveSession:
     """Registra una sessione live e dice al device di aprire la connessione all'hub.
 
@@ -1527,7 +1558,7 @@ async def start_live_session(
         speaker_name=speaker_name,
         location_id=location_id,
         room=room,
-        hub_call_id=uuid.uuid4().hex[:8],
+        hub_call_id=call_id or uuid.uuid4().hex[:8],
         origin=origin,
         req_id=req_id,
         identified=_speaker_known(speaker_id, speaker_name),
@@ -1536,6 +1567,7 @@ async def start_live_session(
         via=via,
         richiesta=richiesta,
         replay=replay,
+        preparata=bool(call_id),
     )
     _prev = _live_sessions.get(device_id)
     _live_sessions[device_id] = session
@@ -1777,6 +1809,9 @@ def _drop_hub_session_silently(device_id: str, session: "LiveSession", reason: s
         _live_sessions.pop(device_id, None)
     logger.info(f"🎙️ Sessione hub {session.hub_call_id} ({session.origin}) di {device_id} tolta "
                 f"in silenzio: {reason}")
+    if session.preparata and not session.active:
+        # Se il peer non si e' mai presentato l'hub la tiene ancora aperta; altrimenti non fa niente
+        _spawn_live_bg(_hub_messaggio({"type": "prewarm_cancel", "call_id": session.hub_call_id}))
     if session.muted or device_id in _room_mute_tasks:
         _spawn_live_bg(_end_room_mute(device_id, reason))
 
@@ -1882,7 +1917,7 @@ async def handle_live_start(device_id: str, msg: dict) -> None:
 
     req = LiveRequest(device_id=device_id, req_id=req_id, trigger=trigger, started_at=t0)
     _live_requests[device_id] = req
-    g = None
+    g = pronta = preparo = None
     try:
         if col_giro and giro.CAP_FRASE in caps:
             # L'ascolto parte subito, il voice ID sul pre-roll gli gira accanto
@@ -1925,6 +1960,11 @@ async def handle_live_start(device_id: str, msg: dict) -> None:
             return
         passaggio = None
         if g is not None:
+            pronta = LiveSession(
+                device_id=device_id, user_id=speaker_id, speaker_name=speaker_name, location_id=location, room=room,
+                hub_call_id=uuid.uuid4().hex[:8], origin=trigger, req_id=req_id,
+                identified=_speaker_known(speaker_id, speaker_name), via=via)
+            preparo = _hub_prepara(pronta)
             passaggio = await giro.verdetto(g, (config.GIRO_FRASE_MAX_MS + 6000) / 1000)
             if _live_requests.get(device_id) is not req or req.cancelled:
                 return
@@ -1953,8 +1993,10 @@ async def handle_live_start(device_id: str, msg: dict) -> None:
             location_id=location, room=room, origin=trigger, req_id=req_id,
             command=bool(msg.get("command")), requested_at=t0, via=via,
             richiesta=passaggio.richiesta if passaggio else None,
-            replay=passaggio.replay if passaggio else None)
+            replay=passaggio.replay if passaggio else None,
+            call_id=pronta.hub_call_id if pronta else None)
         if _live_sessions.get(device_id) is session:
+            pronta = None  # la prende l'offer del peer
             logger.info(f"🎙️ live_start {device_id} ({trigger}{via_log}, req={req_id}) -> live_session_start "
                         f"call_id={session.hub_call_id} speaker={speaker_name} "
                         f"identified={session.identified} in {int((time.monotonic() - t0) * 1000)}ms")
@@ -1967,6 +2009,8 @@ async def handle_live_start(device_id: str, msg: dict) -> None:
             _live_requests.pop(device_id, None)
         if g is not None and g.davanti:
             g.annulla("live_start chiuso")
+        if pronta is not None:
+            _spawn_live_bg(_hub_messaggio({"type": "prewarm_cancel", "call_id": pronta.hub_call_id}, preparo))
 
 
 async def handle_live_cancel(device_id: str, req_id: Optional[str]) -> bool:

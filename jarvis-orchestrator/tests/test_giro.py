@@ -132,6 +132,25 @@ class Ascolto(unittest.TestCase):
         self.assertEqual(s.fine, "tetto")
         self.assertLess(ms, 7100)
 
+    def test_se_la_rete_si_ferma_vale_l_orologio(self):
+        def ferma(voce, secondi_fa, audio_fa=None):
+            s, _ = self.ascolta(voce, giro.Limiti(2500, 7000))
+            s._created_at -= secondi_fa
+            s._last_audio_at = None if audio_fa is None else wsh.time.time() - audio_fa
+            return s, s.rete_ferma(500, 2000, 3000)
+        self.assertIsNone(ferma([], 2.8)[1])
+        self.assertEqual(ferma([], 3.1)[1], "silenzio", "mai arrivato niente")
+        self.assertEqual(ferma([0] * 20, 3.1, 0.6)[1], "silenzio", "arrivava e si e' fermato")
+        self.assertIsNone(ferma([0] * 50, 3.1, 0.0)[1], "microfono partito tardi: l'audio scorre")
+        self.assertEqual(ferma([0] * 50, 5.6, 0.0)[1], "silenzio", "a singhiozzo")
+        self.assertIsNone(ferma([1] * 40, 9, 1.0)[1], "sta parlando")
+        self.assertEqual(ferma([1] * 40, 9, 2.1)[1], "audio fermo")
+        self.assertEqual(ferma([1] * 40, 10.1, 0.1)[1], "tetto", "a singhiozzo mentre parla")
+        self.assertIsNone(ferma([1] * 40 + [0] * 80, 11, 9)[1], "la frase e' gia' finita")
+        s, _ = ferma([], 9)
+        s._closed = True
+        self.assertIsNone(s.rete_ferma(500, 2000, 3000))
+
     def test_un_si_secco_si_sente_solo_nella_conferma(self):
         voce = [0] * 20 + [1] * 5 + [0] * 200
         self.assertEqual(self.ascolta(voce, giro.Limiti(6000, 6000, 120))[0].fine, "frase")
@@ -154,7 +173,7 @@ class Ascolto(unittest.TestCase):
         self.assertEqual(sentito[1] % 512, 0)
 
 
-class Giro(_Base):
+class _ConGiro(_Base):
     """Dal live_start (o dall'audio_start) alla fine, con i messaggi veri verso il device."""
 
     async def asyncSetUp(self):
@@ -165,7 +184,8 @@ class Giro(_Base):
             (main, "transcribe_audio"), (main, "normalize_stt_text"), (main, "build_speaker_context"),
             (main, "restore_speaker"), (main, "_handle_ai_agent_voice"), (main, "watch_scenario_run"),
             (internal_tts, "speak_to_device"), (internal_tts, "suona_bip"), (config, "GIRO_A_TURNI"),
-            (config, "GIRO_ESCLUSI"), (wsh, "_new_vad_instance"), (giro, "GIRO_FERMO_S"))]
+            (config, "GIRO_ESCLUSI"), (main, "_hub_messaggio"), (config, "GIRO_ATTESA_VOCE_MS"),
+            (config, "GIRO_MARGINE_RETE_MS"), (wsh, "_new_vad_instance"), (giro, "GIRO_FERMO_S"))]
         wsh._new_vad_instance = lambda: (lambda _c: 0.0)
 
         async def stt(_pcm):
@@ -191,6 +211,14 @@ class Giro(_Base):
         async def suona(dev, bluetooth=False):
             self.bip.append(bluetooth)
             return True
+
+        self.hub = []
+
+        async def hub(msg, dopo=None):
+            if dopo is not None:
+                await asyncio.wait({dopo})
+            self.hub.append(msg)
+        main._hub_messaggio = hub
 
         def voce(_audio, _tipo, **_k):
             u = main.get_user_by_id(self.chi) if self.chi else None
@@ -248,7 +276,8 @@ class Giro(_Base):
 
     async def fermo(self):
         for _ in range(600):
-            if not [t for t in giro._task if not t.done() and "_scade" not in repr(t)]:
+            if not [t for t in giro._task if not t.done() and "_scade" not in repr(t)
+                    and "_sorveglia" not in repr(t)]:
                 break
             await asyncio.sleep(0.005)
         if getattr(self, "compito", None) and giro.corrente(DEV) is None:
@@ -261,6 +290,8 @@ class Giro(_Base):
     def aperta(self):
         return self.ws.of("live_session_start")
 
+
+class Giro(_ConGiro):
     # -- comandi --
     async def test_luce_bip_e_a_riposo(self):
         with Fakes(casa("turn_on")) as f:
@@ -816,6 +847,54 @@ class Giro(_Base):
             await self.dice("accendi la luce")
         self.assertIsNone(giro.corrente(DEV))
         self.assertEqual(len(self.aperta()), 1)
+
+
+class LivePronta(_ConGiro):
+    """Gemini si apre mentre si ascolta: l'hub la prepara, un comando per la casa la butta via."""
+
+    async def test_a_gemini_con_la_sessione_preparata(self):
+        await self.wake()
+        await self.settle()
+        self.assertEqual([m["type"] for m in self.hub], ["prewarm"])
+        p = self.hub[0]
+        self.assertEqual((p["device_id"], p["profile"], p["name"]), (DEV, "hermes-marco", "Marco"))
+        await self.tace()
+        await self.settle()
+        start = self.ws.of("live_session_start")[0]
+        for k in ("call_id", "profile", "name", "location_id", "room", "offer_extra"):
+            self.assertEqual(start[k], p[k], k)
+        self.assertEqual(len(self.hub), 1, "la chiude chi la usa")
+
+    async def test_annullata_dal_peer(self):
+        await self.wake()
+        await main.handle_live_cancel(DEV, "r1")
+        await asyncio.wait({self.compito}, timeout=1)
+        await self.settle()
+        self.assertEqual([m["type"] for m in self.hub], ["prewarm", "prewarm_cancel"])
+        self.assertEqual(self.hub[0]["call_id"], self.hub[1]["call_id"])
+
+    async def test_il_peer_rinuncia_prima_di_presentarsi_all_hub(self):
+        await self.wake()
+        await self.tace()
+        await main.handle_live_cancel(DEV, "r1")
+        await self.settle()
+        self.assertEqual([m["type"] for m in self.hub], ["prewarm", "prewarm_cancel"])
+        self.assertEqual(self.hub[0]["call_id"], self.hub[1]["call_id"])
+
+    async def test_un_comando_la_butta_via(self):
+        await self.wake()
+        await self.dice("annulla")
+        await self.settle()
+        self.assertEqual([m["type"] for m in self.hub], ["prewarm", "prewarm_cancel"])
+        self.assertEqual(self.ws.of("live_session_start"), [])
+
+    async def test_senza_audio_apre_lo_stesso(self):
+        config.GIRO_ATTESA_VOCE_MS, config.GIRO_MARGINE_RETE_MS = 100, 100
+        await self.wake()
+        await asyncio.wait({self.compito}, timeout=2)
+        start = self.ws.of("live_session_start")
+        self.assertEqual([m["replay"] for m in start], ["all"])
+        self.assertIsNone(wsh.sessione_audio(DEV))
 
 
 class Bip(unittest.TestCase):
