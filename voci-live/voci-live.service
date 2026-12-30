@@ -1,0 +1,20 @@
+# CT 100 (RTX 5070), accanto a GLiNER e al router. Ambiente in ~/voci-live/env (torch cu128, NeMo 3.0.0).
+# Porta 11438 aperta in ufw solo dalla tailnet e dai container docker di questo host.
+[Unit]
+Description=Voci delle sessioni live (Nemotron + TitaNet)
+After=network-online.target
+
+[Service]
+Type=simple
+User=jarvis
+WorkingDirectory=/opt/jarvis/voci-live
+Environment=HF_HOME=/home/jarvis/.cache/huggingface
+Environment=OMP_NUM_THREADS=2
+Environment=HF_HUB_OFFLINE=1
+Environment=PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+ExecStart=/home/jarvis/voci-live/env/bin/python -m uvicorn server:app --host 0.0.0.0 --port 11438 --no-access-log
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
