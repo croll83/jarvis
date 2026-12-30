@@ -168,7 +168,7 @@ def nome_parlato(entity_ids: list, descrizione: str) -> str:
         resto = d[0].lower() + d[1:]
         return f"l'{resto}" if articolo == "l'" else f"{articolo} {resto}"
     if "unlock_door" in primo:
-        # Gli apriporta BTicino hanno solo il nome del posto: "Carrabile", "Via Albani"
+        # Gli apriporta BTicino hanno solo il nome del posto: "Carrabile", "Via Roma"
         return f"il cancello {d}" if d.lower() in ("carrabile", "pedonale") else f"la porta {d}"
     if primo.startswith("cover."):
         return f"la tapparella {d}"
