@@ -8,7 +8,8 @@ decide niente. Riceve le etichette e restituisce i punteggi. Tutta la politica
 Gira come servizio a se' perche' il container dell'orchestrator ha torch CPU e
 niente GPU, e su CPU il bersaglio costa 1370ms contro i 34ms in GPU.
 """
-import logging, os, time
+import gc, logging, os, time
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from typing import Dict, List, Optional
 
@@ -38,6 +39,29 @@ app = FastAPI(title="GLiNER router", version="1")
 _clf = None
 _CFG_VINCOLI = None
 _CFG_LARGO = None
+
+
+# Una classificazione alla volta, sempre nello stesso thread. Gli endpoint girano in un pool: con
+# una decina di richieste insieme ognuna teneva i suoi tensori (e circa 9 MiB per ogni thread usato),
+# si passava il tetto e, siccome le eccezioni si portavano dietro la memoria, da li' in poi OGNI
+# richiesta falliva (30/12/2026: 421 errori, e l'orchestrator ricadeva su Qwen in silenzio).
+_MODELLO_IN_FILA = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gliner")
+
+
+def _classifica(testo, schema, config):
+    return _MODELLO_IN_FILA.submit(_classifica_qui, testo, schema, config).result()
+
+
+def _classifica_qui(testo, schema, config):
+    import torch
+    try:
+        return _clf.classify(testo, schema, config=config)
+    except torch.OutOfMemoryError:
+        logger.warning("VRAM finita: libero la memoria e riprovo")
+    # fuori dall'except: finche' l'eccezione e' viva i suoi tensori non si liberano
+    gc.collect()
+    torch.cuda.empty_cache()
+    return _clf.classify(testo, schema, config=config)
 
 
 @app.on_event("startup")
@@ -159,7 +183,7 @@ def route(r: Richiesta):
     out, t0 = {}, time.perf_counter()
     anc = (r.ancore.home, r.ancore.simple, r.ancore.agent, r.ancore.comando,
            r.ancore.domanda, r.ancore.casa, r.ancore.fuori)
-    ri = _clf.classify(r.text, _schema_intento(tuple(r.intent_labels), tuple(r.natura_labels),
+    ri = _classifica(r.text, _schema_intento(tuple(r.intent_labels), tuple(r.natura_labels),
                                               tuple(r.argomento_labels), anc),
                        config=_CFG_VINCOLI).to_dict()
     out["intent"] = {"value": ri["intent"]["value"], "confidence": ri["intent"]["confidence"]}
@@ -169,7 +193,7 @@ def route(r: Richiesta):
     t = time.perf_counter()
     if r.bersaglio_labels:
         m = _sicure(r.bersaglio_labels)
-        res = _clf.classify(r.text, _schema_uno("bersaglio", tuple(m)), config=_CFG_LARGO)
+        res = _classifica(r.text, _schema_uno("bersaglio", tuple(m)), config=_CFG_LARGO)
         d = res.to_dict()["bersaglio"]
         # le probabilita' servono all'orchestrator per ripescare un candidato
         # quando il bersaglio scelto non sta nella stanza nominata nel testo
@@ -186,7 +210,7 @@ def route(r: Richiesta):
         # a 81,9% sul banco — l'ordine arriva dal chiamante ed e' quello
         # misurato, va conservato.
         coppie, m = _descritte(r.azione_labels)
-        d = _clf.classify(r.text, _schema_descritto("action", coppie),
+        d = _classifica(r.text, _schema_descritto("action", coppie),
                           config=_CFG_LARGO).to_dict()["action"]
         out["azione"] = {"value": m.get(d["value"], d["value"]), "confidence": d["confidence"]}
     t_az = (time.perf_counter() - t) * 1000
@@ -197,7 +221,7 @@ def route(r: Richiesta):
             continue
         # NON ordinare le etichette: l'ordine nel prompt cambia il risultato
         coppie, m = _descritte(etichette)
-        d = _clf.classify(r.text, _schema_descritto(nome, coppie),
+        d = _classifica(r.text, _schema_descritto(nome, coppie),
                           config=_CFG_LARGO).to_dict()[nome]
         out[nome] = {"value": m.get(d["value"], d["value"]), "confidence": d["confidence"]}
     t_ex = (time.perf_counter() - t) * 1000
@@ -255,7 +279,7 @@ def classify(r: Generica):
             schema = schema.constrain(*espressioni)
 
     t0 = time.perf_counter()
-    res = _clf.classify(r.text, schema, config=_CFG_LARGO)
+    res = _classifica(r.text, schema, config=_CFG_LARGO)
     d = res.to_dict()
     out = {}
     for nome in r.tasks:
