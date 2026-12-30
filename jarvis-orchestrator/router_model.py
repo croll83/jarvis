@@ -221,6 +221,7 @@ class Bersagli:
     scope_domini: Dict[str, List[str]]   # quali domini esistono in ogni scope
     device_in_scope: Dict[str, set] = field(default_factory=dict)  # device → scope che lo contengono
     scope_livello: Dict[str, str] = field(default_factory=dict)    # scope → 'piano' | 'zona' | 'stanza'
+    stanze: List[str] = field(default_factory=list)                # solo le stanze, senza zone e piani
 
 # Nomi che HA usa quando un'entita' non ha un'area: non sono luoghi.
 _SCOPE_FASULLI = ("sconosciuto", "non classificato", "others")
@@ -273,7 +274,8 @@ def carica_bersagli(location_id: str, righe: Optional[List[dict]] = None) -> Ber
     scopes.append("ovunque")
     scope_dom["ovunque"] = sorted(AZIONABILI)
     livello["ovunque"] = "casa"
-    return Bersagli(sorted(scopes), sorted(devices), dom, scope_dom, dev_scope, livello)
+    stanze = sorted({(r.get("room") or "").strip() for r in righe} & set(scopes))
+    return Bersagli(sorted(scopes), sorted(devices), dom, scope_dom, dev_scope, livello, stanze)
 
 
 def vocabolario_casa(location_id: str, righe: Optional[List[dict]] = None):
@@ -449,6 +451,13 @@ _CORTESIA = re.compile(
     r"ferm\w*|attiv\w*|disattiv\w*|impost\w*|mand\w*|riproduc\w*|"
     r"suon\w*|regol\w*|stacc\w*|aument\w*|diminu\w*)"
     r"|^\s*mi\s+(accend|spegn|apr|chiud|alz|abbass|met|avvi|ferm|attiv|disattiv)", re.I)
+
+def sembra_comando(testo: str) -> bool:
+    """C'e' un verbo di comando, anche storpiato, o un tipo di apparecchio."""
+    verbi = ("accendi", "spegni", "apri", "chiudi", "alza", "abbassa", "attiva", "disattiva", "imposta", "metti")
+    return _somiglia_a(testo or "", verbi, 0.72) or tipo_nel_testo(testo) is not None \
+        or bool(re.search(r"\b(?:luc[ei]|led|farett\w*)\b", (testo or "").lower()))
+
 
 def natura(testo: str) -> str:
     """'comando' | 'domanda' | 'incerto' — dalla forma della frase, non dal senso."""
@@ -675,6 +684,19 @@ def _somiglia_a(testo: str, verbi: tuple, soglia: float) -> bool:
             return True
     return False
 
+def raddrizza_spegni(testo: str) -> str:
+    """"Stegni la luce", "Svegni le luci": il verbo in testa, a una lettera da "spegni". I modelli
+    lo leggevano SICURI come "accendi", quindi si corregge il testo prima di chiederglielo."""
+    from difflib import SequenceMatcher
+    m = next((m for m in re.finditer(r"[^\W\d_]+", testo or "") if len(m.group()) >= 4), None)
+    if not m:
+        return testo
+    p = m.group().lower()
+    if p.startswith("spegn") or _somiglia_a(p, _ACCENDERE, 0.65) \
+            or SequenceMatcher(None, p, "spegni").ratio() < 0.8:
+        return testo
+    return testo[:m.start()] + "spegni" + testo[m.end():]
+
 def chiede_di_spegnere(testo: str) -> bool:
     """Il testo chiede di SPEGNERE, anche se lo STT ha distrutto il verbo."""
     if not testo:
@@ -770,6 +792,11 @@ _PAROLE_DI_TIPO = {
 }
 
 
+def parole_proprie(nome: str) -> List[str]:
+    """Le parole di un nome che dicono QUALE: "Tapparella" da sola non ne ha."""
+    return [w for w in re.findall(r"\w+", (nome or "").lower()) if w not in _PAROLE_DI_TIPO and len(w) >= 3]
+
+
 def bersaglio_nel_testo(testo: str, nome: str, soglia: float = 0.75) -> bool:
     """True se almeno una parola caratteristica di `nome` compare nel testo,
     anche storpiata. Senza parole caratteristiche (es. "Luce") vale True: non
@@ -777,7 +804,7 @@ def bersaglio_nel_testo(testo: str, nome: str, soglia: float = 0.75) -> bool:
     from difflib import SequenceMatcher
     if not testo or not nome:
         return True
-    chiave = [w for w in re.findall(r"\w+", nome.lower()) if w not in _PAROLE_DI_TIPO and len(w) >= 3]
+    chiave = parole_proprie(nome)
     if not chiave:
         return True
     parole = re.findall(r"\w+", testo.lower())
@@ -858,6 +885,12 @@ _NON_CARATTERISTICHE = {
     "accendi", "spegni", "apri", "chiudi", "alza", "abbassa", "imposta", "metti", "attiva",
     "disattiva", "luce", "luci", "tutte", "tutti", "tutto",
 }
+
+
+def e_parola_di_tipo(parola: str) -> bool:
+    """"tapparella", "luce", "tv": dicono che cosa, non quale."""
+    p = (parola or "").lower()
+    return p in _PAROLE_DI_TIPO or any(r.search(p) for _t, r in _TIPO_RE)
 
 
 def tipo_nel_testo(testo: str) -> Optional[TipoApparecchio]:
@@ -946,7 +979,10 @@ def apparecchi_del_tipo(testo: str, candidati, stanza: Optional[str] = None):
     colpi = [(sum(1 for w in caratteristiche(c[0]) if w in parole_testo), c) for c in scelti + altri]
     massimo = max((n for n, _ in colpi), default=0)
     if massimo > 0:
-        return [c for n, c in colpi if n == massimo]
+        # a pari parole vince il tipo vero: "Tapparella Sala Depandance" e non anche il pulsante
+        # "Tapparella Sala Depandance Livello predefinito", che la rimetterebbe a meta'
+        migliori = [c for n, c in colpi if n == massimo]
+        return [c for c in migliori if c in scelti] or migliori
     if not scelti:
         return None if tipo.senza_nome == "invariato" else []
     if propri and tipo_plurale(testo):
