@@ -45,7 +45,8 @@ class Parole(unittest.TestCase):
 
     def test_chiudere(self):
         for t in ("annulla", "a nulla", "niente", "Niente, grazie.", "chiudi", "chiudi la sessione", "lascia stare",
-                  "no niente", "basta così", "annulla tutto"):
+                  "no niente", "basta così", "annulla tutto", "no annulla tutto",
+                  "annulla tutto grazie", "basta tutto"):
             self.assertTrue(giro.vuole_chiudere(t), t)
         for t in ("chiudi tutto", "no chiudi tutto", "chiudi la tapparella", "chiudi tutto il box", "annulla il timer", "non c'è niente in frigo",
                   "accendi la luce", "basta luce in sala"):
@@ -594,7 +595,7 @@ class Giro(_Base):
             main._extract_target_from_user_text = lambda t, _l: visti.append(t) or "tutte"
             try:
                 self.assertEqual(g._unisci("tutte e tre", ctx), "accendi la luce tutte e tre in Salotto")
-                self.assertEqual(g._unisci("tutte", {"location": "wagmi"}), "tutte")
+                self.assertEqual(g._unisci("tutte", {"location": "wagmi"}), None)
                 self.assertEqual(g._unisci("quella rossa", ctx), "accendi la luce quella rossa")
             finally:
                 main._extract_target_from_user_text = m_extract
@@ -681,6 +682,31 @@ class Giro(_Base):
         self.assertEqual(self.ws.of("phrase_confirm"), [])
 
     async def test_tocco_mentre_la_domanda_suona(self):
+        await self._tocco_nella_domanda("yes")
+        self.assertEqual(self.f.ha_calls, [("button", "press", CARRABILE)])
+
+    async def test_tocco_no_mentre_la_domanda_suona(self):
+        await self._tocco_nella_domanda("no")
+        self.assertEqual(self.f.ha_calls, [])
+        self.assertEqual(self.detto, ["Apro il cancello Carrabile, confermi?", "Ok, annullato."])
+
+    async def test_microfono_in_ritardo_dopo_il_no(self):
+        await self.occhiali()
+        parla = asyncio.Event()
+
+        async def lento(text, dev):
+            parla.set()
+            await asyncio.sleep(0.2)
+            return True, 0.0
+        internal_tts.speak_to_device = lento
+        self.tocco("no")
+        await asyncio.wait_for(parla.wait(), 2)
+        await self.apre_il_microfono()  # l'app rispondeva al trigger_listen di prima
+        await self.fermo()
+        self.assertEqual(self.tipi().count("phrase_done"), 1)
+        self.assertEqual(self.aperta(), [])
+
+    async def _tocco_nella_domanda(self, risposta):
         parla = asyncio.Event()
 
         async def lento(text, dev):
@@ -690,17 +716,19 @@ class Giro(_Base):
             return True, 0.0
         internal_tts.speak_to_device = lento
         self.cfg[DEV] = self.make_cfg(device_type="AndroidPhone", forced_user_id=MARCO, use_internal_speaker=True)
-        f = self.cancello()
+        self.f = self.cancello()
         await self.wake(caps=["phrase", "confirm_tap"], trigger="tap")
         self.testi.append("apri il carrabile")
         wsh.open_turn(DEV)
         await main._process_ws_audio(DEV, b"\x01\x00" * 16000)
         await asyncio.wait_for(parla.wait(), 2)
-        self.tocco()
+        self.tocco(risposta)
         await self.fermo()
         await asyncio.sleep(0.5)
-        self.assertEqual(f.ha_calls, [("button", "press", CARRABILE)])
         self.assertNotIn("trigger_listen", self.tipi())
+        self.assertEqual(self.tipi().count("phrase_done"), 1)
+        prima_di_chiudere = self.tipi()[: self.tipi().index("phrase_done")]
+        self.assertEqual(prima_di_chiudere.count("tts_done"), 0 if risposta == "yes" else 1)
 
     async def test_tocco_con_la_frase_in_stt(self):
         f = await self.occhiali()
