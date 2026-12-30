@@ -139,7 +139,11 @@ journalctl -u cosyvoice3-tts -f        # log
 
 ---
 
-## 4. Parakeet STT (Speech-to-Text)
+## 4. Parakeet STT (Speech-to-Text): SPENTO dal 2026-12-30
+
+> Sostituito da TinyASR, che gira sulla CPU nel container dell'orchestrator. Unit fermata e disabilitata,
+> file e venv lasciati al loro posto. Per tornare indietro: `sudo systemctl enable --now parakeet-stt` qui,
+> `STT_ENGINE=parakeet` nel `.env` dell'orchestrator.
 
 **Cosa**: Server STT multilingue (25 lingue, auto-detection)
 **Modello**: nvidia/parakeet-tdt-0.6b-v3 (backend swappato Parakeet->Canary giu-lug 2026 per l'auto-LID che sbagliava IT->RU su audio corti, poi tornato a Parakeet il 2026-09-12; unit systemd `parakeet-stt` e porta :9000 invariate in entrambi gli swap)
@@ -341,7 +345,7 @@ sudo systemctl stop comfyui
 | **Audio** | | |
 | `tts` | `build_tts` | Text-to-Speech (proxy a CosyVoice3 server :9880) |
 | `clone` | `build_clone` | Voice cloning (proxy a CosyVoice3 server :9880/tts/clone) |
-| `stt` | `build_stt` | Speech-to-Text (proxy al server STT :9000, unit `parakeet-stt`) |
+| `stt` | `build_stt` | Speech-to-Text (TinyASR dell'orchestrator, `http://100.88.84.81:5000`) |
 | `music` | `build_music` | Music generation (proxy a ACE-Step server :7865) |
 
 **API Endpoints**:
@@ -528,7 +532,7 @@ Certificati SSL self-signed. WebSocket support su tutti i siti.
 | 8080 | Open WebUI | ✅ docker restart |
 | 8188 | ComfyUI | ✅ systemd |
 | 8189 | ComfyUI Dashboard | ✅ systemd |
-| 9000 | Canary STT (unit `parakeet-stt`) | ✅ systemd |
+| 9000 | Parakeet STT (unit `parakeet-stt`) | spento dal 2026-12-30 |
 | 9880 | CosyVoice3 TTS | ✅ systemd |
 | 11000 | DGX Dashboard | ✅ systemd |
 | 30000 | llama.cpp TQ (LLM) | ✅ docker restart |
