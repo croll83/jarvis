@@ -199,6 +199,11 @@ def open_turn(device_id: str) -> None:
     _open_turns[_turn_key(device_id)] = time.time()
 
 
+def dimentica_turno(device_id: str) -> None:
+    """Il turno non aspetta piu' niente da qui (passato all'hub, annullato, chiuso dall'app)."""
+    _open_turns.pop(_turn_key(device_id), None)
+
+
 def is_turn_open(device_id: str) -> bool:
     return _turn_key(device_id) in _open_turns
 
@@ -283,6 +288,35 @@ class WsAudioSession:
         # Stats
         self._frames_received = 0
 
+        # Giro a turni (giro.Limiti): entro quanto deve cominciare la voce, tetto della frase
+        self.limiti = None
+        self.fine: Optional[str] = None          # "frase" | "silenzio" | "tetto"
+        self.voce_dopo_ms: Optional[int] = None  # inizio della voce, dall'inizio dell'ascolto
+        self._coda = None                        # ultimi ms del pre-roll, prima del primo frame
+        self._ascolto_ms = 0.0
+
+    def imponi(self, limiti, coda: Optional[bytes] = None) -> None:
+        self.limiti = limiti
+        if limiti.parlato_min_ms:
+            self._min_speech_ms = limiti.parlato_min_ms
+        if coda:
+            self._coda = np.frombuffer(coda, dtype=np.int16).astype(np.float32) / 32768.0
+
+    def _oltre_i_limiti(self) -> bool:
+        lim = self.limiti
+        if lim is None:
+            return False
+        if not self._speech_started:
+            # Una voce appena cominciata ha il tempo di diventare parlato (o un rumore)
+            attesa = lim.attesa_voce_ms + (self._min_speech_ms * 2 if self._speech_frames else 0)
+            if self._ascolto_ms >= attesa:
+                self.fine = "silenzio"
+                return True
+        elif lim.frase_max_ms and self._ascolto_ms >= lim.frase_max_ms:
+            self.fine = "tetto"
+            return True
+        return False
+
     def decode_opus_frame(self, opus_data: bytes) -> Optional[np.ndarray]:
         """
         Decode one Opus frame to PCM float32 at 16 kHz.
@@ -338,6 +372,7 @@ class WsAudioSession:
 
             speech_prob = self._vad(chunk)
             is_speech = speech_prob > self._vad_threshold
+            self._ascolto_ms += chunk_duration_ms
 
             if self._frames_received % 50 == 1:
                 logger.info(f"[{self.session_id}] VAD prob={speech_prob:.3f} "
@@ -355,6 +390,8 @@ class WsAudioSession:
                     if total_speech_ms >= self._min_speech_ms:
                         self._speech_started = True
                         self._speech_start_time = time.time()
+                        if self.voce_dopo_ms is None:
+                            self.voce_dopo_ms = max(0, int(self._ascolto_ms - total_speech_ms))
                         logger.info(f"Speech started in session {self.session_id}")
             else:
                 self._speech_frames = 0
@@ -367,12 +404,16 @@ class WsAudioSession:
                     if total_silence_ms >= self._min_silence_ms:
                         logger.info(f"Speech ended in session {self.session_id} "
                                     f"(silence {total_silence_ms:.0f}ms)")
+                        self.fine = "frase"
                         return True
                 else:
                     lead_in_chunks = int(300 / chunk_duration_ms)
                     self._audio_buffer.append(chunk)
                     if len(self._audio_buffer) > lead_in_chunks:
                         self._audio_buffer = self._audio_buffer[-lead_in_chunks:]
+
+            if self._oltre_i_limiti():
+                return True
 
         return False
 
@@ -381,6 +422,10 @@ class WsAudioSession:
         if not self._audio_buffer:
             return
 
+        if self._coda is not None and (self.voce_dopo_ms or 0) < 150:
+            # Parlava gia' alla wake: la prima sillaba e' nella coda del pre-roll
+            self._audio_buffer.insert(0, self._coda)
+        self._coda = None
         full_pcm = np.concatenate(self._audio_buffer)
         duration_s = len(full_pcm) / 16000
 
@@ -428,6 +473,7 @@ class PersistentDeviceConnection:
         self.device_type: str = "AtomS3R"  # Determined from hello message firmware version
         self.audio_session: Optional[WsAudioSession] = None
         self._last_session_ended_at: float = 0.0  # cooldown per stray frames post-session
+        self._coda_giro_fino: float = 0.0  # frame ancora in arrivo dopo un ascolto del giro
         self._closed = False
 
     async def send_command(self, command: dict) -> bool:
@@ -438,6 +484,9 @@ class PersistentDeviceConnection:
             await self.websocket.send_json(command)
             if command.get("type") in _TURN_CLOSING_COMMANDS:
                 _open_turns.pop(_turn_key(self.device_id), None)
+            if command.get("type") == "trigger_listen":
+                import giro
+                giro.su_microfono_riaperto(self.device_id)
             return True
         except Exception as e:
             logger.warning(f"Control WS send failed for {self.device_id}: {e}")
@@ -468,6 +517,8 @@ class PersistentDeviceConnection:
     def end_audio_session(self):
         """End the current audio session (connection stays open)."""
         if self.audio_session:
+            if self.audio_session.limiti is not None:
+                self._coda_giro_fino = time.time() + 10.0
             self.audio_session._closed = True
             self.audio_session = None
             self._last_session_ended_at = time.time()
@@ -563,6 +614,8 @@ async def ws_audio_endpoint(
                     logger.warning(f"Audio session {conn.audio_session.session_id} timed out "
                                    f"after {session_elapsed:.0f}s")
                     # Deliver partial speech if any
+                    if await _ascolto_del_giro_scaduto(conn, "sessione scaduta"):
+                        continue
                     had_speech = (conn.audio_session._speech_started
                                   and conn.audio_session._audio_buffer)
                     if had_speech:
@@ -584,6 +637,8 @@ async def ws_audio_endpoint(
                     if audio_silence > 10.0:
                         logger.warning(f"Audio session {conn.audio_session.session_id}: "
                                        f"no audio for {audio_silence:.0f}s")
+                        if await _ascolto_del_giro_scaduto(conn, "audio interrotto"):
+                            continue
                         had_speech = (conn.audio_session._speech_started
                                       and conn.audio_session._audio_buffer)
                         if had_speech:
@@ -627,6 +682,8 @@ async def ws_audio_endpoint(
 
                 # Auto-create session if binary arrives without audio_start (legacy compat)
                 if not conn.audio_session:
+                    if time.time() < conn._coda_giro_fino:
+                        continue  # coda di un ascolto del giro a turni: non e' un turno nuovo
                     # Cooldown: ignore stray frames arriving shortly after a session ends
                     # (prevents spurious legacy sessions from leftover device frames)
                     if conn._last_session_ended_at and (time.time() - conn._last_session_ended_at) < 2.0:
@@ -659,6 +716,14 @@ async def ws_audio_endpoint(
                         continue
 
                     speech_complete = session.process_audio(pcm_float)
+
+                    if speech_complete and session.fine != "frase":
+                        # Giro a turni: nessuna voce in tempo, o una frase che non finisce
+                        logger.info(f"[{session.session_id}] ascolto chiuso: {session.fine} dopo "
+                                    f"{session._ascolto_ms:.0f}ms")
+                        conn.end_audio_session()
+                        await _ascolto_vuoto(conn, session.fine)
+                        continue
 
                     if speech_complete:
                         try:
@@ -792,12 +857,18 @@ async def ws_audio_endpoint(
                         # Parse codec: "pcm" (NabuVoice) or "opus" (AtomS3R, default)
                         codec = ctrl.get("codec", "opus")
                         session = conn.start_audio_session(codec=codec)
+                        import giro
+                        _limiti = giro.su_audio_start(device_id)
+                        if _limiti is not None:
+                            session.imponi(_limiti)
                         await websocket.send_json({"type": "ready", "session_id": session.session_id})
                         logger.info(f"Audio session {session.session_id} started for device {device_id} (codec={codec})")
 
                     elif msg_type == "audio_end":
                         # Device voluntarily ends audio session (user pressed button)
                         # Kill immediately — do NOT process/deliver any speech
+                        import giro
+                        giro.annulla(device_id, "audio_end")
                         if conn.audio_session and not conn.audio_session._closed:
                             conn.end_audio_session()
                             await conn.send_command({"type": "tts_done"})
@@ -820,6 +891,10 @@ async def ws_audio_endpoint(
                                 await sess.deliver_speech()
                                 conn.end_audio_session()
                                 logger.info(f"Device {device_id}: audio_flush → delivered buffered speech")
+                            elif sess.limiti is not None:
+                                # Giro a turni: secondo tap senza aver parlato
+                                conn.end_audio_session()
+                                await _ascolto_vuoto(conn, "silenzio")
                             else:
                                 # Nothing captured (tap on silence) → don't hang the session.
                                 conn.end_audio_session()
@@ -829,6 +904,8 @@ async def ws_audio_endpoint(
                     elif msg_type == "speaker_stop":
                         # Double-tap emergency stop: stop the speaker associated with this device
                         logger.info(f"Device {device_id}: speaker_stop (double-tap)")
+                        import giro
+                        giro.annulla(device_id, "speaker_stop")
 
                         # If device is in a live session, end it
                         try:
@@ -895,9 +972,15 @@ async def ws_audio_endpoint(
                     elif msg_type == "live_cancel":
                         try:
                             from main import handle_live_cancel
-                            await handle_live_cancel(device_id, ctrl.get("req_id"))
+                            if await handle_live_cancel(device_id, ctrl.get("req_id")) \
+                                    and conn.audio_session is not None and conn.audio_session.limiti is not None:
+                                conn.end_audio_session()
                         except Exception as e:
                             logger.error(f"live_cancel failed for device {device_id}: {e}")
+
+                    elif msg_type == "phrase_confirm_reply":
+                        import giro
+                        giro.risposta_dal_tocco(device_id, ctrl)
 
                     elif msg_type == "live_session_active":
                         try:
@@ -942,8 +1025,12 @@ async def ws_audio_endpoint(
             logger.error(f"WS error for device {device_id}: {e}")
 
     finally:
+        import giro
+        if _persistent_connections.get(device_id) is conn:
+            giro.annulla(device_id, "device disconnesso")
         # Deliver partial speech if audio session was active
-        if conn.audio_session and conn.audio_session._speech_started and conn.audio_session._audio_buffer:
+        if (conn.audio_session and conn.audio_session._speech_started and conn.audio_session._audio_buffer
+                and conn.audio_session.limiti is None):
             logger.info(f"Device {device_id}: delivering partial speech on disconnect")
             try:
                 await websocket.send_json({"type": "speech_end"})
@@ -993,6 +1080,46 @@ async def ws_audio_endpoint(
         duration = time.time() - conn.connected_at
         logger.info(f"Device {device_id} disconnected "
                     f"(was connected {duration:.0f}s, persistent={is_persistent})")
+
+
+async def _ascolto_vuoto(conn: "PersistentDeviceConnection", motivo: str) -> None:
+    """Ascolto del giro a turni finito senza una frase; senza piu' un giro il device va a riposo."""
+    import giro
+    if not await giro.su_ascolto_vuoto(conn.device_id, motivo):
+        await conn.send_command({"type": "tts_done"})
+
+
+async def _ascolto_del_giro_scaduto(conn: "PersistentDeviceConnection", motivo: str) -> bool:
+    """Scadenze di sessione durante un ascolto del giro: mai consegnare una frase a meta'."""
+    if conn.audio_session is None or conn.audio_session.limiti is None:
+        return False
+    conn.end_audio_session()
+    await _ascolto_vuoto(conn, motivo)
+    return True
+
+
+def sessione_audio(device_id: str) -> Optional[WsAudioSession]:
+    conn = _persistent_connections.get(_turn_key(device_id))
+    return conn.audio_session if conn else None
+
+
+def chiudi_ascolto(device_id: str) -> None:
+    """La risposta e' arrivata per un'altra via (tocco sugli occhiali): niente piu' microfono."""
+    conn = _persistent_connections.get(_turn_key(device_id))
+    if conn is not None and conn.audio_session is not None:
+        conn.end_audio_session()
+
+
+async def apri_ascolto(device_id: str, limiti, coda: Optional[bytes] = None) -> bool:
+    """Ascolto della frase per un live_start in attesa: l'audio arriva dal peer in PCM s16le."""
+    async with _connections_lock:
+        conn = _persistent_connections.get(_turn_key(device_id))
+    if conn is None or conn._closed:
+        return False
+    if conn.audio_session is not None:
+        conn.end_audio_session()
+    conn.start_audio_session(codec="pcm").imponi(limiti, coda)
+    return True
 
 
 # Task delle richieste live (live_start, wake_preroll): riferimento forte finche' girano

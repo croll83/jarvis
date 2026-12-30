@@ -23,17 +23,19 @@ from types import SimpleNamespace  # noqa: E402
 
 class ScenarioRecognition(unittest.TestCase):
     SI = {
-        "Avvia lo scenario esco": "esco", "Avia esco.": "esco", "esco": "esco", "Jarvis, esco": "esco",
+        "Avvia lo scenario esco": "esco", "Avia esco.": "esco", "Jarvis, avvia esco": "esco",
         "fai partire lo scenario esco": "esco",
         "Cervis avvia rientro": "rientro_a_casa", "Darvis segui rientro.": "rientro_a_casa",
-        "Rientro a casa": "rientro_a_casa", "avvia rientro a casa": "rientro_a_casa",
-        "sono rientrato": "rientro_a_casa",
-        "buongiorno": "buongiorno", "Jarvis buonanotte": "buonanotte",
+        "avvia rientro a casa": "rientro_a_casa",
+        "avvia buongiorno": "buongiorno", "Jarvis avvia lo scenario buonanotte": "buonanotte",
         "attiva la modalità buonanotte": "buonanotte",
     }
     NO = ["domani esco", "a che ora esco", "buongiorno, che tempo fa?", "spegni le luci, esco",
           "accendi la luce della sala", "quando esco ricordami le chiavi", "esco tra dieci minuti",
-          "il rientro è previsto alle 8", "accendi rientro", ""]
+          "il rientro è previsto alle 8", "accendi rientro", "",
+          # il nome da solo non basta: serve "avvia" (Marco, 30/12/2026)
+          "esco", "Jarvis, esco", "ciao Jarvis, buongiorno", "buonanotte",
+          "Parto, buonanotte", "partiamo, esco", "farò rientro a casa", "rientro a casa", "sono rientrato"]
 
     def test_requests_are_recognised(self):
         for testo, chiave in self.SI.items():
@@ -42,6 +44,19 @@ class ScenarioRecognition(unittest.TestCase):
     def test_other_sentences_are_left_to_the_router(self):
         for testo in self.NO:
             self.assertIsNone(rm.scenario_richiesto(testo), testo)
+
+    def test_the_router_cannot_start_a_scenario_nobody_asked_for(self):
+        for testo in ("chiudi la sessione", "esco", "buonanotte", "sto per partire"):
+            self.assertTrue(rm.scenario_senza_ordine(testo, ["script.esco"]), testo)
+        self.assertTrue(rm.scenario_senza_ordine("fuori casa", ["script.fuori_casa"]))
+        self.assertFalse(rm.scenario_senza_ordine("accendi la lampada allattamento", ["scene.allattamento"]))
+        self.assertTrue(rm.scenario_senza_ordine("avvisami quando esco", ["script.esco"]))
+        for testo in ("avvia esco", "attiva la modalità fuori casa", "fai partire buonanotte",
+                      "fammi partire buonanotte", "puoi far partire buonanotte", "imposta modalità fuori casa"):
+            self.assertFalse(rm.scenario_senza_ordine(testo, ["script.esco"]), testo)
+        # gli script che muovono qualcosa hanno il loro verbo
+        self.assertFalse(rm.scenario_senza_ordine("apri le lame", ["script.lamelle_90"]))
+        self.assertFalse(rm.scenario_senza_ordine("accendi la luce", ["light.sala", "script.esco"]))
 
     def test_every_scenario_has_an_entity(self):
         for chiave, (eid, nome, modi) in rm.SCENARI.items():
@@ -138,8 +153,8 @@ class ScenarioExecution(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.calls, [("wagmi", "script", "turn_on", "script.esco")])
         self.assertEqual(self.said, ["Avvio lo scenario Esco."])
 
-    async def test_esco_alone_is_not_rientro(self):
-        await self._say("esco", "wagmi")
+    async def test_avvia_esco_is_not_rientro(self):
+        await self._say("avvia esco", "wagmi")
         self.assertEqual(self.calls, [("wagmi", "script", "turn_on", "script.esco")])
 
     async def test_missing_scenario_runs_nothing(self):
@@ -150,7 +165,7 @@ class ScenarioExecution(unittest.IsolatedAsyncioTestCase):
         self.assertIn("non c'è", self.said[0])
 
     async def test_buonanotte_keeps_its_greeting(self):
-        await self._say("jarvis buonanotte", "wagmi")
+        await self._say("jarvis avvia buonanotte", "wagmi")
         self.assertEqual(self.calls, [("wagmi", "script", "turn_on", "script.buonanotte")])
         self.assertEqual(self.said, ["Buonanotte! Avvio lo scenario."])
 
@@ -161,7 +176,7 @@ class ScenarioExecution(unittest.IsolatedAsyncioTestCase):
         saved = st.is_critical_online
         st.is_critical_online = lambda: False
         try:
-            await self._say("buongiorno", "wagmi")
+            await self._say("avvia buongiorno", "wagmi")
         finally:
             st.is_critical_online = saved
         self.assertEqual(self.calls, [("wagmi", "script", "turn_on", "script.buongiorno")])
