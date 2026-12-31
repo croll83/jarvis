@@ -12,6 +12,7 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.util.Base64
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -148,7 +149,9 @@ class HubClient(
         private set
 
     private val closed = AtomicBoolean(false)
-    private val sendQueue = LinkedBlockingQueue<ByteArray>(MAX_QUEUED)
+    private val sendQueue = LinkedBlockingQueue<ByteArray>(MAX_QUEUED + MAX_KEPT)
+    /** Frame di [prime] ancora in coda da non scartare mai (per identità): fuori dal tetto di [sendAudio]. */
+    private val kept = ConcurrentHashMap.newKeySet<ByteArray>()
     @Volatile private var socket: Socket? = null
 
     /**
@@ -190,7 +193,7 @@ class HubClient(
         val frame = HubIpc.encodeAudio(callId, pcm)
         // Rete lenta: meglio perdere audio vecchio che bloccare il thread del mic. Si scarta
         // solo audio: un frame di controllo in coda (frame con la foto, announce) deve arrivare.
-        while (!sendQueue.offer(frame)) {
+        while (sendQueue.size - kept.size >= MAX_QUEUED || !sendQueue.offer(frame)) {
             if (!dropOldestAudio()) return
         }
     }
@@ -200,7 +203,7 @@ class HubClient(
         val it = sendQueue.iterator()
         while (it.hasNext()) {
             val f = it.next()
-            if (f.isNotEmpty() && f[0].toInt() == HubIpc.AUDIO) {
+            if (f.isNotEmpty() && f[0].toInt() == HubIpc.AUDIO && f !in kept) {
                 it.remove()
                 return true
             }
@@ -212,15 +215,20 @@ class HubClient(
      * Buffer del comando (19.12, D1): va all'hub dopo l'accept e prima del mic dal vivo, a pezzi
      * da 100 ms come `prime()` del wakeword-server. Non scarta l'inizio come [sendAudio] a coda
      * piena: aspetta il writer per poco, poi rinuncia al resto. Ritorna i byte accodati.
+     * [keep] (comandi veloci, fino a 20 s): con la rete lenta il mic dal vivo non lo scarta.
      */
-    fun prime(pcm: ByteArray): Int {
+    fun prime(pcm: ByteArray, keep: Boolean = false): Int {
         if (closed.get() || state != State.ACTIVE) return 0
         val len = pcm.size - pcm.size % 2
         var off = 0
         while (off < len) {
             val n = minOf(PRIME_CHUNK, len - off)
             val frame = HubIpc.encodeAudio(callId, pcm, off, n)
-            if (closed.get() || !sendQueue.offer(frame, PRIME_WAIT_MS, TimeUnit.MILLISECONDS)) break
+            if (keep) kept.add(frame)
+            if (closed.get() || !sendQueue.offer(frame, PRIME_WAIT_MS, TimeUnit.MILLISECONDS)) {
+                kept.remove(frame)
+                break
+            }
             off += n
         }
         return off
@@ -386,6 +394,7 @@ class HubClient(
         try {
             while (true) {
                 val f = sendQueue.take()
+                kept.remove(f)
                 if (f === POISON) break
                 out.write(f)
                 if (sendQueue.isEmpty()) out.flush()
@@ -418,6 +427,7 @@ class HubClient(
 
         private const val MAX_QUEUED = 100   // ~2 s di frame da 20 ms
         private const val PRIME_CHUNK = 3_200  // 100 ms a 16 kHz s16le
+        private const val MAX_KEPT = CommandBuffer.PHRASE_MAX_BYTES / PRIME_CHUNK
         private const val PRIME_WAIT_MS = 500L
         private val POISON = ByteArray(0)
 

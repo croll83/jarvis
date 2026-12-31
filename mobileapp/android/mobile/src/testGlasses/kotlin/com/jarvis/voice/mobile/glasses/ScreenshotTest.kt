@@ -410,6 +410,23 @@ class ScreenshotTest(private val size: Size) {
         GlassesLink.prefs.home = true
     }
 
+    /** Comandi veloci: accesi per chi non li ha mai toccati, si spengono dal gruppo "Avvio". */
+    @Test fun quickCommandsInGlassesSettings() {
+        assumeTrue(size == Size.COVER_TALL)
+        assertTrue(GlassesLink.prefs.quickCommands)
+        assertTrue(GlassesLink.controller.quickCommands())
+        compose.setContent { JarvisTheme { GlassesSettingsScreen(0, {}, {}) } }
+        settle()
+        compose.onNodeWithText("Avvio").performClick()
+        settle()
+        scrollTo("Comandi veloci prima della live")
+        compose.onNodeWithText("Comandi veloci prima della live").performClick()
+        settle()
+        assertFalse(GlassesLink.prefs.quickCommands)
+        assertFalse(GlassesLink.controller.quickCommands())
+        GlassesLink.prefs.quickCommands = true
+    }
+
     // ── percorso vero fra le schermate ───────────────────────────────────────
 
     /** L'app intera, dai tasti: home, storico, impostazioni, impostazioni navigazione, Indietro. */

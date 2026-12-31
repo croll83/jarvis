@@ -47,6 +47,15 @@ class LensFramesTest {
         assertNull(idle(old).card)
     }
 
+    /** Comando veloce in attesa: il tocco annulla, e il tasto lo dice. */
+    @Test fun quickCommand_theButtonSaysCancelWhileListening() {
+        fun action(st: HeadState, live: Boolean, cancels: Boolean) =
+            frames.next(st, live, null, false, null, null, null, cancels = cancels).card?.actionLabel
+        assertEquals("Annulla", action(HeadState.LISTENING, live = false, cancels = true))
+        assertEquals("Ho finito", action(HeadState.LISTENING, live = false, cancels = false))
+        assertEquals("Muto", action(HeadState.LISTENING, live = true, cancels = true))
+    }
+
     @Test fun live_lastLineAfterEnd_andUserPrefix() {
         live(HeadState.LISTENING, null)
         live(HeadState.LISTENING, "Spegni la luce", fromUser = true)

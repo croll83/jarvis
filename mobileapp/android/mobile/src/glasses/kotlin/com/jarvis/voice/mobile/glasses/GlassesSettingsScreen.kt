@@ -253,6 +253,16 @@ private fun StartGroup(
             VoiceChannelState.NO_DEVICE -> "Occhiali non collegati."
         }
     )
+
+    var quickCommands by remember { mutableStateOf(GlassesLink.prefs.quickCommands) }
+    SwitchRow(
+        title = "Comandi veloci prima della live",
+        subtitle = "Avviando la live Jarvis ascolta la prima frase: un comando per la casa lo esegue subito e chiude, " +
+            "il resto (o il silenzio) apre la live. Porte e cancelli chiedono conferma, a voce o con un tocco. " +
+            "Spento: si apre sempre la live.",
+        checked = quickCommands,
+        onChange = { quickCommands = it; GlassesLink.prefs.quickCommands = it },
+    )
 }
 
 @Composable

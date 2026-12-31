@@ -216,6 +216,7 @@ class JarvisControllerLiveTapTest {
         assertEquals("tap", ls.getString("trigger"))
         // Origine della live per i log (DIAGNOSI-066.md, 7): il tap del telefono è "tap"
         assertEquals("tap", ls.getString("via"))
+        assertFalse("telefono e orologio: niente comandi veloci", ls.has("caps"))
         val req = ls.getString("req_id")
         assertTrue(req.isNotEmpty() && req.length <= 64)
         awaitCall("capture")

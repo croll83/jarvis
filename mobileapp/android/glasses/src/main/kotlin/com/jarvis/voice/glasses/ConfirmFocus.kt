@@ -38,16 +38,16 @@ object ConfirmFocus {
     /** Tocco singolo (Select): true = "sì" (fuoco su Conferma). */
     fun onSelect(focus: Int): Boolean = focus == CONFIRM
 
-    /** Tocco singolo arrivato [sinceShownMs] dopo la comparsa della card: troppo presto, si ignora. */
-    fun tooEarly(sinceShownMs: Long): Boolean = sinceShownMs in 0 until ARM_MS
+    /** Tocco singolo arrivato [sinceShownMs] dopo la comparsa della card (negativo = prima): troppo presto, si ignora. */
+    fun tooEarly(sinceShownMs: Long): Boolean = sinceShownMs < ARM_MS
 
     /**
      * Il tocco singolo vale come risposta: la card è sulla lente adesso ([cardOnLens]: ultima card
-     * mandata, sessione pronta, nessun avviso davanti), è comparsa a [shownAtMs] (0 = mai) e da
-     * almeno [ARM_MS].
+     * mandata, sessione pronta, nessun avviso davanti), è comparsa a [shownAtMs] (0 = mai) e il
+     * tocco è arrivato ([tapAtMs]) almeno [ARM_MS] dopo.
      */
-    fun acceptsSingleTap(cardOnLens: Boolean, shownAtMs: Long, nowMs: Long): Boolean =
-        cardOnLens && shownAtMs > 0L && !tooEarly(nowMs - shownAtMs)
+    fun acceptsSingleTap(cardOnLens: Boolean, shownAtMs: Long, tapAtMs: Long): Boolean =
+        cardOnLens && shownAtMs > 0L && !tooEarly(tapAtMs - shownAtMs)
 
     /** Doppio tocco: sempre "no". */
     fun onDoubleTap(): Boolean = false

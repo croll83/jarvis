@@ -42,6 +42,51 @@ object MsgType {
     const val LIVE_DECLINED = "live_declined"  // {req_id, reason}: niente live, turno classico
     const val LIVE_ON_WAKE = "live_on_wake"    // {live_on_wake: bool}: flag cambiato in admin
     const val ANNOUNCE = "announce"            // {call_id, text, urgent}: da inoltrare all'hub
+    // Comandi veloci prima della live (vedi QuickCommand)
+    const val LIVE_LISTEN = "live_listen"      // {req_id, max_ms}: ti ascolto, manda i frame
+    const val PHRASE_TURN = "phrase_turn"      // {req_id}: da qui è un turno classico
+    const val PHRASE_DONE = "phrase_done"      // {req_id, ok, text?}: comando finito
+    const val PHRASE_CONFIRM = "phrase_confirm"              // {req_id, id, text, ttl_s}: conferma anche a tocco
+    const val PHRASE_CONFIRM_REPLY = "phrase_confirm_reply"  // → {req_id, id, answer, source}
+    const val PHRASE_CONFIRM_DONE = "phrase_confirm_done"    // {req_id, id, outcome}: via la card
+}
+
+/**
+ * Comandi veloci prima della live (DESIGN-comandi-veloci-v2.md): la frase detta dopo il tap passa
+ * prima dall'orchestrator, che la esegue o apre la live.
+ */
+object QuickCommand {
+    /** Campo di live_start con le capacità del peer, mandato solo con la funzione accesa. */
+    const val CAPS = "caps"
+    val CAPS_VALUES = listOf("phrase", "confirm_tap")
+
+    // live_listen
+    const val MAX_MS = "max_ms"
+    const val MIN_LISTEN_MS = 1_000L
+    const val MAX_LISTEN_MS = 30_000L
+    /** Oltre a `max_ms`: STT, router e decisione dell'orchestrator. */
+    const val LISTEN_MARGIN_MS = 10_000L
+    /** Da `speech_end` alla decisione: il tetto del server è 13 s e deve scadere prima lui. */
+    const val DECISION_MS = 15_000L
+    /** Attesa del primo frame non nullo (microfono degli occhiali non ancora pronto), da live_listen. */
+    const val LEADING_ZEROS_MS = 1_500L
+
+    // phrase_done
+    const val OK = "ok"
+    const val TEXT = "text"
+    /** Attesa massima dell'esito dopo phrase_turn. */
+    const val HOLD_MS = 120_000L
+
+    // phrase_confirm
+    const val TTL_S = "ttl_s"
+    const val DEFAULT_TTL_S = 20
+    /** Esito dato alla card quando la richiesta finisce prima di phrase_confirm_done. */
+    const val CANCELLED = "cancelled"
+
+    /** Campo di live_session_start: quale audio già detto va all'hub. */
+    const val REPLAY = "replay"
+    const val REPLAY_ALL = "all"
+    const val REPLAY_NONE = "none"
 }
 
 /** Fase 3: richiesta di sessione hub dal tap (live_start / live_declined). */

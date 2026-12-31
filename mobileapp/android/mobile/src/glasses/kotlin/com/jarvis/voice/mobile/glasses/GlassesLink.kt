@@ -14,6 +14,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleService
 import com.jarvis.voice.glasses.CameraHold
 import com.jarvis.voice.glasses.ConfirmFocus
+import com.jarvis.voice.glasses.ConfirmTap
 import com.jarvis.voice.glasses.DefaultNavLensRecovery
 import com.jarvis.voice.glasses.GlassesCamera
 import com.jarvis.voice.glasses.GlassesControls
@@ -239,6 +240,7 @@ object GlassesLink {
             // Navigazione a voce (DESIGN-nav-voce.md 3.2.1): i cinque nav_* e la capacità nav insieme
             it.liveNavTools = HubClient.NAV_PEER_TOOLS
             it.liveNavToolsEnabled = ::navVoiceAvailable
+            it.quickCommands = { prefs.quickCommands }
         }
     }
 
@@ -287,7 +289,8 @@ object GlassesLink {
     /** Comando in coda: evento degli occhiali, o tocco singolo del touchpad confermato dal tempo. */
     private sealed class Cmd {
         class Input(val input: GlassesInput) : Cmd()
-        class SingleTap(val token: Long) : Cmd()
+        /** [at] = arrivo del tocco, non quando è riconosciuto (fino a 750 ms dopo). */
+        class SingleTap(val token: Long, val at: Long) : Cmd()
     }
 
     // ── fasi 3 e 4: contenuti, conferme, fotocamera pronta, supervisore ──
@@ -314,23 +317,16 @@ object GlassesLink {
         _lensContentActive.value = content != null || navPickCard != null || NavVoiceFlow.peek()?.active() == true || homeFlow.active()
     }
 
-    /**
-     * Conferma a tocco in corso (C3): id del Pending dell'hub, testo, scadenza, fuoco (iniziale su
-     * Conferma: un pinch conferma), arrivo della richiesta, comparsa sulla lente ([shownAt], 0 =
-     * non è sulla lente: [ConfirmFocus.tooEarly] si conta da lì).
-     */
-    private class Confirm(val id: String, val text: String, val until: Long, val at: Long) {
-        @Volatile var focus = ConfirmFocus.INITIAL
-        @Volatile var shownAt = 0L
-    }
-    @Volatile private var confirm: Confirm? = null
+    private val confirmTap = ConfirmTap(SystemClock::elapsedRealtime)
+    /** Conferma a tocco in corso (C3), dell'hub o dell'orchestrator (comandi veloci). */
+    private var confirm by confirmTap::current
     /**
      * Id della conferma che è DAVVERO sulla lente adesso (ultima card mandata da [driveLens], sessione
      * READY), altrimenti null: un avviso davanti, lente in apertura o spenta, sessione fallita.
      */
-    @Volatile private var lensConfirmId: String? = null
+    private var lensConfirmId by confirmTap::onLensId
     /** Ultima risposta a una conferma con un gesto: un tocco singolo subito dopo è l'eco di quel gesto. */
-    @Volatile private var confirmAnsweredAt = 0L
+    private var confirmAnsweredAt by confirmTap::answeredAt
 
     /**
      * Navigazione a voce (DESIGN-nav-voce.md 3.4.5): card della scelta (lista, conferma, "Cambio
@@ -933,6 +929,8 @@ object GlassesLink {
             autoOff.dismiss()   // niente risposta finale sulla lente: si è passati al telefono
             c.stopEverything()
             lensKick.trySend(Unit)
+        } else {
+            c.dropQuickCommand()   // a riposo, ma la live chiesta prima potrebbe ancora aprirsi
         }
     }
 
@@ -1155,6 +1153,7 @@ object GlassesLink {
         when {
             c.liveHub.value -> c.endLiveSession()
             c.state.value != HeadState.IDLE -> c.stopEverything()
+            else -> c.dropQuickCommand()   // a riposo: un comando veloce ancora senza esito non deve aprire la live
         }
         if (navActive()) {
             // La navigazione resta: chiude live o turno, e senza nessuno dei due nasconde la mappa
@@ -1207,7 +1206,7 @@ object GlassesLink {
     /** Tasto dell'azione della card (onClick senza Inputs): come un tocco singolo. */
     private fun onCardAction() {
         Log.i(TAG, "tasto dell'azione della card")
-        inputQueue.trySend(Cmd.SingleTap(TAP_FROM_CARD))
+        inputQueue.trySend(Cmd.SingleTap(TAP_FROM_CARD, SystemClock.elapsedRealtime()))
     }
 
     /** Sessione chiusa dagli occhiali (gesto di uscita della band, "Hey Meta"): live o turno chiusi. */
@@ -1240,6 +1239,7 @@ object GlassesLink {
             when {
                 c.liveHub.value -> c.endLiveSession()
                 c.state.value != HeadState.IDLE -> c.stopEverything()
+                else -> c.dropQuickCommand()   // come closeFromLens
             }
             lensKick.trySend(Unit)
             return
@@ -1297,8 +1297,8 @@ object GlassesLink {
             is Cmd.SingleTap -> {
                 val aim = homeAims.remove(cmd.token)
                 if (cmd.token == TAP_FROM_CARD || taps.expire(cmd.token)) {
-                    if (cmd.token == TAP_FROM_CARD) runTap(GlassesControls.Tap.SINGLE, "tasto della card", null)
-                    else runTap(GlassesControls.Tap.SINGLE, "tocco singolo", SelectClassifier.TOUCHPAD, aim)
+                    if (cmd.token == TAP_FROM_CARD) runTap(GlassesControls.Tap.SINGLE, "tasto della card", null, cmd.at)
+                    else runTap(GlassesControls.Tap.SINGLE, "tocco singolo", SelectClassifier.TOUCHPAD, cmd.at, aim)
                 }
             }
         }
@@ -1355,15 +1355,16 @@ object GlassesLink {
             // Menu Casa: la riga toccata è quella sulla lente adesso, non quella di quando il tocco
             // del touchpad viene riconosciuto (530 ms dopo, magari con uno swipe in mezzo)
             val aim = if (homeFlow.active()) homeFlow.mira(homeSeen()) else null
+            val at = SystemClock.elapsedRealtime()
             when (val r = taps.onSelect(input.source, input.timestampMs)) {
-                SelectClassifier.Result.Single -> runTap(GlassesControls.Tap.SINGLE, "Select ${input.source}", input.source, aim)
-                SelectClassifier.Result.Double -> runTap(GlassesControls.Tap.DOUBLE, "doppio tocco", input.source)
+                SelectClassifier.Result.Single -> runTap(GlassesControls.Tap.SINGLE, "Select ${input.source}", input.source, at, aim)
+                SelectClassifier.Result.Double -> runTap(GlassesControls.Tap.DOUBLE, "doppio tocco", input.source, at)
                 SelectClassifier.Result.Ignored -> Log.i(TAG, "Select dopo un doppio tocco: ignorato")
                 is SelectClassifier.Result.Pending -> {
                     if (aim != null) homeAims[r.token] = aim
                     scope.launch {
                         delay(taps.pendingDelayMs)
-                        inputQueue.trySend(Cmd.SingleTap(r.token))
+                        inputQueue.trySend(Cmd.SingleTap(r.token, at))
                     }
                 }
             }
@@ -1379,15 +1380,14 @@ object GlassesLink {
         runAction(action)
     }
 
-    /** [source] = InputSource del gesto (CAPTOUCH, NEURAL_BAND), null = tasto della card. */
-    private fun runTap(tap: GlassesControls.Tap, what: String, source: String?, aim: HomeMenuFlow.Mira? = null) {
-        if (tapOnOverlay(tap, what, source, aim)) return
+    /** [source] = InputSource del gesto (CAPTOUCH, NEURAL_BAND), null = tasto della card. [at] = arrivo del gesto. */
+    private fun runTap(tap: GlassesControls.Tap, what: String, source: String?, at: Long, aim: HomeMenuFlow.Mira? = null) {
+        if (tapOnOverlay(tap, what, source, at, aim)) return
         // Eco del gesto che ha appena risposto a una conferma (il pinch della band che arriva anche
         // come onClick, o il secondo tocco di un doppio lento): non deve spegnere il microfono né,
         // con la navigazione, nascondere la mappa dopo "Annulla" (review della 0.7.1, punto 13)
-        val sinceAnswer = SystemClock.elapsedRealtime() - confirmAnsweredAt
-        if (tap == GlassesControls.Tap.SINGLE && sinceAnswer in 0 until ConfirmFocus.ECHO_MS) {
-            Log.i(TAG, "$what $sinceAnswer ms dopo la risposta alla conferma: ignorato")
+        if (tap == GlassesControls.Tap.SINGLE && confirmTap.isEcho()) {
+            Log.i(TAG, "$what subito dopo la risposta alla conferma: ignorato")
             return
         }
         // Navigazione con la mappa sulla lente, senza live né turno: il pinch dell'indice (o il tocco)
@@ -1538,6 +1538,7 @@ object GlassesLink {
             autoOff.hide()
         } else {
             autoOff.dismiss()
+            c.dropQuickCommand()   // come closeFromLens
             // Con la navigazione la sessione la decide il pilota (resta la mappa)
             if (navActive()) Log.i(TAG, "tocco o Back a riposo con la navigazione: resta la mappa")
             else session.close()
@@ -1807,10 +1808,10 @@ object GlassesLink {
 
     /** Stato del controller tradotto in card, risposta finale compresa ([LensFrames]). */
     private fun frames(c: JarvisController): Flow<LensFrames.Frame> =
-        combine(c.state, c.liveHub, c.liveLine, c.statusMessage, c.history) { st, live, line, err, hist ->
+        combine(c.state, c.liveHub, c.liveLine, c.statusMessage, c.history.combine(c.quickPending, ::Pair)) { st, live, line, err, (hist, quick) ->
             val last = hist.lastOrNull()
             lensFrames.next(st, live, line?.text, line?.fromUser == true, err, last, last?.jarvis,
-                lineTag = line?.takeIf { it.turn >= 0 }?.let { LensStatus.turnTag(it.turn) } ?: "")
+                lineTag = line?.takeIf { it.turn >= 0 }?.let { LensStatus.turnTag(it.turn) } ?: "", cancels = quick)
         }
 
     private fun startLoops() {
@@ -2377,12 +2378,10 @@ object GlassesLink {
 
     // ── C3: conferma a tocco ────────────────────────────────────────────────────
 
-    /** Dall'hub (thread di lettura): solo stato e sveglia della lente. */
+    /** Dall'hub o dall'orchestrator (thread di lettura): solo stato e sveglia della lente. */
     private val confirmHooks = object : JarvisController.ConfirmHandler {
         override fun onRequest(id: String, text: String, ttlS: Int) {
-            val now = SystemClock.elapsedRealtime()
-            val until = now + ttlS * 1_000L
-            confirm = Confirm(id, text, until, now)
+            val until = confirmTap.request(id, text, ttlS * 1_000L).until
             refreshWide()
             Log.i(TAG, "conferma $id sulla lente per $ttlS s")
             lensKick.trySend(Unit)
@@ -2390,17 +2389,19 @@ object GlassesLink {
                 delay(ttlS * 1_000L)
                 if (confirm?.id == id && confirm?.until == until) {
                     Log.i(TAG, "conferma $id scaduta sulla lente")
-                    confirm = null
-                    refreshWide()
-                    lensKick.trySend(Unit)
+                    removeConfirm()
                 }
             }
         }
 
         override fun onDone(id: String, outcome: String) {
             if (confirm?.id != id) return
-            Log.i(TAG, "conferma $id chiusa dall'hub: $outcome")
-            confirm = null
+            Log.i(TAG, "conferma $id chiusa: $outcome")
+            removeConfirm()
+        }
+
+        private fun removeConfirm() {
+            confirmTap.remove(turn = !controller.liveHub.value)
             refreshWide()
             lensKick.trySend(Unit)
         }
@@ -2453,6 +2454,11 @@ object GlassesLink {
             return
         }
         if (confirm?.id != card.tag) return
+        // Come il pinch: un sì cliccato appena comparsa la card era per quella di prima
+        if (yes && !confirmTap.accepts(SystemClock.elapsedRealtime())) {
+            Log.i(TAG, "tasto Conferma della conferma ${card.tag} ignorato: troppo presto")
+            return
+        }
         replyConfirm(yes, null)
     }
 
@@ -2576,8 +2582,11 @@ object GlassesLink {
         return false
     }
 
-    /** Tocco con una conferma o un contenuto sulla lente: valgono per loro. true = gestito. */
-    private fun tapOnOverlay(tap: GlassesControls.Tap, what: String, source: String?, aim: HomeMenuFlow.Mira?): Boolean {
+    /**
+     * Tocco arrivato a [at] con una conferma o un contenuto sulla lente: valgono per loro. true = gestito.
+     * I primi 800 ms di una conferma si contano su [at]: riconosciuto dopo, il tocco sembrerebbe tardivo.
+     */
+    private fun tapOnOverlay(tap: GlassesControls.Tap, what: String, source: String?, at: Long, aim: HomeMenuFlow.Mira?): Boolean {
         val now = SystemClock.elapsedRealtime()
         navAsk?.let { a ->
             if (now < a.until) {
@@ -2587,7 +2596,7 @@ object GlassesLink {
                 }
                 val onLens = lastDecision?.card?.tag == a.kind.tag &&
                     session.status.value == GlassesSession.Status.READY
-                if (!ConfirmFocus.acceptsSingleTap(onLens, a.shownAt, now)) {
+                if (!ConfirmFocus.acceptsSingleTap(onLens, a.shownAt, at)) {
                     NavLog.i(NAV_INPUT_TAG, "$what sulla domanda \"${a.kind.what}\" ignorato: " +
                         if (onLens) "troppo presto" else "la domanda non è sulla lente")
                     return true
@@ -2607,11 +2616,11 @@ object GlassesLink {
                 // un gesto per la card di prima). Il doppio tocco, cioè "no", vale sempre; il sì a
                 // voce resta.
                 if (tap != GlassesControls.Tap.DOUBLE) {
-                    val onLens = lensConfirmId == c.id && alert?.let { now < it.second } != true &&
+                    val visible = alert?.let { now < it.second } != true &&
                         session.status.value == GlassesSession.Status.READY
-                    if (!ConfirmFocus.acceptsSingleTap(onLens, c.shownAt, now)) {
+                    if (!visible || !confirmTap.accepts(at)) {
                         Log.i(TAG, "$what sulla conferma ${c.id} ignorato: " +
-                            if (onLens) "troppo presto (${now - c.shownAt} ms dalla comparsa)" else "la card non è sulla lente")
+                            if (visible && lensConfirmId == c.id) "troppo presto (${at - c.shownAt} ms dalla comparsa)" else "la card non è sulla lente")
                         return true
                     }
                 }
@@ -2641,7 +2650,7 @@ object GlassesLink {
                     session.status.value == GlassesSession.Status.READY
                 // La conferma vuole la card sulla lente da almeno 800 ms: il pinch che ha scelto
                 // nella lista non avvia anche lei
-                val accepted = if (NavPickCards.isGoTag(pc.tag)) ConfirmFocus.acceptsSingleTap(onLens, navPickShownAt, now) else onLens
+                val accepted = if (NavPickCards.isGoTag(pc.tag)) ConfirmFocus.acceptsSingleTap(onLens, navPickShownAt, at) else onLens
                 if (!accepted) {
                     NavLog.i(NavVoiceFlow.TAG, "$what sulla scelta ignorato: " + if (onLens) "troppo presto" else "la scelta non è sulla lente")
                     return true
@@ -3029,11 +3038,7 @@ object GlassesLink {
         }
         val c = confirm
         if (card.kind == LensCard.Kind.CONFIRM && c != null && card.tag == c.id) {
-            if (lensConfirmId != c.id) {
-                c.shownAt = SystemClock.elapsedRealtime()
-                Log.i(TAG, "conferma ${c.id} sulla lente dopo ${c.shownAt - c.at} ms")
-            }
-            lensConfirmId = c.id
+            if (confirmTap.shown(c)) Log.i(TAG, "conferma ${c.id} sulla lente dopo ${c.shownAt - c.at} ms")
         } else {
             lensConfirmId = null
         }

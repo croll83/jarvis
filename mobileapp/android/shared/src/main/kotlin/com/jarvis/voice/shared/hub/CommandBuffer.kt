@@ -25,6 +25,8 @@ class CommandBuffer(
     private val minSpeechMs: Int = DEFAULT_MIN_SPEECH_MS,
     private val marginDb: Double = DEFAULT_MARGIN_DB,
     private val minDbfs: Double = DEFAULT_MIN_DBFS,
+    /** Al tetto esce l'audio più vecchio invece di perdere quello nuovo (comandi veloci). */
+    private val dropOldest: Boolean = false,
 ) {
     private val lock = Object()
     private var buf = ByteArray(minOf(maxBytes, 64 * 1024))
@@ -33,20 +35,31 @@ class CommandBuffer(
     /** Byte nel buffer. */
     val length: Int get() = synchronized(lock) { size }
 
-    /** Aggiunge un frame del mic; oltre il tetto il resto si perde (l'inizio del comando conta di più). */
-    fun add(frame: ByteArray) {
+    /**
+     * Aggiunge un frame del mic; oltre il tetto il resto si perde (l'inizio del comando conta di più),
+     * salvo [dropOldest]. Ritorna i byte tolti dall'inizio.
+     */
+    fun add(frame: ByteArray): Int {
         synchronized(lock) {
-            val room = maxBytes - size
-            if (room <= 0 || frame.isEmpty()) return
-            val n = minOf(room, frame.size)
+            val dropped = if (dropOldest) (size + frame.size - maxBytes).coerceIn(0, size) else 0
+            if (dropped > 0) {
+                buf.copyInto(buf, 0, dropped, size)
+                size -= dropped
+            }
+            val n = minOf(maxBytes - size, frame.size)
+            if (n <= 0) return dropped
             if (size + n > buf.size) buf = buf.copyOf(minOf(maxBytes, max(buf.size * 2, size + n)))
             System.arraycopy(frame, 0, buf, size, n)
             size += n
             lock.notifyAll()
+            return dropped
         }
     }
 
-    fun snapshot(): ByteArray = synchronized(lock) { buf.copyOf(size) }
+    fun snapshot(): ByteArray = from(0)
+
+    /** Copia dal byte [offset] in poi (vuota oltre la fine). */
+    fun from(offset: Int): ByteArray = synchronized(lock) { buf.copyOfRange(minOf(offset, size), size) }
 
     /** Millisecondi di parlato nel buffer (VAD a energia). */
     fun speechMs(): Int = speechMs(snapshot(), skipBytes, marginDb, minDbfs)
@@ -77,6 +90,8 @@ class CommandBuffer(
         const val FRAME_SAMPLES = AudioFormat.SAMPLE_RATE / 50   // 20 ms
         const val BYTES_PER_MS = AudioFormat.SAMPLE_RATE * 2 / 1000
         const val DEFAULT_MAX_BYTES = 8 * AudioFormat.SAMPLE_RATE * 2        // 8 s
+        /** Con i comandi veloci: la frase più l'attesa della decisione dell'orchestrator. */
+        const val PHRASE_MAX_BYTES = 20 * AudioFormat.SAMPLE_RATE * 2        // 20 s
         const val DEFAULT_SKIP_BYTES = 200 * BYTES_PER_MS                    // 200 ms
         const val DEFAULT_MIN_SPEECH_MS = 300
         const val DEFAULT_MARGIN_DB = 10.0
