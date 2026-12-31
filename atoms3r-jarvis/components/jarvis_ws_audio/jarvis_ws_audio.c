@@ -27,6 +27,7 @@
 #include "jarvis_codec.h"
 #include "jarvis_duplex_policy.h"
 #include "jarvis_live_wake_policy.h"
+#include "jarvis_ota.h"
 
 #include <string.h>
 #include <stdio.h>
@@ -321,8 +322,10 @@ static bool send_json_hello(const char *device_id, const char *fw_version) {
     // aec_ref: in duplex the uplink can carry the ES8311 DAC loopback next to the mic
     // live_wake: wake_detected{live,req_id} is acked (live_wake_ack) and the tap
     // sends live_start{trigger:"tap"} (design 19.3); the server checks this cap
+    // ota: the server can send ota_update (jarvis_ota.h)
     cJSON *caps = cJSON_AddArrayToObject(json, "caps");
     if (caps) {
+        cJSON_AddItemToArray(caps, cJSON_CreateString("ota"));
         cJSON_AddItemToArray(caps, cJSON_CreateString("aec_ref"));
         cJSON_AddItemToArray(caps, cJSON_CreateString("live_wake"));
     }
@@ -941,6 +944,7 @@ static void ws_event_handler(void *handler_args, esp_event_base_t base,
                                 cJSON_GetObjectItem(msg, "type"));
                             if (type) {
                                 if (strcmp(type, "welcome") == 0 || strcmp(type, "live_on_wake") == 0) {
+                                    jarvis_ota_confirm();  // WiFi, server and WS work: no rollback
                                     // The wakeword-server's own welcome has no flag; the
                                     // orchestrator's (forwarded on every relay open) and the
                                     // live_on_wake push (admin toggle) carry live_on_wake
@@ -1101,6 +1105,17 @@ static void ws_event_handler(void *handler_args, esp_event_base_t base,
                                         int v = mic->valueint;
                                         duplex_mic_vu = (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
                                         duplex_mic_vu_ms = duplex_now_ms();
+                                    }
+
+                                } else if (strcmp(type, "ota_update") == 0) {
+                                    cJSON *size = cJSON_GetObjectItem(msg, "size");
+                                    // Started by main_task, only at rest
+                                    if (!jarvis_ota_request(
+                                            cJSON_GetStringValue(cJSON_GetObjectItem(msg, "path")),
+                                            cJSON_GetStringValue(cJSON_GetObjectItem(msg, "sha256")),
+                                            cJSON_IsNumber(size) ? size->valueint : 0)) {
+                                        send_json_kv("ota_status", "status", "error",
+                                                     "detail", "bad request or already updating");
                                     }
 
                                 } else if (strcmp(type, "ping") == 0) {
@@ -1375,7 +1390,7 @@ static void ws_persistent_task(void *arg) {
 
         // === Phase 2: Connected! Send hello ===
         ESP_LOGI(TAG, "Connected! Sending hello...");
-        send_json_hello(device_id_buf, JARVIS_WS_FW_VERSION);
+        send_json_hello(device_id_buf, jarvis_ota_version());
 
         // === Phase 3: Main loop (idle + audio sessions) ===
         int64_t last_ping_time = esp_timer_get_time() / 1000;
@@ -1663,6 +1678,10 @@ void jarvis_ws_audio_get_duplex_levels(uint8_t *jarvis_level, uint8_t *user_leve
 void jarvis_ws_audio_send_state(const char *state_str) {
     if (!state_str) return;
     send_json("state", "state", state_str);
+}
+
+void jarvis_ws_audio_send_ota_status(const char *status, const char *detail) {
+    send_json_kv("ota_status", "status", status, detail ? "detail" : NULL, detail);
 }
 
 void jarvis_ws_audio_send_speaker_stop(void) {

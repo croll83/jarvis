@@ -478,6 +478,7 @@ async def _normalize_openrouter(text: str, llm_params: dict) -> Optional[str]:
     }
     payload = {
         "model": config.OPENROUTER_ROUTER_MODEL,
+        "reasoning": config.OPENROUTER_REASONING,
         "messages": [
             {"role": "system", "content": _stt_normalize_system()},
             {"role": "user", "content": text}
@@ -614,6 +615,7 @@ async def _pre_route_openrouter(text: str, llm_params: dict) -> Optional[dict]:
     }
     payload = {
         "model": config.OPENROUTER_ROUTER_MODEL,
+        "reasoning": config.OPENROUTER_REASONING,
         "messages": [
             {"role": "system", "content": _PRE_ROUTE_SYSTEM},
             {"role": "user", "content": text}
@@ -713,7 +715,7 @@ async def get_routing(text: str, context: dict) -> dict:
 
 
 async def _get_routing_openrouter(text: str, context: dict) -> dict:
-    """Routing via OpenRouter API (Qwen 2.5 7B)."""
+    """Routing via OpenRouter API (config.OPENROUTER_ROUTER_MODEL)."""
     if not config.OPENROUTER_API_KEY:
         logger.error("OPENROUTER_API_KEY not configured, falling back to Ollama")
         return await _qwen_routing_call(text, context)
@@ -732,6 +734,7 @@ async def _get_routing_openrouter(text: str, context: dict) -> dict:
     _rp = get_llm_params("routing")
     payload = {
         "model": config.OPENROUTER_ROUTER_MODEL,
+        "reasoning": config.OPENROUTER_REASONING,
         "messages": [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt}
@@ -1113,6 +1116,7 @@ async def _quick_response_openrouter(text: str, system_prompt: str, llm_params: 
     }
     payload = {
         "model": config.OPENROUTER_ROUTER_MODEL,
+        "reasoning": config.OPENROUTER_REASONING,
         "messages": [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": text}
@@ -1162,6 +1166,7 @@ async def call_qwen_summary(prompt: str, max_tokens: int = 150) -> str:
         _rp = get_llm_params("summary")
         payload = {
             "model": config.OPENROUTER_ROUTER_MODEL,
+            "reasoning": config.OPENROUTER_REASONING,
             "messages": messages,
             "max_tokens": max_tokens or _rp["max_tokens"],
             "temperature": _rp["temperature"]

@@ -3,8 +3,8 @@
 # (mutuamente esclusive).
 #
 # Il GB10 ha una pool di memoria UNIFICATA (~121 GiB) condivisa fra CPU e GPU.
-# Saturarla blocca il kernel senza OOM ne' log — e' gia' successo tre volte
-# (flash-next/docs/memory-incident-2026-09-04.md). Per questo le modalita'
+# Saturarla blocca il kernel senza OOM ne' log, e per ripartire bisogna staccare
+# la corrente. Per questo le modalita'
 # non si sovrappongono MAI: si spegne del tutto quella uscente, si attende che
 # la memoria sia davvero tornata libera, e solo allora si accende l'altra.
 # In caso di dubbio lo script ABORTISCE invece di forzare.
@@ -27,12 +27,14 @@
 # generazione dura ore: per questo non viene spento se ha job attivi, a meno
 # di --force.
 #
-# Lo switch e' sincrono e lungo (vllm carica ~98 GiB: diversi minuti). Il
+# Lo switch e' sincrono e lungo (vllm: circa 4 minuti). Il
 # progresso viene scritto in STATE_FILE cosi' la dashboard puo' fare polling
 # mentre lo script gira in background.
 set -uo pipefail
 
-FLASH_DIR="${FLASH_DIR:-/home/jarvis/flash-next}"
+# Cartella della ricetta di dark-jarvis (start.sh, stop.sh, logs/). Per provarne
+# un'altra, a vllm spento: FLASH_DIR=<cartella> gb10-mode llm
+FLASH_DIR="${FLASH_DIR:-/home/jarvis/flash-nvidia}"
 # /run e' root-only: lo script gira come jarvis (stesso utente della dashboard).
 STATE_DIR="${STATE_DIR:-/var/lib/gb10-mode}"
 [[ -d "$STATE_DIR" && -w "$STATE_DIR" ]] || STATE_DIR="${TMPDIR:-/tmp}/gb10-mode"
@@ -213,7 +215,7 @@ wait_until() {  # description timeout check_cmd...
 
 stop_vllm() {
     vllm_container_up || { log "vllm gia' spento"; return 0; }
-    log "spengo vllm ($VLLM_CONTAINER) via flash-next/stop.sh"
+    log "spengo vllm ($VLLM_CONTAINER) via $FLASH_DIR/stop.sh"
     state_write true stopping-vllm "spengo vllm"
     "$FLASH_DIR/stop.sh" 9>&- >>"$LOG_FILE" 2>&1 || log "stop.sh ha segnalato un errore (procedo, verifico sotto)"
     local waited=0
@@ -234,8 +236,8 @@ start_vllm() {
         log "ABORT: maestro ancora su, non accendo vllm"; return 1
     fi
     wait_mem "$MEM_FOR_VLLM" || return 1
-    log "avvio vllm via flash-next/start.sh (parametri da .env: ABLIT=1, PORT=30000)"
-    state_write true starting-vllm "avvio vllm (carica ~98 GiB, alcuni minuti)"
+    log "avvio vllm via $FLASH_DIR/start.sh"
+    state_write true starting-vllm "avvio vllm (circa 4 minuti)"
     ( cd "$FLASH_DIR" && exec ./start.sh ) 9>&- >>"$LOG_FILE" 2>&1 &
     local pid=$!
     # start.sh aspetta /health senza timeout proprio: allo scadere del nostro lo
