@@ -867,6 +867,10 @@ class LivePronta(_ConGiro):
 
     async def test_annullata_dal_peer(self):
         await self.wake()
+        for _ in range(200):  # annullare prima che il preavviso parta e' un altro caso: non si manda niente
+            if self.hub:
+                break
+            await asyncio.sleep(0.01)
         await main.handle_live_cancel(DEV, "r1")
         await asyncio.wait({self.compito}, timeout=1)
         await self.settle()
