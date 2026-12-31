@@ -164,9 +164,8 @@
             Orchestrator .env:
               WAKEWORD_SERVER_URLS={"LOCATION_ID": "http://{{ tailscale_ip.stdout | default('IP') }}:8200"}
 
-            Firmware sdkconfig.local:
-              CONFIG_JARVIS_SERVER_HOST="{{ ansible_host }}"
-              CONFIG_JARVIS_SERVER_PORT=8200
-              CONFIG_JARVIS_WS_URL="ws://{{ ansible_host }}:8200/ws/audio"
-              CONFIG_USE_LOCAL_WAKEWORD=n
+            Firmware atoms3r-jarvis/houses/<casa>.env:
+              SERVER_HOST={{ ansible_host }}
+              SERVER_PORT=8200
+              OTA_URL=http://{{ tailscale_ip.stdout | default('IP') }}:8200
           ================================================================

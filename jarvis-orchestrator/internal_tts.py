@@ -327,6 +327,7 @@ async def _preprocess_tts_text_llm(text: str) -> str:
             }
             payload = {
                 "model": _cfg.OPENROUTER_ROUTER_MODEL,
+                "reasoning": _cfg.OPENROUTER_REASONING,
                 "messages": [
                     {"role": "system", "content": _TTS_PREPROCESS_PROMPT},
                     {"role": "user", "content": text},

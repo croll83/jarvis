@@ -119,13 +119,14 @@ docker compose up -d --build
 ```
 
 ### Firmware AtomS3R
-Nel file `sdkconfig.local`:
-```
-CONFIG_JARVIS_SERVER_HOST="<IP_WAKEWORD_SERVER>"
-CONFIG_JARVIS_SERVER_PORT=8200
-CONFIG_JARVIS_WS_URL="ws://<IP_WAKEWORD_SERVER>:8200/ws/audio"
-CONFIG_USE_LOCAL_WAKEWORD=n
-```
+Indirizzo di questo server, WiFi e token vanno in `atoms3r-jarvis/houses/<casa>.env`, poi un flash USB
+(vedi `atoms3r-jarvis/README.md`).
+
+Aggiornamento via WiFi (firmware >= 5.4.0): `atoms3r-jarvis/tools/ota.py <casa>` usa questi endpoint.
+- `POST /api/ota/{device_id}` (Bearer `DEVICE_API_TOKEN`), corpo = `jarvis_atoms3r.bin`: controlla
+  l'immagine, la tiene in memoria e manda `ota_update` al device, solo se è a riposo.
+- `GET /firmware/{sha256}.bin`: la scarica il device.
+- `GET /api/devices`: `ota` è l'ultimo stato mandato dal device (`started`, `rebooting`, `busy`, `error`).
 
 ## Troubleshooting
 

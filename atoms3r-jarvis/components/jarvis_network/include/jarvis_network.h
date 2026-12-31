@@ -39,10 +39,15 @@ typedef struct {
 } device_config_t;
 
 /**
- * @brief Initialize network (WiFi connection)
- * @return true on success
+ * @brief Initialize network (WiFi credentials from jarvis_settings) and wait up to 30 s
+ * @return true if connected; false = not yet, it keeps retrying in background
  */
 bool jarvis_network_init(void);
+
+/**
+ * @brief Wait for the WiFi connection
+ */
+bool jarvis_network_wait_connected(uint32_t timeout_ms);
 
 /**
  * @brief Deinitialize network

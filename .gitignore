@@ -78,3 +78,6 @@ restore_*.log
 # env backups hold secrets (handoff §0)
 .env.bak.*
 .env.bak-*
+
+# AtomS3R: WiFi e token per casa (vedi houses/example.env.example)
+atoms3r-jarvis/houses/*.env
