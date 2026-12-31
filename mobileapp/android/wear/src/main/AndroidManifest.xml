@@ -43,5 +43,34 @@
                 android:resource="@drawable/robocat_idle" />
         </service>
 
+        <!-- Fase 4: "Jarvis occhiali", comando per gli occhiali al telefono. Voce nel launcher (live),
+             assegnabile al doppio tocco del tasto Home; la tile la apre con l'extra cmd. -->
+        <activity
+            android:name=".GlassesCommandActivity"
+            android:exported="true"
+            android:label="Jarvis occhiali"
+            android:taskAffinity="com.jarvis.voice.wear.glasses"
+            android:excludeFromRecents="true"
+            android:launchMode="singleTask">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- Tile "Jarvis occhiali": Live e Chiedi -->
+        <service
+            android:name=".tile.GlassesTileService"
+            android:exported="true"
+            android:label="Jarvis occhiali"
+            android:permission="com.google.android.wearable.permission.BIND_TILE_PROVIDER">
+            <intent-filter>
+                <action android:name="androidx.wear.tiles.action.BIND_TILE_PROVIDER" />
+            </intent-filter>
+            <meta-data
+                android:name="androidx.wear.tiles.PREVIEW"
+                android:resource="@drawable/robocat_idle" />
+        </service>
+
     </application>
 </manifest>

@@ -102,11 +102,15 @@ curl -s -X POST "$JARVIS_ORCHESTRATOR_URL/api/tools/home_control" \
 `source_channel` is mandatory. Security levels L1-L4 auto-enforced. L3 actions (cameras, locks) require Telegram approval.
 
 ### user_context
-User profile, current location, preferences, role.
+User profile, last known home, preferences, role.
 ```bash
 curl -s "$JARVIS_ORCHESTRATOR_URL/api/tools/user_context?user_id=marco" \
   -H "Authorization: Bearer $AI_AGENT_TOKEN"
 ```
+`user_id` is the numeric id (`1`) or the user name (`marco`, case-insensitive); an unknown user returns 404.
+`location_id` is the last home where the user used Jarvis, NOT a GPS position: check `source`
+(`last_voice_location`, `last_known_location` = chosen from Telegram, `default` = nothing known)
+and `updated_at` before saying where the user is.
 
 ### locations
 List all HA locations with health status.

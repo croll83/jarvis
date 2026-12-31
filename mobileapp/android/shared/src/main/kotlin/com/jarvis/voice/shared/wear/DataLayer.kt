@@ -51,4 +51,16 @@ object DataLayer {
      * Solo verso gli watch sul canale legacy [PATH_AUDIO]: sul canale a frame il clear è in banda.
      */
     const val PATH_CLEAR = "/jarvis/clear"
+
+    /**
+     * MessageClient watch→phone (fase 4, pulsante "Jarvis occhiali"): comando per gli occhiali,
+     * payload JSON UTF-8 `{"cmd":"live"|"ask"|"stop","id":"<8 hex>"}` (vedi [WatchGlasses]).
+     */
+    const val PATH_GLASSES = "/jarvis/glasses"
+
+    /**
+     * MessageClient phone→watch: esito di [PATH_GLASSES], `{"id","ok":true,"result":"started"|"stopped"}`
+     * oppure `{"id","ok":false,"reason":...}`.
+     */
+    const val PATH_GLASSES_ACK = "/jarvis/glasses/ack"
 }

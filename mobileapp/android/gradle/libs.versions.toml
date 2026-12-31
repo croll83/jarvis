@@ -1,6 +1,7 @@
 [versions]
 agp = "8.13.2"
-kotlin = "2.0.21"
+# 2.3.0: minimo del Navigation SDK 7.9.1 (il suo POM tira kotlin-stdlib 2.3.0)
+kotlin = "2.3.0"
 coreKtx = "1.15.0"
 lifecycle = "2.8.7"
 activityCompose = "1.9.3"
@@ -16,12 +17,26 @@ concentus = "1.0.2"
 rive = "11.7.1"
 junit = "4.13.2"
 orgJson = "20240303"
+# Solo test: schermate Compose disegnate in JVM (ScreenshotTest)
+robolectric = "4.18.1"
+# Meta Wearables Device Access Toolkit (solo build "glasses", modulo :glasses)
+mwdat = "1.1.1"
+# Firebase Cloud Messaging, solo build "glasses" (telecomando degli occhiali)
+firebaseBom = "35.3.0"
+# Posizione del telefono per Jarvis (fused location), solo build "glasses"
+playLocation = "21.3.0"
+# Google Navigation SDK per la navigazione sulla lente, solo build "glasses". Ultima della serie 7:
+# la 8.x chiede AGP 9.0.1 e Gradle 9.1 (DESIGN-navigazione.md, 1.2)
+navigationSdk = "7.9.1"
+# Desugaring obbligatorio per il Navigation SDK (variante nio, dalla 7.5.0; 2.1.5 raccomandata dalla 7.7.0)
+desugarJdkLibs = "2.1.5"
 
 [libraries]
 androidx-core-ktx = { module = "androidx.core:core-ktx", version.ref = "coreKtx" }
 androidx-lifecycle-runtime-ktx = { module = "androidx.lifecycle:lifecycle-runtime-ktx", version.ref = "lifecycle" }
 androidx-lifecycle-service = { module = "androidx.lifecycle:lifecycle-service", version.ref = "lifecycle" }
 androidx-activity-compose = { module = "androidx.activity:activity-compose", version.ref = "activityCompose" }
+androidx-activity = { module = "androidx.activity:activity", version.ref = "activityCompose" }
 compose-bom = { module = "androidx.compose:compose-bom", version.ref = "composeBom" }
 compose-ui = { module = "androidx.compose.ui:ui" }
 compose-ui-graphics = { module = "androidx.compose.ui:ui-graphics" }
@@ -33,6 +48,7 @@ okhttp = { module = "com.squareup.okhttp3:okhttp", version.ref = "okhttp" }
 kotlinx-coroutines-android = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-android", version.ref = "coroutines" }
 kotlinx-coroutines-play-services = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-play-services", version.ref = "coroutines" }
 play-services-wearable = { module = "com.google.android.gms:play-services-wearable", version.ref = "playWearable" }
+play-services-location = { module = "com.google.android.gms:play-services-location", version.ref = "playLocation" }
 wear-compose-material = { module = "androidx.wear.compose:compose-material", version.ref = "wearCompose" }
 wear-compose-foundation = { module = "androidx.wear.compose:compose-foundation", version.ref = "wearCompose" }
 wear-tiles = { module = "androidx.wear.tiles:tiles", version.ref = "wearTiles" }
@@ -43,9 +59,19 @@ glance-material3 = { module = "androidx.glance:glance-material3", version.ref = 
 concentus = { module = "io.github.jaredmdobson:concentus", version.ref = "concentus" }
 rive-android = { module = "app.rive:rive-android", version.ref = "rive" }
 junit = { module = "junit:junit", version.ref = "junit" }
+robolectric = { module = "org.robolectric:robolectric", version.ref = "robolectric" }
+compose-ui-test-junit4 = { module = "androidx.compose.ui:ui-test-junit4" }
 org-json = { module = "org.json:json", version.ref = "orgJson" }
 okhttp-mockwebserver = { module = "com.squareup.okhttp3:mockwebserver", version.ref = "okhttp" }
 guava = { module = "com.google.guava:guava", version = "33.6.0-android" }
+mwdat-core = { module = "com.meta.wearable:mwdat-core", version.ref = "mwdat" }
+mwdat-camera = { module = "com.meta.wearable:mwdat-camera", version.ref = "mwdat" }
+mwdat-display = { module = "com.meta.wearable:mwdat-display", version.ref = "mwdat" }
+mwdat-inputs = { module = "com.meta.wearable:mwdat-inputs", version.ref = "mwdat" }
+firebase-bom = { module = "com.google.firebase:firebase-bom", version.ref = "firebaseBom" }
+firebase-messaging = { module = "com.google.firebase:firebase-messaging" }
+google-navigation = { module = "com.google.android.libraries.navigation:navigation", version.ref = "navigationSdk" }
+desugar-jdk-libs-nio = { module = "com.android.tools:desugar_jdk_libs_nio", version.ref = "desugarJdkLibs" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

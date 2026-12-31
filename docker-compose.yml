@@ -11,7 +11,7 @@
 # - redis: context bus a breve termine (:6379). Memoria ed embedding: jarvis-memory (:8210, repo a parte)
 #
 # AUDIO SERVICES (su GX10 DGX Spark via Tailscale):
-# - Parakeet STT (nvidia/parakeet-tdt-0.6b-v3): STT multilingue, ~4.1 GiB VRAM, :9000
+# - Parakeet STT (nvidia/parakeet-tdt-0.6b-v3): SPENTO dal 30/12/2026, installato per tornare indietro (:9000)
 # - CosyVoice3 (Fun-CosyVoice3-0.5B): TTS zero-shot voice cloning, ~3.6 GiB VRAM, :9880
 # Nota: Whisper, XTTSv2, Qwen3-TTS DEPRECATI
 #
@@ -33,7 +33,8 @@
 # Installazione: curl -fsSL https://tailscale.com/install.sh | sh
 #
 # NOTA SU GX10 (NVIDIA DGX Spark):
-# STT (Parakeet :9000) e TTS (CosyVoice3 :9880) girano sul GX10 (100.98.187.12)
+# STT: TinyASR, sulla CPU dentro il container orchestrator (jarvis-orchestrator/tiny_stt.py).
+# TTS (CosyVoice3 :9880) gira sul GX10 (100.98.187.12)
 # come servizi systemd. L'orchestrator li raggiunge via Tailscale.
 # Vedi infrastructure/gb10/gx10-full-inventory.md per dettagli.
 #
@@ -105,9 +106,9 @@ services:
       retries: 3
 
   # ===========================================================================
-  # SPEECH-TO-TEXT & TTS — Ora su GX10 DGX Spark (via Tailscale)
+  # SPEECH-TO-TEXT (nell'orchestrator) & TTS (GX10 DGX Spark, via Tailscale)
   # ===========================================================================
-  # STT: Parakeet (nvidia/parakeet-tdt-0.6b-v3) su GX10 :9000 — dal 2026-09-25 esteso con DeepFilterNet3 (enhance) + Nemotron 3 Diarization (?diarize=true), vedi audiofront in wiki
+  # STT: TinyASR sulla CPU, nel container orchestrator (dal 30/12/2026; prima Parakeet su GX10 :9000)
   # TTS: CosyVoice3 (Fun-CosyVoice3-0.5B) su GX10 :9880
   # Whisper, XTTSv2, Qwen3-TTS DEPRECATI — Dockerfile/script preservati
   # Questo libera ~3.6 GB VRAM sull'Atomman per upgrade router (100K ctx)
@@ -143,9 +144,10 @@ services:
       - REDIS_URL=${REDIS_URL}
       - JARVIS_MEMORY_URL=${JARVIS_MEMORY_URL:-http://100.88.84.81:8210}
       - JARVIS_MEMORY_TOKEN=${JARVIS_MEMORY_TOKEN}
-      # STT (Parakeet su GX10 via Tailscale)
-      - STT_ENGINE=parakeet
-      - STT_URL=http://100.98.187.12:9000
+      # STT: "tinyasr" gira qui dentro. Per tornare a Parakeet: riaccendere parakeet-stt.service
+      # sul GX10 e mettere STT_ENGINE=parakeet nel .env (l'URL del GX10 e' gia' il default).
+      - STT_ENGINE=${STT_ENGINE:-tinyasr}
+      - STT_URL=${STT_URL:-}
       # AI Agent gira su VM separata — raggiungibile via Tailscale + TLS
       - AI_AGENT_URL=${AI_AGENT_URL:-}
       - AI_AGENT_URL_VOICE=${AI_AGENT_URL_VOICE:-}

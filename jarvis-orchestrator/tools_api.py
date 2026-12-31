@@ -18,6 +18,7 @@ All endpoints are behind bearer token authentication (AI_AGENT_TOKEN).
 - media_cast/stop:       Stop active cast on a TV
 - notify_device:         Speak an async notice (timer/alarm/monitor) on a voice device
 - voice_devices:         List configured voice devices with audio path + connection
+- show_on_device:        Show a card/list/text on the glasses lens (glasses_show_api.py)
 """
 
 import asyncio
@@ -126,6 +127,13 @@ class UserContextResponse(BaseModel):
     location_name: Optional[str] = None
     preferences: Dict[str, Any] = {}
     role: Optional[str] = None
+    # Da dove viene location_id: 'last_voice_location' (ultima casa in cui l'utente ha
+    # parlato a un device), 'last_known_location' (ultima casa scelta da Telegram),
+    # 'default' (nessuna casa nota, config.DEFAULT_LOCATION_ID).
+    source: Optional[str] = None
+    set_via: Optional[str] = None      # user_locations.source grezzo: voice, telegram_sticky, ...
+    updated_at: Optional[str] = None   # ISO 8601 Europe/Rome dell'ultimo aggiornamento
+    note: Optional[str] = None
 
 
 class SecurityActionRequest(BaseModel):
@@ -517,18 +525,72 @@ async def tool_speaker_id(
         return SpeakerIdResponse(identified=False)
 
 
+_USER_CONTEXT_NOTE = (
+    "location_id e' l'ultima casa nota dell'utente, non la sua posizione GPS: "
+    "dice dove ha usato Jarvis l'ultima volta, non dove si trova adesso."
+)
+
+
+def _resolve_user_ref(user_ref: str):
+    """user_id numerico ('1') o nome utente ('marco', 'Marco'): l'utente o None."""
+    from database import get_user_by_id, get_user_by_name
+
+    ref = (user_ref or "").strip()
+    if not ref:
+        return None
+    # isdecimal e non isdigit: "²".isdigit() e' vero ma int("²") solleva (revisione 14/12)
+    if ref.isascii() and ref.isdecimal():
+        return get_user_by_id(int(ref))
+    return get_user_by_name(ref)
+
+
+def _iso_rome(ts: Optional[float]) -> Optional[str]:
+    if not ts:
+        return None
+    try:
+        import zoneinfo
+        from datetime import datetime
+        return datetime.fromtimestamp(float(ts), zoneinfo.ZoneInfo("Europe/Rome")).isoformat(timespec="seconds")
+    except Exception:
+        return None
+
+
 @router.get("/user_context", response_model=UserContextResponse)
 async def tool_get_user_context(
     user_id: str,
     _: None = Depends(verify_ai_agent_token)
 ):
-    """Get user context: info, location, preferences."""
-    try:
-        from database import get_user_by_id, get_user_location, get_location, _get_conn
+    """Get user context: info, last known home, preferences.
 
-        user = get_user_by_id(user_id)
-        user_loc = get_user_location(user_id)
-        loc_id = user_loc.location_id if user_loc else config.DEFAULT_LOCATION_ID
+    user_id: numeric id ('1') or user name ('marco', case-insensitive). Unknown user -> 404
+    (before 14/12/2026 a name silently fell back to DEFAULT_LOCATION_ID, see tests).
+    location_id is the last known home (source/updated_at say where it comes from), not GPS.
+    """
+    try:
+        user = _resolve_user_ref(user_id)
+    except Exception as e:
+        # DB non leggibile: errore esplicito, non una risposta vuota che sembra "nessun utente"
+        logger.error(f"user_context: risoluzione di '{user_id}' fallita: {e}")
+        raise HTTPException(status_code=503, detail="Database utenti non disponibile, riprova.")
+    if user is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Utente sconosciuto: '{user_id}'. Passa l'id numerico o il nome di un utente registrato.",
+        )
+
+    uid = str(user.id)
+    role = getattr(user.role, "value", user.role)
+    try:
+        from database import get_user_location, get_location, _get_conn
+
+        user_loc = get_user_location(user.id)
+        if user_loc and user_loc.location_id:
+            loc_id = user_loc.location_id
+            set_via = user_loc.source
+            source = "last_voice_location" if set_via == "voice" else "last_known_location"
+            updated_at = _iso_rome(user_loc.updated_at)
+        else:
+            loc_id, set_via, source, updated_at = config.DEFAULT_LOCATION_ID, None, "default", None
 
         # Recupera nome location
         loc = get_location(loc_id)
@@ -542,17 +604,21 @@ async def tool_get_user_context(
         conn.close()
 
         return UserContextResponse(
-            user_id=user_id,
-            user_name=user.name if user else None,
+            user_id=uid,
+            user_name=user.name,
             location_id=loc_id,
             location_name=loc_name,
             preferences=prefs or {},
-            role=user.role if user else None,
+            role=role,
+            source=source,
+            set_via=set_via,
+            updated_at=updated_at,
+            note=_USER_CONTEXT_NOTE,
         )
 
     except Exception as e:
         logger.error(f"user_context error: {e}")
-        return UserContextResponse(user_id=user_id)
+        return UserContextResponse(user_id=uid, user_name=user.name, role=role)
 
 
 @router.post("/security", response_model=SecurityActionResponse)
@@ -1670,7 +1736,7 @@ _ENERGY_REPORT_SENSORS = {
             "C": "sensor.impianti_meter_principale_casa_phase_c_tensione",
         },
         "dispositivi": {
-            "Pompa di calore MAXA": "sensor.maxa_i_32v5_wagmi_villa_energia_raffrescamento",
+            "Pompa di calore MAXA": "sensor.maxa_energia_elettrica",      # quella che toglie il netto depandance
             "Prese zona giorno/notte (netto)": "sensor.prese_zona_giorno_notte_netto_energia",
             "Frigorifero": "sensor.cucina_family_hub_energia",
             "Deumidificatori Bampi": "sensor.impianti_deumidificatori_bampi_energia",
@@ -1679,11 +1745,17 @@ _ENERGY_REPORT_SENSORS = {
             "Induzione cucina": "sensor.cucina_meter_piano_induzione_cucina_invernale_energia",
             "Prese comandate cucina": "sensor.cucina_meter_prese_comandate_cucina_invernale_energia",
             "Boiler casa": "sensor.boiler_wagmi_energia_boiler",
-            "Boiler piscina": "sensor.boiler_piscina_wagmi_energia",
+            "Boiler bagno piscina": "sensor.shellyplus1pm_78ee4cca178c_energia",
+            # Shelly Plus 1PM del 28/12/2026: linee senza sotto-contatore, nessun doppio conteggio
+            "Presa giardino passo carrabile": "sensor.shellyplus1pm_78ee4cca5914_energia",
+            "Presa barbeque": "sensor.shellyplus1pm_78ee4cc68934_energia",
+            "Presa lettino sala depandance": "sensor.shellyplus1pm_fce8c0fcb1e4_energia",
             "Lavatrice": "sensor.presa_lavatrice_energia_int",
             "Asciugatrice": "sensor.presa_asciugatrice_energia_int",
-            "Idroclave": "sensor.impianti_idroclave_wagmi_electricity",
-            "Addolcitore": "sensor.addolcitore_wagmi_energia",
+            "Autoclave": "sensor.shellyplus1pm_78ee4cc4009c_energia",      # Shelly dal 29/12/2026
+            # 22/12/2026: presa ex autoclave = addolcitore
+            "Addolcitore": "sensor.impianti_addolcitore_wagmi_electricity",
+            "Sterilizzatore UV": "sensor.sterilizzatore_wagmi_energia",
         },
     }
 }

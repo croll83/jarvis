@@ -68,6 +68,19 @@ class HubPhase3Test {
         assertFalse(offer.getBoolean("command"))
     }
 
+    @Test fun offer_viaFromPeer_inOfferExtra_originUntouched() {
+        // DIAGNOSI-066.md, 7: da dove è partita la live, senza toccare origin
+        val s = HubLiveStart.parse(tapStart("""{"origin":"tap","via":"tap"}""")) as HubLiveStart.Start
+        val offer = JSONObject(s.offerJson(command = false, via = "hey_meta"))
+        assertEquals("hey_meta", offer.getJSONObject("offer_extra").getString("via"))
+        assertEquals("hey_meta", offer.getString("via"))
+        assertEquals("tap", offer.getJSONObject("offer_extra").getString("origin"))
+        // senza via del peer resta quello dell'orchestrator, e senza nessuno non c'è
+        assertEquals("tap", JSONObject(s.offerJson(command = false)).getJSONObject("offer_extra").getString("via"))
+        val bare = HubLiveStart.parse(tapStart(extra = null)) as HubLiveStart.Start
+        assertFalse(JSONObject(bare.offerJson(command = false)).getJSONObject("offer_extra").has("via"))
+    }
+
     @Test fun offer_tapWithoutOfferExtra_stillCarriesOrigin() {
         val s = HubLiveStart.parse(tapStart(extra = null)) as HubLiveStart.Start
         val offer = JSONObject(s.offerJson(command = false))
@@ -157,6 +170,34 @@ class HubPhase3Test {
             got.write(f.pcm)
         }
         assertArrayEquals(buffer + live, got.toByteArray())
+        c.end()
+    }
+
+    @Test fun prime_keep_reteLenta_ilMicDalVivoNonScartaIlBufferDa20Secondi() {
+        val c = HubClient("127.0.0.1", server.localPort, CALL, """{"type":"offer","call_id":"$CALL"}""",
+            listener, connectTimeoutMs = 2_000, acceptTimeoutMs = 3_000)
+        c.start()
+        val hub = accept()
+        hub.json()
+        hub.send("""{"type":"accept","call_id":"$CALL"}""")
+        assertEquals("accepted", events.poll(3, TimeUnit.SECONDS))
+        // L'hub non legge: prima si riempiono i buffer del socket, poi la coda
+        val fill = ByteArray(200_000) { 1 }
+        repeat(150) { c.sendAudio(fill) }
+        val buffer = ByteArray(CommandBuffer.PHRASE_MAX_BYTES) { (it % 251).toByte() }
+        val t0 = System.currentTimeMillis()
+        assertEquals(buffer.size, c.prime(buffer, keep = true))
+        assertTrue("prime non deve aspettare la rete", System.currentTimeMillis() - t0 < 400)
+        repeat(300) { c.sendAudio(ByteArray(640) { 7 }) }
+        val got = ByteArrayOutputStream()
+        while (got.size() < buffer.size) {
+            val f = hub.read() as HubIpc.Frame.Audio
+            if (f.pcm.size == fill.size) continue
+            assertTrue("il buffer del comando prima del vivo", f.pcm.size == 3_200)
+            got.write(f.pcm)
+        }
+        assertArrayEquals(buffer, got.toByteArray())
+        assertEquals(640, (hub.read() as HubIpc.Frame.Audio).pcm.size)
         c.end()
     }
 

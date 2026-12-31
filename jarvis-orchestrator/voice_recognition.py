@@ -53,6 +53,15 @@ def _encoder_weights() -> Path:
     return dst
 
 
+def _impronta_live(user_id: int, pcm: Optional[bytes]) -> None:
+    """La stessa voce registrata (pcm None: cancellata) anche per le sessioni live, in un thread: chi
+    chiama non aspetta."""
+    import asyncio
+    import threading
+    import live_voices
+    threading.Thread(target=lambda: asyncio.run(live_voices.registra_impronta(user_id, pcm)), daemon=True).start()
+
+
 @dataclass
 class SpeakerMatch:
     """Risultato del riconoscimento speaker."""
@@ -279,7 +288,7 @@ class VoiceRecognizer:
         enrollment_dir.mkdir(exist_ok=True)
         
         # Pulisci eventuali enrollment precedenti incompleti
-        for f in enrollment_dir.glob("*.npy"):
+        for f in [*enrollment_dir.glob("*.npy"), *enrollment_dir.glob("*.pcm")]:
             f.unlink()
         
         return {
@@ -346,6 +355,8 @@ class VoiceRecognizer:
         existing_samples = list(enrollment_dir.glob("sample_*.npy"))
         sample_num = len(existing_samples)
         np.save(enrollment_dir / f"sample_{sample_num}.npy", embedding)
+        # L'audio resta solo fino alla fine dell'enrollment: serve all'impronta delle sessioni live
+        (enrollment_dir / f"sample_{sample_num}.pcm").write_bytes(audio_bytes)
         
         samples_collected = sample_num + 1
         
@@ -390,7 +401,9 @@ class VoiceRecognizer:
         update_user_voice_enrollment(user_id, True, str(model_path))
         
         # Pulisci directory enrollment
-        for f in samples:
+        raw = sorted(enrollment_dir.glob("sample_*.pcm"))
+        _impronta_live(user_id, b"".join(f.read_bytes() for f in raw))
+        for f in samples + raw:
             f.unlink()
         enrollment_dir.rmdir()
         
@@ -406,7 +419,7 @@ class VoiceRecognizer:
         """Annulla un enrollment in corso."""
         enrollment_dir = VOICE_MODELS_DIR / f"enrollment_{user_id}"
         if enrollment_dir.exists():
-            for f in enrollment_dir.glob("*.npy"):
+            for f in [*enrollment_dir.glob("*.npy"), *enrollment_dir.glob("*.pcm")]:
                 f.unlink()
             enrollment_dir.rmdir()
         
@@ -424,6 +437,7 @@ class VoiceRecognizer:
         
         from database import update_user_voice_enrollment
         update_user_voice_enrollment(user_id, False, None)
+        _impronta_live(user_id, None)
         
         return {"status": "deleted", "user_id": user_id}
     
@@ -499,6 +513,8 @@ class VoiceRecognizer:
         existing_samples = list(enrollment_dir.glob("sample_*.npy"))
         sample_num = len(existing_samples)
         np.save(enrollment_dir / f"sample_{sample_num}.npy", embedding)
+        # L'audio resta solo fino alla fine dell'enrollment: serve all'impronta delle sessioni live
+        (enrollment_dir / f"sample_{sample_num}.pcm").write_bytes(audio_bytes)
         samples_collected = sample_num + 1
 
         logger.info(f"Quick enroll: user {user_id} sample {samples_collected}/{MIN_ENROLLMENT_SAMPLES} "

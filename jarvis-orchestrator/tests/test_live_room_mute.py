@@ -472,7 +472,7 @@ class HubSessionMutesTheRoom(_Base):
         wsh._persistent_connections[DEV] = self.conn
         self.log = []
         self.ha.log = self.log
-        self._saved += [(main, n, getattr(main, n)) for n in ("get_device_speaker_config", "speak")]
+        self._saved += [(main, n, getattr(main, n)) for n in ("get_device_speaker_config", "speak", "speak_with_sound")]
         self._saved += [(internal_tts, "speak_to_device", internal_tts.speak_to_device)]
         self._saved += [(config, n, getattr(config, n)) for n in (
             "VOICE_LIVE_HUB_PORT", "VOICE_LIVE_HUB_HOST", "VOICE_LIVE_HUB_DEVICE_TYPES",
@@ -482,6 +482,7 @@ class HubSessionMutesTheRoom(_Base):
 
         async def speak(text, *a, **k):
             self.log.append(("speak", text))
+            return True, "ok"
 
         async def speak_to_device(text, device_id):
             self.log.append(("speak_internal", text))
@@ -490,7 +491,7 @@ class HubSessionMutesTheRoom(_Base):
         main.get_device_speaker_config = lambda _d: {
             "device_type": self.device_type, "location_id": LOC, "friendly_name": "Studio",
             "use_internal_speaker": self.internal, "output_speaker": ECHO}
-        main.speak = speak
+        main.speak = main.speak_with_sound = speak
         internal_tts.speak_to_device = speak_to_device
         config.VOICE_LIVE_HUB_PORT = 8790
         config.VOICE_LIVE_HUB_HOST = "100.116.99.9"
@@ -513,8 +514,7 @@ class HubSessionMutesTheRoom(_Base):
     async def start(self, **kw):
         session = await main.start_live_session(
             device_id=DEV, speaker_id="u1", speaker_name="Marco", location_id=LOC, room="Studio",
-            media_player_id=None if self.internal else ECHO, use_internal_speaker=self.internal,
-            greeting="Ciao Marco, sessione live attivata.", **kw)
+            **kw)
         task = main._room_mute_tasks.get(DEV)
         if task:
             await task
@@ -529,16 +529,15 @@ class HubSessionMutesTheRoom(_Base):
     def test_eligible_without_the_internal_speaker(self):
         for device_type in ("AtomS3R", "NabuVoice", "AndroidPhone", "AndroidWear"):
             self.device_type = device_type
-            self.assertEqual(main._live_session_backend(DEV, False), "hub", device_type)
-            self.assertEqual(main._live_session_backend(DEV, True), "hub", device_type)
+            self.assertTrue(main._hub_available(DEV), device_type)
 
     def test_per_device_opt_out(self):
         config.VOICE_LIVE_HUB_EXCLUDE_DEVICES = {DEV}
-        self.assertEqual(main._live_session_backend(DEV, False), "orchestrator")
+        self.assertFalse(main._hub_available(DEV))
 
     async def test_echo_device_opens_a_hub_session_and_mutes_the_room(self):
         session = await self.start()
-        self.assertEqual(session.backend, "hub")
+        self.assertIs(main._live_sessions[DEV], session)
         self.assertEqual([m["type"] for m in self.ws.sent], ["live_session_start"])
         self.assertFalse([e for e in self.log if e[0].startswith("speak")])  # nothing on the Echo
         self.assert_muted()
@@ -546,46 +545,23 @@ class HubSessionMutesTheRoom(_Base):
     async def test_nabuvoice_opens_a_hub_session_and_mutes_the_room(self):
         self.device_type = "NabuVoice"
         session = await self.start()
-        self.assertEqual(session.backend, "hub")
+        self.assertIs(main._live_sessions[DEV], session)
         self.assertEqual(self.ws.sent[0]["backend"], "hub")
         self.assert_muted()
 
-    async def test_activation_without_any_speaker_is_allowed_on_the_hub(self):
-        cfg = {"use_internal_speaker": False, "device_type": "AtomS3R", "output_speaker": None}
-        saved = main.get_room_speakers
-        main.get_room_speakers = lambda _loc: {}
-        try:
-            await main._activate_live_session(
-                DEV, cfg, {"speaker_identified": True, "speaker_id": "u1", "speaker_name": "Marco"},
-                LOC, "Studio")
-        finally:
-            main.get_room_speakers = saved
-        self.assertEqual(main._live_sessions[DEV].backend, "hub")
-
-    async def test_unknown_speaker_without_any_speaker_starts_anonymous_on_the_hub(self):
-        """No speaker to ask "anonymous session?" on: start right away instead of hanging."""
-        cfg = {"use_internal_speaker": False, "device_type": "AtomS3R", "output_speaker": None}
-        saved = main.get_room_speakers
-        main.get_room_speakers = lambda _loc: {}
-        try:
-            await main._activate_live_session(
-                DEV, cfg, {"speaker_identified": False, "speaker_id": None, "speaker_name": "Sconosciuto"},
-                LOC, "Studio")
-        finally:
-            main.get_room_speakers = saved
-        self.assertNotIn(DEV, main._pending_live_sessions)
-        self.assertEqual(main._live_sessions[DEV].backend, "hub")
-        self.assertFalse([e for e in self.log if e[0].startswith("speak")])
-
-    async def test_no_fallback_without_any_speaker(self):
-        s = await main.start_live_session(
-            device_id=DEV, speaker_id="u1", speaker_name="Marco", location_id=LOC, room="Studio",
-            media_player_id=None, use_internal_speaker=False)
-        await main._room_mute_tasks[DEV]
-        await main.handle_device_live_session_end(DEV, s.hub_call_id, "hub_rejected")
-        self.assertNotIn(DEV, main._live_sessions)
-        self.assertFalse([e for e in self.log if e[0].startswith("speak")])
-        self.assert_all_restored()
+    async def test_activation_by_voice_opens_the_hub_whatever_the_speakers(self):
+        """No Echo needed, no question for an unknown voice: it starts as "Famiglia"."""
+        for ctx, name in ((dict(speaker_identified=True, speaker_id="u1", speaker_name="Marco"), "Marco"),
+                          (dict(speaker_identified=False, speaker_id=None, speaker_name="Sconosciuto"),
+                           "Famiglia")):
+            self.ws.sent.clear()
+            await main._activate_live_session(DEV, {
+                "source": "AtomS3R", "device_id": DEV, "location": LOC, "room": "Studio", **ctx})
+            self.assertIn(DEV, main._live_sessions)
+            self.assertEqual([m["type"] for m in self.ws.sent], ["live_session_start"])
+            self.assertEqual(self.ws.sent[0]["name"], name)
+            self.assertFalse([e for e in self.log if e[0].startswith("speak")])
+            await main.end_live_session(DEV, reason="button_stop")
 
     async def test_replacing_hub_session_on_an_unreachable_device_unmutes(self):
         await self.start()
@@ -602,12 +578,15 @@ class HubSessionMutesTheRoom(_Base):
         self.assertNotIn(DEV, main._live_sessions)
         self.assertEqual(self.ha.calls, [])
 
-    async def test_hub_off_mutes_nothing(self):
+    async def test_hub_off_says_so_on_the_echo_and_mutes_nothing(self):
         config.VOICE_LIVE_HUB_PORT = 0
-        session = await self.start()
-        self.assertEqual(session.backend, "orchestrator")
-        self.assertEqual(self.ha.calls, [])
-        self.assertIn(("speak", "Ciao Marco, sessione live attivata."), self.log)  # on the Echo, as today
+        await main._activate_live_session(DEV, {
+            "source": "AtomS3R", "device_id": DEV, "location": LOC, "room": "Studio",
+            "device_config": main.get_device_speaker_config(DEV),
+            "speaker_identified": True, "speaker_id": "u1", "speaker_name": "Marco"})
+        self.assertNotIn(DEV, main._live_sessions)
+        self.assertNotIn("volume_mute", [e[1] for e in self.log if e[0] == "ha"])
+        self.assertIn(("speak", main._VOICE_MSG_LIVE_UNAVAILABLE), self.log)
 
     # -- end paths ------------------------------------------------------------
     async def test_orchestrator_side_end(self):
@@ -632,15 +611,14 @@ class HubSessionMutesTheRoom(_Base):
         self.assertNotIn(DEV, main._live_sessions)
         self.assert_all_restored()
 
-    async def test_fallback_unmutes_before_the_greeting_on_the_echo(self):
+    async def test_failed_session_unmutes_before_saying_so_on_the_echo(self):
         s = await self.start()
         self.log.clear()
         await main.handle_device_live_session_end(DEV, s.hub_call_id, "hub_rejected")
-        self.assertEqual(main._live_sessions[DEV].backend, "orchestrator")
-        self.assertEqual(main._live_sessions[DEV].media_player_id, ECHO)
-        self.assert_all_restored()
+        self.assertNotIn(DEV, main._live_sessions)
+        self.assertNotIn("live_session_start", [m["type"] for m in self.ws.sent[1:]])
         unmute_at = self.log.index(("ha", "volume_mute", ECHO, False))
-        speak_at = self.log.index(("speak", "Ciao Marco, sessione live attivata."))
+        speak_at = self.log.index(("speak", main._VOICE_MSG_LIVE_UNAVAILABLE))
         self.assertLess(unmute_at, speak_at)
 
     async def test_speaker_stop_through_the_ws(self):
@@ -717,8 +695,7 @@ class HubSessionMutesTheRoom(_Base):
     async def test_session_ended_before_the_mute_ran(self):
         """The end arrives while the background mute has not run yet: no muted room left."""
         await main.start_live_session(
-            device_id=DEV, speaker_id="u1", speaker_name="Marco", location_id=LOC, room="Studio",
-            media_player_id=ECHO, use_internal_speaker=False)
+            device_id=DEV, speaker_id="u1", speaker_name="Marco", location_id=LOC, room="Studio")
         main._live_sessions.pop(DEV, None)          # gone without passing through end_live_session
         await main._room_mute_tasks[DEV]
         self.assertFalse(lrm.is_room_muted(DEV))
@@ -726,8 +703,7 @@ class HubSessionMutesTheRoom(_Base):
 
     async def test_end_racing_the_mute(self):
         await main.start_live_session(
-            device_id=DEV, speaker_id="u1", speaker_name="Marco", location_id=LOC, room="Studio",
-            media_player_id=ECHO, use_internal_speaker=False)
+            device_id=DEV, speaker_id="u1", speaker_name="Marco", location_id=LOC, room="Studio")
         await main.end_live_session(DEV, reason="button_stop")   # mute task still pending
         self.assertFalse(lrm.is_room_muted(DEV))
         self.assert_all_restored()

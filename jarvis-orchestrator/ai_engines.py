@@ -836,7 +836,7 @@ def _build_routing_prompt(text: str, context: dict) -> str:
 {entity_map_str}
 
 [CONTESTO]:
-{json.dumps(context, ensure_ascii=False, separators=(',', ':'))}{service_status_section}{ai_agent_section}{previous_intent_section}{hints_section}{memory_section}
+{json.dumps({k: v for k, v in context.items() if k != "_capture"}, ensure_ascii=False, separators=(',', ':'))}{service_status_section}{ai_agent_section}{previous_intent_section}{hints_section}{memory_section}
 
 [COMANDO UTENTE]:
 {text}"""

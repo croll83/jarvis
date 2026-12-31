@@ -39,6 +39,29 @@ sealed class HubLiveStart {
          * Va nell'offer così com'è, più le sue chiavi al primo livello, come fa il wakeword-server.
          */
         val offerExtra: String? = null,
+        /**
+         * Campo `device` dell'offer, deciso dal peer e non dall'orchestrator: "glasses" per l'app
+         * sugli occhiali Meta (l'hub cambia testi e regole, kind resta "orchestrator"). Vuoto = non mandato.
+         */
+        val device: String = "",
+        /**
+         * Campo `video` dell'offer: il peer ha una fotocamera e risponde agli `snapshot` dell'hub
+         * (occhiali Meta con il permesso fotocamera). L'hub dà a Gemini lo strumento `guarda` solo
+         * se c'è (service.py, `video_allowed`). false = non mandato, come prima.
+         */
+        val video: Boolean = false,
+        /**
+         * Fasi 3 e 4: strumenti della lente che il peer sa eseguire (`peer_tools`, solo i nomi), al
+         * primo livello dell'offer. Vuoto = non mandato.
+         */
+        val peerTools: List<String> = emptyList(),
+        /** Fasi 3 e 4: capacità del peer (`caps`: captions_phrase, confirm_tap, look). Vuoto = non mandato. */
+        val caps: List<String> = emptyList(),
+        /**
+         * Campo `geo` dell'offer: posizione del telefono ({lat, lon, acc_m, age_s}), decisa dal peer
+         * (opzione degli occhiali, permesso di posizione). null = non mandato, come prima.
+         */
+        val geo: LiveGeo? = null,
     ) : HubLiveStart() {
         /** Sessione nata da live_start (tap): accept tardivo dell'hub e ripiego classico in locale. */
         val fromRequest: Boolean get() = LiveWake.isRequestOrigin(origin)
@@ -46,9 +69,11 @@ sealed class HubLiveStart {
         /**
          * Primo frame verso l'hub; i campi opzionali vuoti non vengono mandati.
          * [command] != null: sovrascrive `offer_extra.command` col VAD del peer sul buffer del
-         * comando (19.12, D1). Con offer_extra assente e [command] null l'offer è quello di oggi.
+         * comando (19.12, D1). [via] non vuoto: `offer_extra.via` (da dove è partita la live,
+         * [LiveWake.VIA_TAP] e gli altri), deciso dal peer. Con offer_extra assente, [command] null
+         * e [via] null l'offer è quello di oggi.
          */
-        fun offerJson(command: Boolean? = null): String {
+        fun offerJson(command: Boolean? = null, via: String? = null): String {
             val o = JSONObject()
                 .put("type", "offer")
                 .put("call_id", callId)
@@ -59,11 +84,28 @@ sealed class HubLiveStart {
             if (room.isNotEmpty()) o.put("room", room)
             if (deliver.isNotEmpty()) o.put("deliver", JSONArray(deliver))
             if (vad.isNotEmpty()) o.put("vad", JSONObject(vad))
+            if (device.isNotEmpty()) o.put("device", device)
+            if (video) o.put("video", true)
+            if (peerTools.isNotEmpty()) o.put("peer_tools", JSONArray(peerTools))
+            if (caps.isNotEmpty()) o.put("caps", JSONArray(caps))
+            geo?.let { o.put("geo", it.toJson()) }
             var extra = offerExtra?.let { runCatching { JSONObject(it) }.getOrNull() }
-            if (extra == null && (command != null || fromRequest)) extra = JSONObject()
+            val viaValue = via?.takeIf { it.isNotEmpty() }
+            if (extra == null && (command != null || fromRequest || viaValue != null)) extra = JSONObject()
             if (extra != null) {
                 if (fromRequest && !extra.has("origin")) extra.put("origin", origin)
                 if (command != null) extra.put("command", command)
+                // via è del peer: sovrascrive una copia arrivata dall'orchestrator
+                if (viaValue != null) extra.put("via", viaValue)
+                // device e video sono del peer: l'hub li ignora al primo livello se offer_extra li ha
+                // (service.py _device_keys), quindi una copia arrivata dall'orchestrator va tolta
+                if (device.isNotEmpty()) extra.remove("device")
+                if (video) extra.remove("video")
+                // geo è del peer come device e video: una copia in offer_extra farebbe ignorare la sua
+                if (geo != null) extra.remove("geo")
+                // peer_tools e caps sono sempre e solo del peer: mai da offer_extra (DESIGN-fase3-4.md 7.1)
+                extra.remove("peer_tools")
+                extra.remove("caps")
                 // Le chiavi già nell'offer (call_id, profile, name, vad...) non si toccano
                 val keys = extra.keys()
                 while (keys.hasNext()) {
@@ -78,6 +120,8 @@ sealed class HubLiveStart {
 
     companion object {
         const val BACKEND_HUB = "hub"
+        /** Valore di [Start.device] per l'app sugli occhiali (session.py _on_glasses dell'hub). */
+        const val DEVICE_GLASSES = "glasses"
         const val REASON_ERROR = EndReason.ERROR
         const val REASON_UNREACHABLE = EndReason.HUB_UNREACHABLE
         const val MAX_CALL_ID_BYTES = 255

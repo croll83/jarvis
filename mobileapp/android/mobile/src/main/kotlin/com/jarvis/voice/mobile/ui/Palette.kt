@@ -17,7 +17,8 @@ object JarvisColors {
     val red = Color(0xFFFF5A6A)
 
     val textPrimary = Color(0xFFF2F4F8)
-    val textMuted = Color(0xFF8A8FA3)
+    /** Grigio delle spiegazioni: almeno 4,5:1 anche sui pannelli più chiari (si legge all'aperto). */
+    val textMuted = Color(0xFFA8ADBF)
 
     val panel = Color(0x14FFFFFF)        // white 8% — pannello glassy
     val panelBorder = Color(0x26FFFFFF)  // white 15%

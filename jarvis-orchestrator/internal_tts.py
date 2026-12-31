@@ -482,20 +482,17 @@ def pcm_to_opus_frames(pcm_data: bytes) -> list[bytes]:
 
 
 async def speak_to_device(text: str, device_id: str) -> Tuple[bool, float]:
-    """
-    Genera TTS in streaming e invia frame Opus al device in tempo reale.
+    """Fa parlare un device col suo speaker, anche fuori da un turno.
 
-    La generazione TTS e la riproduzione si sovrappongono: i primi frame
-    Opus vengono inviati al device mentre il resto dell'audio e ancora in
-    generazione sul server TTS. Riduce il time-to-first-audio.
-
-    Supporta CosyVoice3 (GX10), XTTSv2 (deprecato) e Kokoro (cloud) tramite TTS_ENGINE config.
+    Un Atom fermo puo' non avere il relay aperto con l'orchestrator (dopo un riavvio di
+    questo si riapre solo alla prossima wake word): lo si apre qui, cosi' vale per ogni
+    annuncio. Aprirlo lascia il device occupato e con la wake word muta finche' non arriva
+    tts_done: se la voce riesce lo manda il chiamante, come in un turno normale; se fallisce
+    lo si manda qui, perche' il chiamante passa ad altri speaker e non lo richiuderebbe.
 
     Returns:
         (success: bool, duration_seconds: float)
     """
-    from ws_audio_handler import send_tts_frame, notify_tts_start
-
     if not text or not text.strip():
         logger.warning("speak_to_device: testo vuoto, skip")
         return False, 0.0
@@ -509,6 +506,76 @@ async def speak_to_device(text: str, device_id: str) -> Tuple[bool, float]:
             return False, 0.0
     except Exception:
         pass
+
+    import giro
+    if not await giro.attendi_libero(device_id):
+        logger.warning(f"speak_to_device({device_id}): il giro e' passato a Gemini, skip")
+        return False, 0.0
+    from ws_audio_handler import LINK_OPENED, ensure_device_link, notify_tts_done
+    linked, why = await ensure_device_link(device_id)
+    if not linked:
+        logger.warning(f"speak_to_device({device_id}): {why}")
+        return False, 0.0
+    ok = False
+    try:
+        ok, duration = await _stream_to_device(text, device_id)
+        return ok, duration
+    finally:
+        if not ok and why == LINK_OPENED:
+            await notify_tts_done(device_id)
+
+
+_bip_pcm: dict = {}
+
+
+def _onda_bip(silenzio_ms: int) -> bytes:
+    """"Fatto": due note che salgono (Do5, Sol5). Diverso dal bip a 880 Hz con cui l'Atom
+    dice "parla adesso". PCM s16le 16 kHz."""
+    if silenzio_ms not in _bip_pcm:
+        parti = [np.zeros(SAMPLE_RATE * silenzio_ms // 1000, dtype=np.float32)]
+        for hz, ms in ((523.25, 90), (783.99, 150)):
+            t = np.arange(SAMPLE_RATE * ms // 1000, dtype=np.float32) / SAMPLE_RATE
+            busta = np.minimum(1.0, t / 0.008) * np.minimum(1.0, (t[-1] - t) / 0.04)
+            parti.append(0.35 * np.sin(2 * np.pi * hz * t) * busta)
+        parti.append(np.zeros(SAMPLE_RATE * 60 // 1000, dtype=np.float32))
+        onda = (np.concatenate(parti) * 32767).astype(np.int16)
+        onda = np.pad(onda, (0, -len(onda) % OPUS_FRAME_SAMPLES))
+        _bip_pcm[silenzio_ms] = onda.tobytes()
+    return _bip_pcm[silenzio_ms]
+
+
+async def suona_bip(device_id: str, bluetooth: bool = False) -> bool:
+    """Il suono "fatto" sulla cassa del device, senza chiudere il turno (tts_done al chiamante).
+    bluetooth: 180 ms di silenzio in testa, altrimenti le cuffie tagliano l'attacco."""
+    from ws_audio_handler import notify_tts_start, send_tts_frame
+    pcm = _onda_bip(180 if bluetooth else 20)
+    if not await notify_tts_start(device_id):
+        return False
+    encoder = _get_opus_encoder()
+    passo = OPUS_FRAME_SAMPLES * 2
+    for i, off in enumerate(range(0, len(pcm), passo)):
+        if not await send_tts_frame(device_id, encoder.encode(pcm[off:off + passo], OPUS_FRAME_SAMPLES)):
+            return False
+        if i > 5:
+            await asyncio.sleep(0.018)
+    await asyncio.sleep(0.25)  # i primi frame sono partiti in anticipo: finisce di suonare
+    return True
+
+
+async def _stream_to_device(text: str, device_id: str) -> Tuple[bool, float]:
+    """
+    Genera TTS in streaming e invia frame Opus al device (gia' collegato) in tempo reale.
+
+    La generazione TTS e la riproduzione si sovrappongono: i primi frame
+    Opus vengono inviati al device mentre il resto dell'audio e ancora in
+    generazione sul server TTS. Riduce il time-to-first-audio.
+
+    Supporta CosyVoice3 (GX10), XTTSv2 (deprecato) e Kokoro (cloud) tramite TTS_ENGINE config.
+
+    Returns:
+        (success: bool, duration_seconds: float)
+    """
+    from ws_audio_handler import send_tts_frame, notify_tts_start
 
     # Storico conversazione (client mobile): invia il testo "umano" della risposta
     # PRIMA del preprocessing TTS (che manipola markdown/numeri per la sintesi).

@@ -13,7 +13,8 @@
 #   creator  vllm DOWN  | comfyui UP     ace-step UP   | maestro DOWN
 #   maestro  vllm DOWN  | comfyui DOWN   ace-step DOWN | maestro UP
 #
-# TTS (cosyvoice3), STT (parakeet) e la dashboard restano su in TUTTE.
+# TTS (cosyvoice3) e la dashboard restano su in TUTTE. STT (parakeet) e' spenta
+# dal 30/12/2026 (TinyASR nell'orchestrator): qui se ne riporta solo lo stato.
 #
 # Uso:
 #   gb10-mode status [--json]     # sola lettura, sempre sicuro

@@ -35,20 +35,29 @@ SYSTEM_RULES_PATH = BASE_DIR / "config/router_system_prompt.txt"
 # NETWORK & API ENDPOINTS (richiedono riavvio)
 # ===========================================================================
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434")
-STT_URL = os.getenv("STT_URL", os.getenv("WHISPER_URL", "http://100.98.187.12:9000"))
+# Chi trascrive: "tinyasr" (CPU, dentro questo processo, vedi tiny_stt.py) oppure
+# un servizio HTTP a STT_URL: "parakeet" (GX10, spento dal 30/12/2026 ma ancora
+# installato) o "whisper" (legacy). Per tornare a Parakeet basta riaccendere
+# parakeet-stt.service sul GX10 e mettere STT_ENGINE=parakeet nel .env.
+STT_ENGINE = os.getenv("STT_ENGINE") or "tinyasr"
+TINYASR_DIR = os.getenv("TINYASR_DIR", "/opt/tinyasr")
+STT_URL = (os.getenv("STT_URL") or os.getenv("WHISPER_URL")
+           or ("http://127.0.0.1:5000" if STT_ENGINE == "tinyasr" else "http://100.98.187.12:9000"))
+# Risponde 503 quando il motore non c'e': /health qui sarebbe quello dell'orchestrator
+STT_HEALTH_URL = f"{STT_URL}/v1/models" if STT_ENGINE == "tinyasr" else f"{STT_URL}/health"
 
 # Endpoint derivati
 OLLAMA_CHAT_URL = f"{OLLAMA_URL}/api/chat"
 OLLAMA_GENERATE_URL = f"{OLLAMA_URL}/api/generate"
-# audiofront (GB10): STT_URL ora punta al servizio esteso con DeepFilterNet3 +
-# Nemotron 3 Diarization davanti a Parakeet. STT_DIARIZE abilita il campo
-# 'segments' (speaker/start/end/text) nella risposta di trascrizione, senza
-# alcun impatto sul contratto esistente se disattivato via env.
+# Solo con STT_ENGINE=parakeet: ?diarize=true aggiunge i segmenti per parlante,
+# che finiscono nel banco di prova (voice_corpus) e basta.
 STT_DIARIZE = os.getenv("STT_DIARIZE", "true").lower() in ("1", "true", "yes")
 STT_TRANSCRIBE_URL = f"{STT_URL}/v1/audio/transcriptions" + ("?diarize=true" if STT_DIARIZE else "")
-# Endpoint di solo speech-enhancement (DeepFilterNet3), usato da denoise_audio()
-# al posto della precedente implementazione locale pyrnnoise.
-AUDIOFRONT_ENHANCE_URL = os.getenv("AUDIOFRONT_ENHANCE_URL", f"{STT_URL}/v1/audio/enhance")
+# Pulizia del rumore (DeepFilterNet3) per /voice_stream, il microfono della
+# dashboard. Stava nello stesso servizio di Parakeet: vuoto = audio com'e',
+# come fanno da sempre gli Atom e i campioni con cui si registrano le voci.
+AUDIOFRONT_ENHANCE_URL = os.getenv(
+    "AUDIOFRONT_ENHANCE_URL", "" if STT_ENGINE == "tinyasr" else f"{STT_URL}/v1/audio/enhance")
 AUDIOFRONT_TIMEOUT_S = float(os.getenv("AUDIOFRONT_TIMEOUT_S", "15"))
 
 # Guasti di trasporto della STT. Dopo un crash audiofront torna su in ~10 s, e
@@ -104,16 +113,16 @@ if WAKEWORD_SERVER_URLS_RAW:
         pass
 
 # Voice Live Hub (Fase 2): la sessione live sui device con speaker incorporato gira
-# full-duplex su Gemini Live via hub, fuori dal turn-loop STT->Hermes->TTS. L'orchestrator
+# full-duplex su Gemini Live via hub, fuori dal turno STT->Hermes->TTS. L'orchestrator
 # apre la sessione e passa al device l'indirizzo dell'hub nel live_session_start.
-# VOICE_LIVE_HUB_PORT=0 = feature spenta (rollback): sessione live identica a oggi.
+# VOICE_LIVE_HUB_PORT=0 = feature spenta: nessuna sessione live, solo il turno classico.
 VOICE_LIVE_HUB_HOST = os.getenv("VOICE_LIVE_HUB_HOST", "100.116.99.9")
 VOICE_LIVE_HUB_PORT = int(os.getenv("VOICE_LIVE_HUB_PORT", "0") or 0)
 # Idoneita' per tipo, a prescindere da use_internal_speaker: la sessione hub suona sempre
 # sul device stesso (Atom+Echo Base, NabuVoice, telefono, orologio hanno tutti una cassa).
 VOICE_LIVE_HUB_DEVICE_TYPES = {t.strip() for t in os.getenv(
     "VOICE_LIVE_HUB_DEVICE_TYPES", "AtomS3R,NabuVoice,AndroidPhone,AndroidWear,iPad").split(",") if t.strip()}
-# Opt-out per device (device_id MAC, separati da virgola): restano sul turn-loop di oggi.
+# Opt-out per device (device_id MAC, separati da virgola): niente sessione live, solo il turno classico.
 VOICE_LIVE_HUB_EXCLUDE_DEVICES = {d.strip().upper() for d in os.getenv(
     "VOICE_LIVE_HUB_EXCLUDE_DEVICES", "").split(",") if d.strip()}
 # Tetto di sicurezza lato orchestrator: i timeout veri (silenzio, durata) li applica l'hub.
@@ -150,12 +159,39 @@ LIVE_ACTIVE_TIMEOUT_S = float(os.getenv("LIVE_ACTIVE_TIMEOUT_S", "30"))
 # Sessione rapida (19.12 D3): con offer_extra.command=true l'hub puo' chiudere dopo 4 s di
 # silenzio dalla risposta. Vale solo per le origini wake e tap.
 VOICE_LIVE_QUICK_SESSION = os.getenv("VOICE_LIVE_QUICK_SESSION", "true").lower() in ("1", "true", "yes")
+
+# Giro a turni davanti a Gemini (giro.py): la frase dopo la wake passa prima dalla domotica.
+# "off", "all" o elenco di device_id; la preferenza globale `giro_a_turni` vince e vale subito.
+GIRO_A_TURNI = os.getenv("GIRO_A_TURNI", "off")
+# Device esclusi anche con "all", finche' la loro app non sa mandare la frase (caps "phrase")
+GIRO_ESCLUSI = {d.strip().upper() for d in os.getenv("GIRO_ESCLUSI", "").split(",") if d.strip()}
+# Entro quanto deve cominciare la voce dopo la wake, prima di aprire Gemini (Marco, 30/12/2026)
+GIRO_ATTESA_VOCE_MS = int(os.getenv("GIRO_ATTESA_VOCE_MS", "1000"))
+# Occhiali: "Ti ascolto" compare sulla lente circa 1 s dopo che il microfono e' aperto, e chi lo
+# aspetta comincia dopo (prova di Marco, 30/12/2026: con 1 s la frase finiva a Gemini)
+GIRO_ATTESA_VOCE_LENTE_MS = int(os.getenv("GIRO_ATTESA_VOCE_LENTE_MS", "2500"))
+# I tempi dell'ascolto contano l'audio ricevuto: se la rete si ferma si fermano anche loro (occhiali,
+# 30/12/2026: 9 s senza audio, live partita dopo 12). Con l'orologio vero: MARGINE_RETE = quanto in
+# piu' si aspetta la prima voce se l'audio non arriva; AUDIO_FERMO = frase rimasta a meta';
+# RETE_LENTA = quanto in piu' si concede a un audio che arriva piano. Poi Gemini, che riceve
+# l'audio dal peer. Con la frase massima restano sotto i 13 s del verdetto (handle_live_start)
+GIRO_MARGINE_RETE_MS = int(os.getenv("GIRO_MARGINE_RETE_MS", "500"))
+GIRO_AUDIO_FERMO_MS = int(os.getenv("GIRO_AUDIO_FERMO_MS", "2000"))
+GIRO_RETE_LENTA_MS = int(os.getenv("GIRO_RETE_LENTA_MS", "3000"))
+# Dalla wake: oltre e' la TV o un discorso, va a Gemini con l'audio. Il firmware aspetta 15 s
+# in tutto (ascolto, decisione e apertura dell'hub)
+GIRO_FRASE_MAX_MS = int(os.getenv("GIRO_FRASE_MAX_MS", "7000"))
+# Silenzio massimo dopo una nostra domanda ("confermi?", "puoi ripetere?")
+GIRO_ATTESA_RISPOSTA_MS = int(os.getenv("GIRO_ATTESA_RISPOSTA_MS", "6000"))
 # POST /api/live/{call_id}/identify: token DEDICATO dell'hub, mai AI_AGENT_TOKEN (lo ha anche
 # Hermes). Vuoto = endpoint spento (503). Soglia e distacco non scendono mai, nemmeno col nome.
 VOICE_LIVE_IDENTIFY_TOKEN = os.getenv("VOICE_LIVE_IDENTIFY_TOKEN", "")
 LIVE_IDENTIFY_THRESHOLD = float(os.getenv("LIVE_IDENTIFY_THRESHOLD", "0.75"))
 LIVE_IDENTIFY_MARGIN = float(os.getenv("LIVE_IDENTIFY_MARGIN", "0.05"))
 LIVE_IDENTIFY_MAX_ATTEMPTS = int(os.getenv("LIVE_IDENTIFY_MAX_ATTEMPTS", "2"))
+# Chi sta parlando durante la sessione (live_voices.py, servizio voci-live). Vuoto = spento: vale chi
+# ha aperto la sessione, chiunque parli dopo.
+VOCI_URL = os.getenv("VOCI_URL", "").strip().rstrip("/")
 # Shadow del pre-roll (wake_preroll dal wakeword-server): solo i punteggi del voice ID nei
 # log, nessun cambio di comportamento. L'audio non si salva, salvo VOICE_CORPUS_ENABLED.
 WAKE_PREROLL_SHADOW = os.getenv("WAKE_PREROLL_SHADOW", "true").lower() in ("1", "true", "yes")
@@ -200,6 +236,12 @@ SCENARIO_SWEEP_SLUGS = [s.strip() for s in os.getenv(
 HOME_DIGEST_ENABLED = os.getenv("HOME_DIGEST_ENABLED", "true").lower() in ("1", "true", "yes")
 HOME_DIGEST_TIME = os.getenv("HOME_DIGEST_TIME", "05:45")  # HH:MM Europe/Rome
 AI_AGENT_TOKEN = os.getenv("AI_AGENT_TOKEN", "")
+# Mostra sugli occhiali (POST /api/tools/show_on_device, glasses_show_api.py): glasses-remote
+# su 127.0.0.1:5013 con il suo SHOW_TOKEN. Elenco dei device ammessi separato da virgole;
+# vuoto = funzione spenta (503). Il primo è quello di default.
+GLASSES_SHOW_URL = os.getenv("GLASSES_SHOW_URL", "http://127.0.0.1:5013/svc/show")
+GLASSES_SHOW_TOKEN = os.getenv("GLASSES_SHOW_TOKEN", "")
+GLASSES_DEVICE_IDS = os.getenv("GLASSES_DEVICE_IDS", "")
 # Routing verso Hermes (D1, vedi ai_agent_routing.py). "legacy": AI_AGENT_URL(_VOICE) + AI_AGENT_TOKEN,
 # il profilo lo sceglie Hermes (wa-router :3020 / speaker-routing). "multiplex": lo sceglie
 # l'Orchestrator per speaker e chiama AI_AGENT_MUX_URL/p/<profilo> con AI_AGENT_TOKEN_<PROFILO>.
@@ -595,12 +637,7 @@ INTERVALS = {
     "tts_clear_delay": float(os.getenv("INTERVAL_TTS_CLEAR_DELAY", "5.0")),
 }
 
-# STT Engine: "parakeet" (Parakeet-TDT su GX10, GPU) o "whisper" (legacy, locale)
-# Parakeet: nvidia/parakeet-tdt-0.6b-v3 — multilingue, auto-detection, 20x realtime
-# Default: Parakeet su GX10 via Tailscale
-STT_ENGINE = os.getenv("STT_ENGINE", "parakeet")
-
-# Parametri STT (Parakeet non usa model/language/prompt — auto-detection multilingue)
+# Parametri STT. STT_LANGUAGE vale per TinyASR e Whisper; modello e prompt solo per Whisper
 STT_MODEL = os.getenv("STT_MODEL", os.getenv("WHISPER_MODEL", "deepdml/faster-whisper-large-v3-turbo-ct2"))
 STT_LANGUAGE = os.getenv("STT_LANGUAGE", os.getenv("WHISPER_LANGUAGE", "it"))
 
@@ -649,6 +686,13 @@ STT_NORMALIZE_ENABLED = os.getenv("STT_NORMALIZE_ENABLED", "false").lower() == "
 STT_TARGET_ALIASES = {
     # frasi multi-parola PRIMA delle singole (applicate in ordine di inserimento)
     "de pandance": "depandance",
+    # sentite dagli occhiali il 30/12/2026
+    "dei panns": "depandance",
+    "dei pannanzi": "depandance",
+    "de pannanzi": "depandance",
+    "di pannanzi": "depandance",
+    "dei pandanzi": "depandance",
+    "dei pandance": "depandance",
     "di pandance": "depandance",
     "la pandance": "depandance",
     "de pandanzi": "depandance",
@@ -676,6 +720,8 @@ STT_TARGET_ALIASES = {
     "pandanze": "depandance",
     "pandanzi": "depandance",
     "pandance": "depandance",
+    "pannanzi": "depandance",
+    "pannanza": "depandance",
     "vergotenda": "pergotenda",
     "bergotenda": "pergotenda",
     "per godenda": "pergotenda",

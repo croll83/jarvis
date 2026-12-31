@@ -18,6 +18,7 @@ from typing import Dict, List, Optional
 from enum import Enum
 
 import config
+import tiny_stt
 from database import get_all_locations
 
 logger = logging.getLogger("JARVIS_HEALTH")
@@ -49,7 +50,7 @@ class ServiceStatus:
     Servizi monitorati:
     - gliner_router: GLiNER (routing primario, quando attivo)
     - ollama_router: Qwen (routing) - CRITICO
-    - stt: STT (Parakeet/Whisper) - IMPORTANTE per voice
+    - stt: STT (TinyASR, o Parakeet/Whisper via HTTP) - IMPORTANTE per voice
     - home_assistant: Domotica - IMPORTANTE per HOME_CONTROL
     - ai_agent: Servizio AI avanzato - IMPORTANTE
     """
@@ -230,14 +231,27 @@ class ServiceStatus:
         service.last_check = time.time()
 
     async def _check_stt(self):
-        """Check STT service (Parakeet on GX10 or Whisper legacy)."""
+        """TinyASR in questo processo, oppure il servizio HTTP (Parakeet/Whisper)."""
         service = self.services.get("stt", self.services.get("whisper"))
         start = time.time()
+
+        if config.STT_ENGINE == "tinyasr":
+            pronto, motivo = tiny_stt.stato()
+            if pronto:
+                service.state = ServiceState.ONLINE
+                service.last_success = start
+                service.response_time_ms = 0.0
+                service.consecutive_failures = 0
+                service.last_error = None
+            else:
+                self._mark_failed(service, motivo, 0.0)
+            service.last_check = time.time()
+            return
 
         try:
             async with aiohttp.ClientSession() as session:
                 # Check health endpoint; Parakeet ha /health, Whisper risponde su /
-                health_url = f"{config.STT_URL}/health"
+                health_url = config.STT_HEALTH_URL
                 async with session.get(
                     health_url,
                     timeout=aiohttp.ClientTimeout(total=config.TIMEOUTS["health_check"])

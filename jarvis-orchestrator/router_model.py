@@ -221,6 +221,7 @@ class Bersagli:
     scope_domini: Dict[str, List[str]]   # quali domini esistono in ogni scope
     device_in_scope: Dict[str, set] = field(default_factory=dict)  # device → scope che lo contengono
     scope_livello: Dict[str, str] = field(default_factory=dict)    # scope → 'piano' | 'zona' | 'stanza'
+    stanze: List[str] = field(default_factory=list)                # solo le stanze, senza zone e piani
 
 # Nomi che HA usa quando un'entita' non ha un'area: non sono luoghi.
 _SCOPE_FASULLI = ("sconosciuto", "non classificato", "others")
@@ -273,7 +274,8 @@ def carica_bersagli(location_id: str, righe: Optional[List[dict]] = None) -> Ber
     scopes.append("ovunque")
     scope_dom["ovunque"] = sorted(AZIONABILI)
     livello["ovunque"] = "casa"
-    return Bersagli(sorted(scopes), sorted(devices), dom, scope_dom, dev_scope, livello)
+    stanze = sorted({(r.get("room") or "").strip() for r in righe} & set(scopes))
+    return Bersagli(sorted(scopes), sorted(devices), dom, scope_dom, dev_scope, livello, stanze)
 
 
 def vocabolario_casa(location_id: str, righe: Optional[List[dict]] = None):
@@ -450,6 +452,13 @@ _CORTESIA = re.compile(
     r"suon\w*|regol\w*|stacc\w*|aument\w*|diminu\w*)"
     r"|^\s*mi\s+(accend|spegn|apr|chiud|alz|abbass|met|avvi|ferm|attiv|disattiv)", re.I)
 
+def sembra_comando(testo: str) -> bool:
+    """C'e' un verbo di comando, anche storpiato, o un tipo di apparecchio."""
+    verbi = ("accendi", "spegni", "apri", "chiudi", "alza", "abbassa", "attiva", "disattiva", "imposta", "metti")
+    return _somiglia_a(testo or "", verbi, 0.72) or tipo_nel_testo(testo) is not None \
+        or bool(re.search(r"\b(?:luc[ei]|led|farett\w*)\b", (testo or "").lower()))
+
+
 def natura(testo: str) -> str:
     """'comando' | 'domanda' | 'incerto' — dalla forma della frase, non dal senso."""
     if not testo:
@@ -506,6 +515,25 @@ def e_avviso(testo: str) -> bool:
     if not testo:
         return False
     return bool(_PROMEMORIA.search(testo) or (_SVEGLIA.search(testo) and _QUANDO.search(testo)))
+
+
+# "Sei sicuro?" detto della risposta appena data. Frase INTERA, non una parola dentro: "sei
+# sicuro che la porta sia chiusa?" e "verifica se il cancello e' chiuso" chiedono della casa.
+_RISPOSTA_DATA = (r"(?:(?:la|questa|quella|l['’]ultima|la tua)\s+(?:ultima\s+)?risposta(?:\s+(?:di\s+prima|precedente"
+                  r"|che\s+(?:mi\s+)?hai\s+dato))?|(?:quello|ciò|quanto)\s+che\s+(?:mi\s+)?hai\s+(?:appena\s+)?detto)")
+_VERIFICA = re.compile(
+    r"^(?:(?:ma|e|jarvis|scusa)[\s,]+)*(?:"
+    r"(?:ne\s+)?sei\s+(?:proprio\s+|davvero\s+)?sicur[oa](?:\s+(?:di|del|della)\s+(?:questo|risposta|" + _RISPOSTA_DATA + r"))?"
+    r"|(?:verifica|ricontrolla|controlla)(?:\s+(?:bene|meglio))?\s+(?:se\s+)?" + _RISPOSTA_DATA
+    + r"(?:\s+(?:è|e['’]|sia)\s+(?:giust|corrett|ver)[oa])?"
+    r"|(?:è|e['’])\s+(?:giust|corrett|ver)[oa]\s+" + _RISPOSTA_DATA +
+    r")[\s?!.]*$", re.I)
+
+
+def e_verifica(testo: str) -> bool:
+    """Chiede di verificare la risposta appena data: VERIFY_WITH_AI_AGENT, senza modello
+    (GLiNER e Qwen la prendevano per chiacchiera o per una frase incompleta)."""
+    return bool(testo and _VERIFICA.match(testo.strip()))
 
 
 def serve_strumento_esterno(testo: str, scopes: Optional[List[str]] = None) -> bool:
@@ -656,6 +684,19 @@ def _somiglia_a(testo: str, verbi: tuple, soglia: float) -> bool:
             return True
     return False
 
+def raddrizza_spegni(testo: str) -> str:
+    """"Stegni la luce", "Svegni le luci": il verbo in testa, a una lettera da "spegni". I modelli
+    lo leggevano SICURI come "accendi", quindi si corregge il testo prima di chiederglielo."""
+    from difflib import SequenceMatcher
+    m = next((m for m in re.finditer(r"[^\W\d_]+", testo or "") if len(m.group()) >= 4), None)
+    if not m:
+        return testo
+    p = m.group().lower()
+    if p.startswith("spegn") or _somiglia_a(p, _ACCENDERE, 0.65) \
+            or SequenceMatcher(None, p, "spegni").ratio() < 0.8:
+        return testo
+    return testo[:m.start()] + "spegni" + testo[m.end():]
+
 def chiede_di_spegnere(testo: str) -> bool:
     """Il testo chiede di SPEGNERE, anche se lo STT ha distrutto il verbo."""
     if not testo:
@@ -684,23 +725,25 @@ _SCENARIO_CORNICE = {"ehi", "ok", "hey", "ciao", "lo", "la", "il", "l", "per", "
                      "programma", "di", "uno", "mi"}
 # Verbi di avvio, compresi quelli che lo STT storpia ("segui" per "esegui",
 # "avia" per "avvia")
-_SCENARIO_AVVIO = re.compile(r"^(avvi|avia|attiv|lanci|esegu|segu|fai|far|part|inizi|mett|start)")
+# Le forme corte sono intere: "Parto, buonanotte" non e' un ordine
+_SCENARIO_AVVIO = re.compile(r"^(?:(?:avvi(?!s)|avia|attiv|lanci|esegu|segu)\w*|fai|fa|far|fare|fammi|parti|partire|"
+                             r"inizia|metti|start)$")
 
 
 def scenario_richiesto(testo: str) -> Optional[str]:
     """La chiave di SCENARI se il testo chiede di avviare uno scenario, altrimenti None.
 
-    Stretta di proposito: la frase deve FINIRE con il nome dello scenario, e
-    davanti puo' esserci solo un verbo di avvio piu' parole di cornice ("avvia
-    lo scenario esco", "jarvis buonanotte", "esco"). "Domani esco" o
-    "buongiorno, che tempo fa?" non sono richieste di scenario e restano al
-    router. Il nome di Jarvis si toglie anche storpiato (darvis, cervis): lo
+    Stretta di proposito: serve un verbo di avvio, la frase deve FINIRE con il
+    nome dello scenario, e in mezzo possono esserci solo parole di cornice
+    ("avvia lo scenario esco", "avvia buonanotte"). Il nome da solo non basta
+    (Marco, 30/12/2026): "ciao Jarvis, buongiorno" e' un saluto e avviava lo
+    scenario. "Domani esco" resta al router. Il nome di Jarvis si toglie anche storpiato (darvis, cervis): lo
     STT lo rovina spesso, e tutte le varianti finiscono in "rvis".
     """
     if not testo:
         return None
     t = re.sub(r"[^\wàèéìòù ]", " ", testo.lower())
-    parole = [w for w in t.split() if not w.endswith("rvis")]
+    parole = [w for w in t.split() if not w.endswith(("rvis", "rbis"))]
     frase = " ".join(parole)
     for chiave, (_eid, _nome, modi) in SCENARI.items():
         for modo in sorted(modi, key=len, reverse=True):
@@ -708,9 +751,29 @@ def scenario_richiesto(testo: str) -> Optional[str]:
                 continue
             davanti = [w for w in frase[: len(frase) - len(modo)].split()
                        if w not in _SCENARIO_CORNICE]
-            if len(davanti) <= 2 and all(_SCENARIO_AVVIO.match(w) for w in davanti):
+            if 1 <= len(davanti) <= 2 and all(_SCENARIO_AVVIO.match(w) for w in davanti):
                 return chiave
     return None
+
+
+_SCENARIO_ORDINE = re.compile(
+    r"\b(avvi(?!s)\w*|avia\w*|attiv(?!it)\w*|lanci\w*|esegu\w*|segui|mett(?:i|iti|ere)|imposta(?:re)?|inizia|start|"
+    r"(?:fai|fa|far|fare|fammi) partire)\b")
+
+
+def scenario_senza_ordine(testo: str, entity_ids) -> bool:
+    """True se il bersaglio scelto dal router sono solo scenari e la frase non ordina di avviarli:
+    "esco" (o "chiudi la sessione") diventava uno scenario anche passando da Qwen. Gli script che
+    muovono qualcosa (lamelle, telecamere) hanno il loro verbo e non contano."""
+    noti = {eid for eid, _nome, _modi in SCENARI.values()}
+    ids = list(entity_ids or [])
+    if not ids or not all(e in noti or e.startswith("scene.") or "fuori_casa" in e or "in_casa" in e
+                          for e in ids if e) or not all(e.split(".")[0] in ("script", "scene") for e in ids):
+        return False
+    testo = (testo or "").lower()
+    if all(e.startswith("scene.") for e in ids) and re.search(r"\baccend\w*", testo):
+        return False  # la Lampada Allattamento in Home Assistant e' una scena
+    return not _SCENARIO_ORDINE.search(testo)
 
 
 # ── Il bersaglio scelto ha appoggio nel testo? ─────────────────────────────
@@ -729,6 +792,11 @@ _PAROLE_DI_TIPO = {
 }
 
 
+def parole_proprie(nome: str) -> List[str]:
+    """Le parole di un nome che dicono QUALE: "Tapparella" da sola non ne ha."""
+    return [w for w in re.findall(r"\w+", (nome or "").lower()) if w not in _PAROLE_DI_TIPO and len(w) >= 3]
+
+
 def bersaglio_nel_testo(testo: str, nome: str, soglia: float = 0.75) -> bool:
     """True se almeno una parola caratteristica di `nome` compare nel testo,
     anche storpiata. Senza parole caratteristiche (es. "Luce") vale True: non
@@ -736,7 +804,7 @@ def bersaglio_nel_testo(testo: str, nome: str, soglia: float = 0.75) -> bool:
     from difflib import SequenceMatcher
     if not testo or not nome:
         return True
-    chiave = [w for w in re.findall(r"\w+", nome.lower()) if w not in _PAROLE_DI_TIPO and len(w) >= 3]
+    chiave = parole_proprie(nome)
     if not chiave:
         return True
     parole = re.findall(r"\w+", testo.lower())
@@ -817,6 +885,12 @@ _NON_CARATTERISTICHE = {
     "accendi", "spegni", "apri", "chiudi", "alza", "abbassa", "imposta", "metti", "attiva",
     "disattiva", "luce", "luci", "tutte", "tutti", "tutto",
 }
+
+
+def e_parola_di_tipo(parola: str) -> bool:
+    """"tapparella", "luce", "tv": dicono che cosa, non quale."""
+    p = (parola or "").lower()
+    return p in _PAROLE_DI_TIPO or any(r.search(p) for _t, r in _TIPO_RE)
 
 
 def tipo_nel_testo(testo: str) -> Optional[TipoApparecchio]:
@@ -905,7 +979,10 @@ def apparecchi_del_tipo(testo: str, candidati, stanza: Optional[str] = None):
     colpi = [(sum(1 for w in caratteristiche(c[0]) if w in parole_testo), c) for c in scelti + altri]
     massimo = max((n for n, _ in colpi), default=0)
     if massimo > 0:
-        return [c for n, c in colpi if n == massimo]
+        # a pari parole vince il tipo vero: "Tapparella Sala Depandance" e non anche il pulsante
+        # "Tapparella Sala Depandance Livello predefinito", che la rimetterebbe a meta'
+        migliori = [c for n, c in colpi if n == massimo]
+        return [c for c in migliori if c in scelti] or migliori
     if not scelti:
         return None if tipo.senza_nome == "invariato" else []
     if propri and tipo_plurale(testo):

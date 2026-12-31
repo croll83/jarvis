@@ -5,10 +5,45 @@
 # sovrascrivono gli asset (--clobber): la release è "l'ultima build
 # di quella versione". Per una release nuova bumpa versionName/-Code.
 #
+# Telefono: build "standard" (asset jarvis-mobile-v<ver>.apk, come prima dei
+# flavor) e, in più, build "glasses" per gli occhiali Meta (asset
+# jarvis-mobile-glasses-v<ver>.apk). La glasses si builda DOPO la
+# pubblicazione delle standard e un suo errore non le blocca.
+#
 # Setup una tantum (repo Settings → Secrets and variables → Actions):
 #   KEYSTORE_B64      → base64 del keystore:  base64 -i jarvis-release.keystore | pbcopy
 #   KEYSTORE_PASSWORD → password (storePassword = keyPassword, alias "jarvis")
 # Senza secrets il workflow si limita a segnalarlo, non fallisce.
+#
+# Solo per la build "glasses" (telecomando degli occhiali con Firebase Cloud
+# Messaging), facoltativi: i quattro valori del progetto Firebase, gli stessi
+# di local.properties (vedi mobileapp/android/GLASSES.md, "Firebase"):
+#   FCM_PROJECT_ID     → project_info.project_id di google-services.json
+#   FCM_SENDER_ID      → project_info.project_number
+#   FCM_APPLICATION_ID → client[0].client_info.mobilesdk_app_id (1:<numero>:android:<hex>)
+#   FCM_API_KEY        → client[0].api_key[0].current_key
+# Finiscono nell'APK glasses pubblicato: non sono segreti veri (vanno limitati
+# nella console Google Cloud), ma il repo è pubblico e qui non si scrivono.
+# Senza, la glasses si builda lo stesso con il telecomando spento (::warning::).
+# La standard e il watch non li leggono. Il JSON del service account FCM NON va
+# mai qui: serve solo al servizio glasses-remote.
+#
+# Solo per la build "glasses", facoltativi: le credenziali del progetto nel
+# Meta Wearables Developer Center (Configuration del progetto):
+#   MWDAT_APPLICATION_ID → Wearables Application ID
+#   MWDAT_CLIENT_TOKEN   → Client token
+# Con entrambi l'APK occhiali si registra dal canale Beta privato (Developer Mode
+# spenta in Meta AI); senza, vale "0" e l'APK funziona solo in Developer Mode.
+# L'APK va sempre firmato con la stessa chiave (KEYSTORE_B64): il suo hash è la
+# "App signature" registrata nel progetto.
+#
+# Solo per la build "glasses", facoltativo: la chiave Google Maps Platform della
+# navigazione sulla lente (progetto jarvis-nav: Navigation SDK, Map Tiles API,
+# Places API New; ristretta a com.jarvis.voice più lo SHA-1 del certificato CI):
+#   MAPS_API_KEY → chiave API
+# Finisce nell'APK glasses pubblicato: le protezioni vere sono le restrizioni e
+# le quote della chiave. Senza, la glasses si builda lo stesso e la navigazione
+# dice "chiave mancante".
 
 name: mobile-release
 
@@ -70,7 +105,7 @@ jobs:
           EOF
 
       - name: Build APK firmate
-        run: ./gradlew --no-daemon :mobile:assembleRelease :wear:assembleRelease
+        run: ./gradlew --no-daemon :mobile:assembleStandardRelease :wear:assembleRelease
 
       - name: Crea/aggiorna release
         env:
@@ -79,10 +114,10 @@ jobs:
           VERSION=$(grep -oP 'versionName\s*=\s*"\K[^"]+' mobile/build.gradle.kts)
           VCODE=$(grep -oP 'versionCode\s*=\s*\K\d+' mobile/build.gradle.kts)
           TAG="mobile-v${VERSION}"
-          cp mobile/build/outputs/apk/release/mobile-release.apk "jarvis-mobile-v${VERSION}.apk"
+          cp mobile/build/outputs/apk/standard/release/mobile-standard-release.apk "jarvis-mobile-v${VERSION}.apk"
           cp wear/build/outputs/apk/release/wear-release.apk "jarvis-wear-v${VERSION}.apk"
           if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
               --title "JARVIS mobile v${VERSION}" \
               --notes "APK firmate telefono+watch (versionCode ${VCODE}). Ultima build: ${GITHUB_SHA}"
           else
@@ -91,3 +126,63 @@ jobs:
           fi
           gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
             "jarvis-mobile-v${VERSION}.apk" "jarvis-wear-v${VERSION}.apk"
+
+      - name: Valori Firebase per la build occhiali
+        env:
+          FCM_PROJECT_ID: ${{ secrets.FCM_PROJECT_ID }}
+          FCM_SENDER_ID: ${{ secrets.FCM_SENDER_ID }}
+          FCM_APPLICATION_ID: ${{ secrets.FCM_APPLICATION_ID }}
+          FCM_API_KEY: ${{ secrets.FCM_API_KEY }}
+        run: |
+          if [ -n "$FCM_PROJECT_ID" ] && [ -n "$FCM_SENDER_ID" ] && [ -n "$FCM_APPLICATION_ID" ] && [ -n "$FCM_API_KEY" ]; then
+            {
+              echo "fcm_project_id=$FCM_PROJECT_ID"
+              echo "fcm_sender_id=$FCM_SENDER_ID"
+              echo "fcm_application_id=$FCM_APPLICATION_ID"
+              echo "fcm_api_key=$FCM_API_KEY"
+            } >> local.properties
+            echo "Valori Firebase aggiunti a local.properties."
+          else
+            echo "::warning::Secret FCM_* mancanti: APK occhiali senza Firebase, telecomando degli occhiali spento."
+          fi
+
+      - name: Credenziali DAT (canale Beta del Wearables Developer Center)
+        env:
+          MWDAT_APPLICATION_ID: ${{ secrets.MWDAT_APPLICATION_ID }}
+          MWDAT_CLIENT_TOKEN: ${{ secrets.MWDAT_CLIENT_TOKEN }}
+        run: |
+          if [ -n "$MWDAT_APPLICATION_ID" ] && [ -n "$MWDAT_CLIENT_TOKEN" ]; then
+            {
+              echo "mwdat_application_id=$MWDAT_APPLICATION_ID"
+              echo "mwdat_client_token=$MWDAT_CLIENT_TOKEN"
+            } >> local.properties
+            echo "Credenziali DAT aggiunte: l'APK occhiali si registra dal canale Beta (Developer Mode spenta)."
+          else
+            echo "Secret MWDAT_* assenti: APK occhiali per la Developer Mode (APPLICATION_ID e CLIENT_TOKEN = 0)."
+          fi
+
+      - name: Chiave Google Maps per la navigazione sulla lente
+        env:
+          MAPS_API_KEY: ${{ secrets.MAPS_API_KEY }}
+        run: |
+          if [ -n "$MAPS_API_KEY" ]; then
+            echo "maps_api_key=$MAPS_API_KEY" >> local.properties
+            echo "Chiave Google Maps aggiunta a local.properties."
+          else
+            echo "::warning::Secret MAPS_API_KEY assente: APK occhiali con la navigazione spenta (chiave mancante)."
+          fi
+
+      - name: Build APK occhiali (flavor glasses)
+        id: glasses
+        continue-on-error: true
+        run: ./gradlew --no-daemon :mobile:assembleGlassesRelease
+
+      - name: Allega APK occhiali
+        if: steps.glasses.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=$(grep -oP 'versionName\s*=\s*"\K[^"]+' mobile/build.gradle.kts)
+          TAG="mobile-v${VERSION}"
+          cp mobile/build/outputs/apk/glasses/release/mobile-glasses-release.apk "jarvis-mobile-glasses-v${VERSION}.apk"
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "jarvis-mobile-glasses-v${VERSION}.apk"

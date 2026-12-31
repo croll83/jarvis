@@ -7,7 +7,9 @@ JARVIS Core Orchestrator
 
 from ai_agent_routing import RoutingError, select_target
 import asyncio
+import json
 import os
+import struct
 import time
 import re
 import uuid
@@ -26,7 +28,7 @@ import uvicorn
 import config
 from database import (
     init_db, smart_cache, log_event,
-    save_chat_message, update_chat_meta, get_recent_turns, format_recent_turns_for_llm,
+    save_chat_message, update_chat_meta, get_recent_turns, get_last_exchange, format_recent_turns_for_llm,
     save_last_action, get_last_action,
     save_action, get_action, delete_action, cleanup_old_actions,
     set_user_preference, get_user_preference, set_global_preference, get_global_preference,
@@ -58,10 +60,14 @@ from ai_engines import (
 from security import SecurityManager, should_require_approval, get_approval_priority
 from security_levels import check_security, needs_approval as needs_l3_approval, SecurityLevel, get_security_summary
 from tools_api import router as tools_router
+from glasses_show_api import router as glasses_show_router
+from casa_api import router as casa_router
 from voice_recognition import voice_recognizer, get_speaker_context
 import live_wake
 from user_api import router as user_router, web_router
 from admin_api import router as admin_router, metrics as admin_metrics
+from stt_api import router as stt_router
+import tiny_stt
 from log_collector import router as log_router, init_log_db, haos_log_puller, log_prune_task
 from auth_api import router as auth_router
 from device_api import router as device_router, get_device_speaker_config
@@ -89,7 +95,8 @@ logger = logging.getLogger("JARVIS_MAIN")
 # Filtro per nascondere le richieste frequenti dall'access log di uvicorn
 # (device_status polling ogni 2s, heartbeat ogni 5min — inquinano il log)
 class _QuietDevicePollingFilter(logging.Filter):
-    _QUIET_PATHS = ("/device_status", "/heartbeat", "/room_temperature/", "/ws/audio", "/speaker/volume_change", "/api/admin/logs")
+    _QUIET_PATHS = ("/device_status", "/heartbeat", "/room_temperature/", "/ws/audio", "/speaker/volume_change", "/api/admin/logs",
+                    "/api/casa/vista")
     def filter(self, record: logging.LogRecord) -> bool:
         msg = record.getMessage()
         return not any(p in msg for p in self._QUIET_PATHS)
@@ -616,6 +623,29 @@ async def _handle_approval_update(update: dict):
             # domain dal payload se c'è, altrimenti dal prefisso dell'entity risolta
             # (il router lo omette spesso → "None.press"); action normalizzata per dominio.
             _ap_dom = payload.get('domain')
+            # Le richieste di tools_api (_send_approval_request) salvano entity_id fuori da data
+            # e senza location: senza questa fusione l'approvazione chiamava il servizio senza
+            # bersaglio. La casa e' quella che ha l'entita'; se ce l'hanno tutte e due (per es.
+            # script.privacy_telecamere) non si tira a indovinare.
+            _ap_data = dict(payload.get('data') or {})
+            if not _ap_data.get('entity_id') and payload.get('entity_id'):
+                _ap_data['entity_id'] = payload['entity_id']
+            payload['data'] = _ap_data
+            if not payload.get('location') and _ap_data.get('entity_id'):
+                _ap_e = _ap_data['entity_id']
+                _ap_e = _ap_e[0] if isinstance(_ap_e, list) else _ap_e
+                _ap_case = []
+                for _l in get_all_locations(enabled_only=True):
+                    try:
+                        if await multi_ha.get_state(_l.id, _ap_e):
+                            _ap_case.append(_l.id)
+                    except Exception:
+                        pass
+                if len(_ap_case) != 1:
+                    await send_telegram(f"⚠️ Azione `{action_id}` non eseguita: casa non indicata e "
+                                        f"{'nessuna' if not _ap_case else 'più di una'} casa ha l'entità.")
+                    return
+                payload['location'] = location = _ap_case[0]
             _ap_eids = (payload.get('data') or {}).get('entity_id')
             _ap_first = (_ap_eids[0] if isinstance(_ap_eids, list) else _ap_eids) or ""
             if (not _ap_dom or str(_ap_dom).lower() in ("none", "null")) and "." in _ap_first:
@@ -809,6 +839,13 @@ async def lifespan(app: FastAPI):
     # Inizializza security manager (richiede DB pronto)
     security = SecurityManager()
 
+    # Prima del controllo di salute, che altrimenti la darebbe per spenta
+    if config.STT_ENGINE == "tinyasr":
+        try:
+            await asyncio.to_thread(tiny_stt.carica)
+        except RuntimeError as e:
+            logger.error(f"STT non disponibile: {e}")
+
     # Avvia task periodici (salva riferimenti forti per evitare GC)
     def _keep(t):
         _background_tasks.add(t)
@@ -884,7 +921,7 @@ app = FastAPI(title="Jarvis Core Orchestrator", lifespan=lifespan)
 # Protegge gli endpoint usati dal firmware. Se DEVICE_API_TOKEN è vuoto,
 # l'autenticazione è disabilitata (retrocompatibilità).
 DEVICE_AUTH_PATHS = {
-    "/voice_command", "/voice_stream", "/device_config", "/device_status", "/heartbeat",
+    "/voice_stream", "/device_config", "/device_status", "/heartbeat",
     "/device/config", "/device/heartbeat",
     "/room_temperature", "/speaker/suppress", "/speaker/restore", "/speaker/suppressed",
     "/speaker/volume_change",
@@ -921,7 +958,10 @@ app.include_router(auth_router)
 app.include_router(device_router)
 app.include_router(image_router)
 app.include_router(tools_router)
+app.include_router(glasses_show_router)
+app.include_router(casa_router)
 app.include_router(log_router)
+app.include_router(stt_router)
 
 
 # ===========================================================================
@@ -1187,14 +1227,11 @@ async def clear_speaking_state_after_delay(room: str, delay_seconds: float = Non
 
 
 # ===========================================================================
-# LIVE SESSION — Continuous conversation mode
+# LIVE SESSION — full-duplex con Gemini Live sul Voice Live Hub
 # ===========================================================================
-# In live session, the device stays in a persistent conversation loop:
-# - No wakeword between turns (trigger_listen after every TTS)
-# - No speaker ID (locked to the user who activated the session)
-# - No Qwen routing (everything goes straight to AI Agent)
-# - Concise prompt forces short, direct responses
-# - Session ends via voice command, button (speaker_stop), or timeout
+# L'orchestrator apre e chiude la sessione, dice al device dove sta l'hub e tiene muti gli
+# speaker della stanza; audio, turni e saluti vanno diretti fra device e hub. Senza hub non
+# c'e' sessione live: i comandi restano sul turno classico (wake word, STT, routing).
 
 @dataclass
 class LiveSession:
@@ -1203,18 +1240,8 @@ class LiveSession:
     speaker_name: str              # speaker name locked at activation
     location_id: str
     room: str
-    media_player_id: Optional[str]  # None when using internal speaker
-    use_internal_speaker: bool
-    ai_agent_session_user: str     # stable AI Agent session key
     started_at: float = field(default_factory=time.time)
-    last_activity: float = field(default_factory=time.time)
-    turn_count: int = 0
-    stt_failures: int = 0             # guasti STT consecutivi (vedi handle_live_session_turn)
-    max_inactivity_s: float = 300.0   # 5 min silence → auto-close
-    max_duration_s: float = 900.0     # 15 min absolute cap
-    # "orchestrator" = turn-loop di oggi; "hub" = full-duplex su Gemini Live via Voice Live Hub
-    # (l'audio non passa di qui, vedi _live_session_backend)
-    backend: str = "orchestrator"
+    max_duration_s: float = field(default_factory=lambda: config.VOICE_LIVE_HUB_MAX_S)  # tetto di sicurezza
     hub_call_id: Optional[str] = None
     # Fase 3 (sez. 19): da dove nasce la sessione hub. "phrase" = "avvia una sessione live"
     # (la stanza si muta al live_session_start, come in Fase 2); "wake" | "tap" = live_start
@@ -1228,26 +1255,18 @@ class LiveSession:
     muted: bool = False                   # il mute della stanza e' partito per questa sessione
     identify_attempts: int = 0            # POST /api/live/{call_id}/identify gia' fatti
     requested_at: Optional[float] = None  # monotonic del live_start, per la latenza di apertura
+    # Da dove l'utente ha avviato la live sul peer (DIAGNOSI-066, sez. 7): "hey_meta" |
+    # "webapp" | "tap", solo diagnostico. Non cambia origin (che decide accept tardivo e mute).
+    via: Optional[str] = None
+    # Giro a turni (giro.py): la frase gia' detta e com'e' andata, per l'apertura di Gemini, e
+    # quale audio il peer deve ridare all'hub ("all" | "none")
+    richiesta: Optional[dict] = None
+    replay: Optional[str] = None
+    preparata: bool = False               # l'hub ha gia' aperto Gemini per questo call_id (_hub_prepara)
 
 
 _live_sessions: Dict[str, LiveSession] = {}
 
-
-@dataclass
-class PendingLiveSession:
-    """Pre-session negotiation state when speaker is not recognized."""
-    device_id: str
-    device_config: Optional[dict]
-    speaker_ctx: dict
-    location: str
-    room: str
-    created_at: float = field(default_factory=time.time)
-    attempts: int = 0
-    max_attempts: int = 2
-    timeout_s: float = 30.0
-
-
-_pending_live_sessions: Dict[str, PendingLiveSession] = {}
 
 # Lightweight multi-turn AI Agent tracker.
 # Quando AI Agent chiede chiarimenti (?), il prossimo voice/telegram input bypassa routing.
@@ -1314,11 +1333,6 @@ def _frase_conferma_l3(action: str, description: str) -> str:
     return f"Per sicurezza: confermi di {verbo} {description}?"
 
 
-# Keyword sets for pending session confirmation
-_CONFIRM_YES = {"sì", "si", "ok", "vai", "certo", "procedi", "avvia", "yes", "sí"}
-_CONFIRM_NO = {"no", "annulla", "lascia", "niente", "stop", "esci"}
-_RETRY_ID = {"sono", "riconoscimi", "riconoscere", "prova", "riprova", "identifica", "identificami"}
-
 # Voice session instructions are now in AI Agent SOUL.md.
 # The orchestrator sends a structured [VOICE_SESSION] block in the `instructions`
 # field of /v1/responses, and SOUL.md defines per-hint behavior rules.
@@ -1375,240 +1389,40 @@ def _is_live_session_deactivation(text: str) -> bool:
     return any(kw_set <= words for kw_set in _LIVE_SESSION_DEACTIVATE_KEYWORDS)
 
 
-async def _activate_live_session(
-    device_id: str,
-    device_config: Optional[dict],
-    speaker_ctx: dict,
-    location: str,
-    room: str,
-):
-    """Resolve speaker and start live session. Used by both keyword fast-path and Qwen routing.
+_VOICE_MSG_LIVE_UNAVAILABLE = "In questo momento la sessione live non è disponibile. Per i comandi ci sono."
+_VOICE_MSG_LIVE_INTERRUPTED = "La sessione live si è interrotta. Per i comandi ci sono."
 
-    If speaker is recognized → immediate start with personalized greeting.
-    If not recognized → enter pending state, ask for confirmation.
+
+async def _activate_live_session(device_id: str, context: dict) -> None:
+    """"Avvia una sessione live" detto in un turno classico: apre la sessione sull'hub.
+
+    Chi non e' stato riconosciuto entra come "Famiglia", come dalla wake word: l'hub ha il
+    tool per identificarlo a voce. Senza hub lo si dice, e il turno si chiude li'.
     """
-    _use_internal = device_config.get("use_internal_speaker", False) if device_config else False
-    target_speaker = None
-    if not _use_internal:
-        if device_config:
-            target_speaker = device_config.get("output_speaker")
-        if not target_speaker:
-            room_speakers_map = get_room_speakers(location)
-            target_speaker = room_speakers_map.get(room, None)
-
-    if not (target_speaker or _use_internal or _live_session_backend(device_id) == "hub"):
-        logger.warning(f"Live session: no speaker found for {device_id}, cannot activate")
-        from ws_audio_handler import notify_tts_done
-        await notify_tts_done(device_id)
+    if not _hub_available(device_id):
+        logger.warning(f"🎙️ Live session: hub non disponibile per {device_id}, lo dico")
+        await deliver_final_response(_VOICE_MSG_LIVE_UNAVAILABLE, context, sound_type="negative")
         return
-
-    # Speaker recognized → immediate start with greeting.
-    # Device idoneo all'hub senza alcuno speaker per i turni normali: la domanda
-    # "vuoi una sessione anonima?" non avrebbe dove suonare (speak su None) e il device
-    # resterebbe appeso, quindi si parte subito come anonimo (l'hub saluta lui).
-    if not speaker_ctx.get("speaker_identified") and not (target_speaker or _use_internal):
-        logger.info(f"🎙️ Live session: speaker non riconosciuto su {device_id} senza speaker "
-                    f"per la conferma, avvio anonimo sull'hub")
-        await start_live_session(
-            device_id=device_id,
-            speaker_id=speaker_ctx.get("speaker_id"),
-            speaker_name=speaker_ctx.get("speaker_name", "Anonimo"),
-            location_id=location,
-            room=room,
-            media_player_id=None,
-            use_internal_speaker=False,
-            greeting="Sessione live anonima attivata.",
-        )
-        return
-    if speaker_ctx.get("speaker_identified"):
-        name = speaker_ctx.get("speaker_name", "")
-        greeting = f"Ciao {name}, sessione live attivata."
-        await start_live_session(
-            device_id=device_id,
-            speaker_id=speaker_ctx.get("speaker_id"),
-            speaker_name=name,
-            location_id=location,
-            room=room,
-            media_player_id=target_speaker,
-            use_internal_speaker=_use_internal,
-            greeting=greeting,
-        )
-        return
-
-    # Speaker NOT recognized → pending state, ask for confirmation
-    pending = PendingLiveSession(
+    known = bool(context.get("speaker_identified"))
+    await start_live_session(
         device_id=device_id,
-        device_config=device_config,
-        speaker_ctx=speaker_ctx,
-        location=location,
-        room=room,
+        speaker_id=context.get("speaker_id") if known else None,
+        speaker_name=context.get("speaker_name", "") if known else "Sconosciuto",
+        location_id=context.get("location", ""),
+        room=context.get("room", ""),
     )
-    _pending_live_sessions[device_id] = pending
-    logger.info(f"🎙️ Live session PENDING: speaker not recognized for {device_id}, asking confirmation")
-
-    # TTS question + trigger listen for response
-    question = "Non ti ho riconosciuto. Vuoi avviare una sessione live anonima?"
-    if _use_internal:
-        from internal_tts import speak_to_device
-        await speak_to_device(question, device_id)
-        await asyncio.sleep(0.15)
-        await trigger_device_listen(device_id, silent=True)
-    else:
-        await speak(question, target_speaker, location)
-        schedule_post_tts(
-            media_player_id=target_speaker,
-            location_id=location,
-            room=room,
-            device_id=device_id,
-            is_multi_turn=True,
-            text_length=len(question),
-        )
 
 
-async def _handle_pending_live_session(device_id: str, audio_bytes: bytes):
-    """Handle audio response during pre-live-session speaker verification.
-
-    Called from _process_ws_audio() when device has a pending live session.
-    Processes the user's yes/no/re-id response.
-    """
-    pending = _pending_live_sessions.get(device_id)
-    if not pending:
-        # Sparita fra la consegna dell'audio e adesso: il device aspetta comunque
-        from ws_audio_handler import notify_tts_done
-        await notify_tts_done(device_id)
-        return
-
-    # Check timeout
-    if time.time() - pending.created_at > pending.timeout_s:
-        logger.info(f"🎙️ Pending live session TIMEOUT for {device_id}")
-        _pending_live_sessions.pop(device_id, None)
-        from ws_audio_handler import notify_tts_done
-        await notify_tts_done(device_id)
-        return
-
-    # Audio normalize → STT
-    import numpy as _np_pend
-    _raw = _np_pend.frombuffer(audio_bytes, dtype=_np_pend.int16).astype(_np_pend.float32)
-    _peak = _np_pend.max(_np_pend.abs(_raw))
-    if _peak > 0:
-        _gain = min(28000.0 / _peak, 20.0)
-        _raw = (_raw * _gain).clip(-32768, 32767)
-    clean_audio = _raw.astype(_np_pend.int16).tobytes()
-
-    stt = await transcribe_audio(clean_audio)
-
-    _use_internal = pending.device_config.get("use_internal_speaker", False) if pending.device_config else False
-
-    # Helper: send TTS + trigger listen for this pending session
-    async def _pending_tts_and_listen(msg: str):
-        if _use_internal:
-            from internal_tts import speak_to_device
-            await speak_to_device(msg, device_id)
-            await asyncio.sleep(0.15)
-            await trigger_device_listen(device_id, silent=True)
-        else:
-            target = pending.device_config.get("output_speaker") if pending.device_config else None
-            if not target:
-                room_speakers_map = get_room_speakers(pending.location)
-                target = room_speakers_map.get(pending.room)
-            if target:
-                await speak(msg, target, pending.location)
-                schedule_post_tts(
-                    media_player_id=target, location_id=pending.location,
-                    room=pending.room, device_id=device_id,
-                    is_multi_turn=True, text_length=len(msg),
-                )
-
-    # Helper: resolve speaker and start session
-    async def _start_with_ctx(ctx: dict, greet: Optional[str] = None):
-        _pending_live_sessions.pop(device_id, None)
-        target = pending.device_config.get("output_speaker") if pending.device_config else None
-        if not target and not _use_internal:
-            room_speakers_map = get_room_speakers(pending.location)
-            target = room_speakers_map.get(pending.room)
-        await start_live_session(
-            device_id=device_id,
-            speaker_id=ctx.get("speaker_id"),
-            speaker_name=ctx.get("speaker_name", "Anonimo"),
-            location_id=pending.location,
-            room=pending.room,
-            media_player_id=target,
-            use_internal_speaker=_use_internal,
-            greeting=greet,
-        )
-
-    if not stt.ok:
-        if stt.status == STT_UNAVAILABLE:
-            # Riaprire il microfono in silenzio con la STT giu' e' un loop muto:
-            # l'utente riparla, fallisce di nuovo, e nessuno gli dice perche'.
-            logger.error(f"🎙️ Pending live session: STT non disponibile ({stt.detail}) → avviso")
-            await _pending_tts_and_listen(_VOICE_MSG_STT_UNAVAILABLE)
-        else:
-            logger.info(f"🎙️ Pending live session: nessun parlato ({stt.status}), re-triggering listen")
-            await trigger_device_listen(device_id, silent=True)
-        return
-
-    text = stt.text
-    logger.info(f"🎙️ Pending live session response from {device_id}: '{text}'")
-    words = set(text.lower().split())
-
-    # Check for re-identification request ("sono Marco", "riconoscimi", "prova")
-    if words & _RETRY_ID:
-        pending.attempts += 1
-        logger.info(f"🎙️ Pending live session: re-ID attempt #{pending.attempts}")
-
-        # Run speaker ID on THIS audio (the user just spoke to identify themselves)
-        loop = asyncio.get_running_loop()
-        new_ctx = await loop.run_in_executor(None, build_speaker_context, audio_bytes, "AtomS3R")
-
-        if new_ctx.get("speaker_identified"):
-            name = new_ctx.get("speaker_name", "")
-            logger.info(f"🎙️ Re-ID successful: {name}")
-            await _start_with_ctx(new_ctx, f"Ciao {name}, sessione live attivata.")
-        elif pending.attempts >= pending.max_attempts:
-            logger.info(f"🎙️ Re-ID failed after {pending.attempts} attempts, starting anonymous")
-            await _start_with_ctx(pending.speaker_ctx, "Non riesco a riconoscerti. Sessione avviata come anonimo.")
-        else:
-            await _pending_tts_and_listen("Ancora non ti riconosco. Prova di nuovo, oppure di' sì per una sessione anonima.")
-        return
-
-    # Check for "no" / reject
-    if words & _CONFIRM_NO:
-        logger.info(f"🎙️ Pending live session REJECTED by user for {device_id}")
-        _pending_live_sessions.pop(device_id, None)
-        if _use_internal:
-            from internal_tts import speak_to_device
-            await speak_to_device("Ok, annullato.", device_id)
-            await asyncio.sleep(0.15)
-        from ws_audio_handler import notify_tts_done
-        await notify_tts_done(device_id)
-        return
-
-    # "sì" or any other response → start anonymous session
-    logger.info(f"🎙️ Pending live session ACCEPTED (anonymous) for {device_id}")
-    await _start_with_ctx(pending.speaker_ctx, "Sessione live anonima attivata.")
-
-
-def _live_session_backend(device_id: str, use_internal_speaker: bool = False) -> str:
-    """Decide UNA volta all'apertura chi conduce la sessione live.
-
-    "hub" se l'hub e' configurato (porta != 0) e il device e' di un tipo abilitato e non
-    escluso, a prescindere da use_internal_speaker: la sessione hub suona sempre sul device
-    stesso (Atom+Echo Base, NabuVoice col suo DAC, telefono, orologio), e per tutta la
-    sessione gli speaker della stanza restano muti (live_room_mute). use_internal_speaker
-    continua a decidere l'uscita dei turni normali e del ripiego sul turn-loop di oggi.
-    """
-    if not _hub_eligible(device_id):
-        return "orchestrator"
-    if live_wake.fallback_blocked(device_id):
-        # Turno classico di ripiego da una wake/tap fallita: per un minuto niente hub
-        # per questo device (19.7), "avvia una sessione live" va sulla sessione di oggi.
-        return "orchestrator"
-    return "hub"
+def _hub_available(device_id: str) -> bool:
+    """La sessione live si puo' aprire adesso: device idoneo all'hub, e nessun ripiego
+    appena fatto da una wake/tap fallita (per un minuto quel device non riprova, 19.7)."""
+    return _hub_eligible(device_id) and not live_wake.fallback_blocked(device_id)
 
 
 def _hub_eligible(device_id: str) -> bool:
-    """Hub configurato (porta != 0) e device di un tipo abilitato e non escluso."""
+    """Hub configurato (porta != 0) e device di un tipo abilitato e non escluso, a prescindere
+    da use_internal_speaker: la sessione suona sempre sul device stesso (Atom+Echo Base,
+    NabuVoice col suo DAC, telefono, orologio) e gli speaker della stanza restano muti."""
     if not config.VOICE_LIVE_HUB_PORT or not config.VOICE_LIVE_HUB_HOST:
         return False
     if (device_id or "").upper().strip() in config.VOICE_LIVE_HUB_EXCLUDE_DEVICES:
@@ -1618,8 +1432,8 @@ def _hub_eligible(device_id: str) -> bool:
     return device_type in config.VOICE_LIVE_HUB_DEVICE_TYPES
 
 
-# Nomi segnaposto di uno speaker non riconosciuto (build_speaker_context, sessione
-# pending): con questi lo speaker e' ignoto anche se speaker_id e' valorizzato
+# Nomi segnaposto di uno speaker non riconosciuto (build_speaker_context): con questi lo
+# speaker e' ignoto anche se speaker_id e' valorizzato
 # (es. device forzato su un utente cancellato).
 _UNKNOWN_SPEAKER_NAMES = {"sconosciuto", "anonimo"}
 
@@ -1662,7 +1476,36 @@ def _hub_live_session_payload(session: LiveSession) -> dict:
     }
     if session.req_id:
         payload["req_id"] = session.req_id
+    if session.replay:
+        payload["replay"] = session.replay
     return payload
+
+
+async def _hub_messaggio(msg: dict, dopo: Optional[asyncio.Task] = None) -> None:
+    """Un messaggio all'hub fuori da ogni sessione (prewarm, prewarm_cancel). Facoltativo: se non
+    arriva la sessione si apre come sempre. `dopo`: il messaggio che deve arrivare prima."""
+    if dopo is not None:
+        await asyncio.wait({dopo})
+    try:
+        async with asyncio.timeout(1.0):
+            _, w = await asyncio.open_connection(config.VOICE_LIVE_HUB_HOST, config.VOICE_LIVE_HUB_PORT)
+            try:
+                dati = json.dumps(msg, separators=(",", ":")).encode()
+                w.write(struct.pack(">BI", 1, len(dati)) + dati)  # 1 = messaggio JSON
+                await w.drain()
+            finally:
+                w.close()
+    except Exception as e:
+        logger.warning(f"🎙️ {msg.get('type')} all'hub non arrivato: {type(e).__name__} {e}")
+
+
+def _hub_prepara(session: LiveSession) -> asyncio.Task:
+    """Mentre si ascolta la prima frase l'hub apre gia' Gemini per la sessione che puo' seguire: se la
+    frase e' un comando per la casa si butta via (prewarm_cancel), altrimenti e' pronta."""
+    p = _hub_live_session_payload(session)
+    return _spawn_live_bg(_hub_messaggio({
+        "type": "prewarm", "device_id": session.device_id,
+        **{k: p[k] for k in ("call_id", "profile", "name", "location_id", "room", "offer_extra")}}))
 
 
 def _hub_offer_extra(session: LiveSession) -> dict:
@@ -1671,14 +1514,22 @@ def _hub_offer_extra(session: LiveSession) -> dict:
     origin: phrase | wake | tap. identified: false = l'hub offre il tool identifica_chi_parla.
     command: il peer ha gia' sentito una richiesta dopo la wake (lo sovrascrive il peer col
     suo VAD sul buffer del comando, prima dell'offer). quick: l'hub puo' chiudere la
-    sessione rapida (19.12 D3) se command e' vero; solo per wake e tap.
+    sessione rapida (19.12 D3) se command e' vero; solo per wake e tap. via: come l'utente
+    ha avviato la live sul peer, solo se il peer l'ha detto nel live_start (l'hub lo registra).
     """
-    return {
+    extra = {
         "origin": session.origin,
         "identified": session.identified,
         "command": session.command,
         "quick": bool(config.VOICE_LIVE_QUICK_SESSION and session.origin in _LIVE_REQUEST_TRIGGERS),
     }
+    if session.via:
+        extra["via"] = session.via
+    if session.richiesta:
+        # La frase la sa gia' l'orchestrator: l'hub ne riceve il testo, non l'audio
+        extra["request"] = session.richiesta
+        extra["quick"] = config.VOICE_LIVE_QUICK_SESSION
+    return extra
 
 
 async def start_live_session(
@@ -1687,176 +1538,87 @@ async def start_live_session(
     speaker_name: str,
     location_id: str,
     room: str,
-    media_player_id: Optional[str],
-    use_internal_speaker: bool = False,
-    greeting: Optional[str] = None,
-    backend: Optional[str] = None,
     origin: str = "phrase",
     req_id: Optional[str] = None,
     command: bool = False,
     requested_at: Optional[float] = None,
+    via: Optional[str] = None,
+    richiesta: Optional[dict] = None,
+    replay: Optional[str] = None,
+    call_id: Optional[str] = None,
 ) -> LiveSession:
-    """Create and register a new live session for a device.
+    """Registra una sessione live e dice al device di aprire la connessione all'hub.
 
-    backend=None decide qui (_live_session_backend); "orchestrator" forza il turn-loop
-    di oggi (ripiego quando l'hub rifiuta o non e' raggiungibile).
     origin "wake" | "tap" (live_start, Fase 3): la stanza NON si muta qui ma al
     live_session_active del peer, cosi' un tentativo fallito non muta e smuta niente.
     """
-    # Clean up any pending session for this device
-    _pending_live_sessions.pop(device_id, None)
-
-    # Build stable session key (same logic as _handle_ai_agent_voice).
-    # Uses speaker name for identified users, room for anonymous.
-    if speaker_name and speaker_name != "Sconosciuto":
-        session_user = speaker_name.lower()
-    else:
-        session_user = room.lower()
-
     session = LiveSession(
         device_id=device_id,
         user_id=speaker_id,
         speaker_name=speaker_name,
         location_id=location_id,
         room=room,
-        media_player_id=media_player_id,
-        use_internal_speaker=use_internal_speaker,
-        ai_agent_session_user=session_user,
+        hub_call_id=call_id or uuid.uuid4().hex[:8],
         origin=origin,
         req_id=req_id,
         identified=_speaker_known(speaker_id, speaker_name),
         command=bool(command),
         requested_at=requested_at,
+        via=via,
+        richiesta=richiesta,
+        replay=replay,
+        preparata=bool(call_id),
     )
-    if backend is None:
-        backend = _live_session_backend(device_id, use_internal_speaker)
     _prev = _live_sessions.get(device_id)
-    if _prev is not None and _prev.backend == "hub" and backend != "hub":
-        await _end_room_mute(device_id, "session_replaced")
-    if backend == "hub":
-        session.backend = "hub"
-        session.hub_call_id = uuid.uuid4().hex[:8]
-        session.max_duration_s = config.VOICE_LIVE_HUB_MAX_S
     _live_sessions[device_id] = session
 
     logger.info(f"🎙️ Live session STARTED: device={device_id}, room={room}, "
-                f"speaker={speaker_name}, session_user={session_user}, "
-                f"internal_speaker={use_internal_speaker}, backend={session.backend}"
-                + (f", call_id={session.hub_call_id}" if session.hub_call_id else ""))
+                f"speaker={speaker_name}, call_id={session.hub_call_id}")
 
-    # Notify device + wakeword server relay
+    # Saluto, ascolto e turni li fa Gemini via hub: qui solo il comando al device
+    # (o al suo wakeword-server), che apre la connessione all'hub.
     from ws_audio_handler import notify_live_session_start
-    if session.backend == "hub":
-        # Saluto, ascolto e turni li fa Gemini via hub: qui solo il comando al device
-        # (o al suo wakeword-server), che apre la connessione all'hub.
-        if not await notify_live_session_start(device_id, _hub_live_session_payload(session)):
-            logger.warning(f"🎙️ Live session hub: {device_id} non raggiungibile, sessione annullata")
-            _live_sessions.pop(device_id, None)
-            if _prev is not None and _prev.backend == "hub":
-                # La sessione hub sostituita teneva la stanza muta: senza sessione si smuta
-                await _end_room_mute(device_id, "session_replaced")
-            return session
-        if session.origin in _LIVE_REQUEST_TRIGGERS:
-            # Wake/tap: la stanza si muta solo quando l'hub ha accettato (live_session_active)
-            return session
-        # Gli speaker della stanza restano muti per tutta la sessione (in background:
-        # l'apertura non aspetta Home Assistant).
-        _start_room_mute(session)
+    if not await notify_live_session_start(device_id, _hub_live_session_payload(session)):
+        logger.warning(f"🎙️ Live session: {device_id} non raggiungibile, sessione annullata")
+        _live_sessions.pop(device_id, None)
+        if _prev is not None:
+            # La sessione sostituita teneva la stanza muta: senza sessione si smuta
+            await _end_room_mute(device_id, "session_replaced")
         return session
-    await notify_live_session_start(device_id)
-
-    # Confirm via TTS
-    confirm_msg = greeting or "Sessione live attivata. Parla pure."
-    if use_internal_speaker:
-        from internal_tts import speak_to_device
-        success, duration = await speak_to_device(confirm_msg, device_id)
-        # Small delay for audio flush, then trigger first listen
-        await asyncio.sleep(0.15)
-        await trigger_device_listen(device_id, silent=True)
-    else:
-        await speak(confirm_msg, media_player_id, location_id)
-        text_length = len(confirm_msg)
-        schedule_post_tts(
-            media_player_id=media_player_id,
-            location_id=location_id,
-            room=room,
-            device_id=device_id,
-            is_multi_turn=True,
-            text_length=text_length,
-        )
-
+    if session.origin not in _LIVE_REQUEST_TRIGGERS:
+        # Gli speaker della stanza restano muti per tutta la sessione (in background:
+        # l'apertura non aspetta Home Assistant). Da wake o tap la stanza si muta solo
+        # quando l'hub ha accettato (live_session_active).
+        _start_room_mute(session)
     return session
 
 
 async def end_live_session(device_id: str, reason: str = "unknown", close_turn: bool = True):
-    """End a live session and notify the user.
+    """Chiude la sessione live e smuta la stanza. Nessun commiato: la voce e' Gemini.
 
-    close_turn vale solo per le sessioni hub: True = dopo il live_session_end anche
-    tts_done, cosi' ogni peer chiude il turno e torna IDLE (il wakeword-server torna in
-    ascolto della wake word solo su tts_done). False solo se il chiamante prosegue
-    sullo stesso turno (turno arrivato durante la sessione hub, vedi _process_ws_audio_turn).
+    close_turn: True = dopo il live_session_end anche tts_done, cosi' ogni peer chiude il
+    turno e torna IDLE (il wakeword-server torna in ascolto della wake word solo su
+    tts_done). False solo se il chiamante prosegue sullo stesso turno (turno arrivato
+    durante la sessione, avviso a voce subito dopo).
     """
     session = _live_sessions.pop(device_id, None)
     if not session:
         return
 
-    duration = time.time() - session.started_at
-
-    # Notify device + wakeword server relay
-    from ws_audio_handler import notify_live_session_end
+    # Il live_session_end fa chiudere al device (o al wakeword-server) la connessione all'hub
+    from ws_audio_handler import notify_live_session_end, notify_tts_done
     await notify_live_session_end(device_id)
-
-    if session.backend == "hub":
-        # Nessun commiato: la voce della sessione e' Gemini. Il live_session_end appena
-        # mandato fa chiudere al device (o al wakeword-server) la connessione all'hub.
-        if close_turn:
-            from ws_audio_handler import notify_tts_done
-            await notify_tts_done(device_id)
-        logger.info(f"🎙️ Live session ENDED (hub): device={device_id}, reason={reason}, "
-                    f"call_id={session.hub_call_id}, duration={duration:.0f}s")
-        await _end_room_mute(device_id, reason)
-        return
-
-    # Notify user based on reason
-    goodbye_messages = {
-        "voice_command": "Sessione live terminata.",
-        "inactivity_timeout": "Sessione live terminata per inattività.",
-        "max_duration": "Sessione live terminata, tempo massimo raggiunto.",
-        "button_stop": "Sessione live terminata.",
-    }
-    msg = goodbye_messages.get(reason, "Sessione live terminata.")
-
-    try:
-        if session.use_internal_speaker:
-            from internal_tts import speak_to_device
-            success, _tts_dur = await speak_to_device(msg, device_id)
-            await asyncio.sleep(0.15)
-            from ws_audio_handler import notify_tts_done
-            await notify_tts_done(device_id)
-        else:
-            await speak(msg, session.media_player_id, session.location_id)
-            # Send tts_done after goodbye message to close relay and go IDLE
-            text_length = len(msg)
-            schedule_post_tts(
-                media_player_id=session.media_player_id,
-                location_id=session.location_id,
-                room=session.room,
-                device_id=device_id,
-                is_multi_turn=False,  # Not multi-turn: session is over, go IDLE
-                text_length=text_length,
-            )
-    except Exception as e:
-        logger.error(f"Live session goodbye TTS failed: {e}")
-
+    if close_turn:
+        await notify_tts_done(device_id)
     logger.info(f"🎙️ Live session ENDED: device={device_id}, reason={reason}, "
-                f"duration={duration:.0f}s, turns={session.turn_count}")
+                f"call_id={session.hub_call_id}, duration={time.time() - session.started_at:.0f}s")
+    await _end_room_mute(device_id, reason)
 
 
 # Il device (o il wakeword-server) non e' riuscito ad aprire o tenere la sessione sull'hub
-# (hub che rifiuta o non risponde, Atom che non entra in duplex, app senza microfono):
-# si ripiega sulla sessione live di oggi invece di lasciare l'utente senza risposta.
-# Solo "button" (scelta dell'utente) e "hub_hangup" (chiusura da Gemini) la chiudono.
-_HUB_FALLBACK_REASONS = {"hub_rejected", "hub_unreachable", "error"}
+# (hub che rifiuta o non risponde, Atom che non entra in duplex, app senza microfono).
+# Solo "button" (scelta dell'utente) e "hub_hangup" (chiusura da Gemini) sono chiusure volute.
+_HUB_FAILURE_REASONS = {"hub_rejected", "hub_unreachable", "error"}
 
 
 async def handle_device_live_session_end(device_id: str, call_id: Optional[str], reason: str,
@@ -1865,21 +1627,18 @@ async def handle_device_live_session_end(device_id: str, call_id: Optional[str],
 
     reason: "button" | "hub_hangup" | "hub_rejected" | "hub_unreachable" | "error".
     detail: motivo del rifiuto dell'hub (provider_unavailable, too many calls, timeout).
-    Vale solo per le sessioni hub (le altre si chiudono come oggi, speaker_stop o voce);
-    un call_id diverso da quello della sessione in corso e' un residuo e si ignora.
+    Un call_id diverso da quello della sessione in corso e' un residuo e si ignora.
 
-    Su hub_rejected/hub_unreachable/error il peer si limita a riferire, e la sessione si converte
-    qui sul posto: niente live_session_end, subito il live_session_start di oggi con
-    saluto e trigger_listen. Senza ripiego (device sparito, altri motivi) la sessione
-    si chiude con live_session_end + tts_done.
+    Sessione chiesta a voce ("avvia una sessione live") con hub_rejected, hub_unreachable o
+    error: la sessione si chiude e l'orchestrator lo dice, i comandi restano sul turno classico.
 
-    Origine wake o tap (Fase 3): nessuna conversione. Il peer fa gia' il turno classico in
-    locale, quindi qui si toglie la sessione, si smuta in background solo se si era mutato
-    e non si manda NE' live_session_end NE' tts_done (il tts_done chiuderebbe il relay
-    del turno classico che il peer sta aprendo).
+    Origine wake o tap (Fase 3): il peer fa gia' il turno classico in locale, quindi qui si
+    toglie la sessione, si smuta in background solo se si era mutato e non si manda NE'
+    live_session_end NE' tts_done (il tts_done chiuderebbe il relay del turno classico che
+    il peer sta aprendo).
     """
     session = _live_sessions.get(device_id)
-    if not session or session.backend != "hub":
+    if not session:
         logger.info(f"🎙️ live_session_end da {device_id} ({reason}) senza sessione hub: ignorato")
         return
     if call_id and call_id != session.hub_call_id:
@@ -1887,52 +1646,44 @@ async def handle_device_live_session_end(device_id: str, call_id: Optional[str],
                     f"(in corso {session.hub_call_id}): ignorato")
         return
 
-    fallback = reason in _HUB_FALLBACK_REASONS
-    if fallback:
+    failed = reason in _HUB_FAILURE_REASONS
+    if failed:
         live_wake.breaker.record_failure(reason, detail)
-    if fallback and session.origin in _LIVE_REQUEST_TRIGGERS:
+    if failed and session.origin in _LIVE_REQUEST_TRIGGERS:
         live_wake.block_after_fallback(device_id)
         _drop_hub_session_silently(device_id, session, f"fallback_{reason}"
                                    + (f"/{detail}" if detail else ""))
         return
-    if fallback and device_id.upper().strip() not in await get_connected_devices():
-        logger.warning(f"🎙️ Hub non disponibile ({reason}) e {device_id} disconnesso: niente ripiego")
-        fallback = False
-    if fallback and not (session.media_player_id or session.use_internal_speaker):
-        # Device ammesso all'hub senza speaker per il turn-loop: il ripiego non avrebbe
-        # dove parlare (speak su None) e il device resterebbe in una sessione muta.
-        logger.warning(f"🎙️ Hub non disponibile ({reason}) e {device_id} senza speaker: niente ripiego")
-        fallback = False
-    if not fallback:
+    if not failed or device_id.upper().strip() not in await get_connected_devices():
         await end_live_session(device_id, reason=f"device_{reason or 'unknown'}")
         return
 
-    _live_sessions.pop(device_id, None)
-    logger.info(f"🎙️ Hub non disponibile ({reason}, call_id={session.hub_call_id}) per {device_id}: "
-                f"ripiego sulla sessione live di oggi")
-    # Il ripiego parla sull'Echo/soundbar se il device non ha lo speaker interno: prima si
-    # smuta la stanza.
-    await _end_room_mute(device_id, f"fallback_{reason}")
-    greeting = (f"Ciao {session.speaker_name}, sessione live attivata."
-                if _speaker_known(session.user_id, session.speaker_name) else "Sessione live anonima attivata.")
-    await start_live_session(
-        device_id=device_id,
-        speaker_id=session.user_id,
-        speaker_name=session.speaker_name,
-        location_id=session.location_id,
-        room=session.room,
-        media_player_id=session.media_player_id,
-        use_internal_speaker=session.use_internal_speaker,
-        greeting=greeting,
-        backend="orchestrator",
-    )
+    # Prima si chiude e si smuta la stanza, poi si parla: la voce puo' uscire da quegli speaker
+    await end_live_session(device_id, reason=f"device_{reason}", close_turn=False)
+    await _say_live_failed(device_id, session)
+
+
+async def _say_live_failed(device_id: str, session: LiveSession) -> None:
+    """La sessione chiesta a voce non e' partita o e' caduta: lo dice e chiude il turno."""
+    from ws_audio_handler import notify_tts_done
+    device_config = get_device_speaker_config(device_id) or {}
+    try:
+        await deliver_final_response(
+            _VOICE_MSG_LIVE_INTERRUPTED if session.active else _VOICE_MSG_LIVE_UNAVAILABLE,
+            {"source": device_config.get("device_type", "AtomS3R"), "device_id": device_id,
+             "room": session.room or "", "location": session.location_id,
+             "device_config": device_config, **_live_session_speaker_ctx(session)},
+            sound_type="negative")
+    except Exception as e:
+        logger.error(f"🎙️ Avviso di sessione live fallita non pronunciato su {device_id}: {e}")
+        await notify_tts_done(device_id)
 
 
 def has_hub_live_session(device_id: str) -> bool:
     """True se il device e' in una sessione live sull'hub (full-duplex con Gemini):
     gli annunci sullo speaker interno vanno rifiutati, il device non e' nostro."""
     session = _live_sessions.get(device_id) or _live_sessions.get((device_id or "").upper().strip())
-    return session is not None and session.backend == "hub"
+    return session is not None
 
 
 # ---------------------------------------------------------------------------
@@ -1940,7 +1691,7 @@ def has_hub_live_session(device_id: str) -> bool:
 # ---------------------------------------------------------------------------
 # Il peer chiede, l'orchestrator decide. Messaggi (sulla WS del device o del relay):
 #   peer -> orch  live_start{req_id, trigger:"wake"|"tap", preroll?{codec,rate,b64},
-#                            postroll?{...}, command?}
+#                            postroll?{...}, command?, via?:"hey_meta"|"webapp"|"tap"}
 #                 live_cancel{req_id}
 #                 live_session_active{call_id}   (all'accept dell'hub: da qui la stanza si muta)
 #                 wake_preroll{req_id?, preroll{...} | b64, score?, model?}   (shadow / cancello)
@@ -1953,6 +1704,17 @@ _LIVE_REQUEST_TRIGGERS = ("wake", "tap")
 # classico; con gli altri parte il turno classico in locale.
 LIVE_DECLINE_REASONS = ("disabled", "hub_off", "hub_down", "busy", "duplicate", "enrollment",
                         "voice_gate")
+# Campo facoltativo `via` del live_start (DIAGNOSI-066, sez. 7): come l'utente ha avviato la
+# live sul peer (app degli occhiali: "Hey Meta, apri l'app Jarvis", Web App Jarvis Live, tocco).
+# Solo per i log e per l'hub; un valore sconosciuto si ignora.
+LIVE_VIA_VALUES = ("hey_meta", "webapp", "tap")
+
+
+def _live_via(raw) -> Optional[str]:
+    if not isinstance(raw, str):
+        return None
+    via = raw.strip().lower()
+    return via if via in LIVE_VIA_VALUES else None
 
 
 @dataclass
@@ -1989,14 +1751,42 @@ def live_on_wake_enabled(device_id: str) -> bool:
     L'orchestrator ricontrolla comunque tutto a ogni live_start."""
     if not config.VOICE_LIVE_ON_WAKE:
         return False
-    if not get_device_speaker_config(device_id):
+    cfg = get_device_speaker_config(device_id)
+    if not cfg:
         return False
-    return _live_session_backend(device_id) == "hub"
+    import giro
+    if cfg.get("device_type") in giro.TIPI_PERSONALI and giro.attivo(device_id):
+        # Telefono e orologio parlano all'orchestrator senza wakeword-server: col giro acceso
+        # fanno il turno classico, e se non e' un comando la sessione si apre da li'
+        return False
+    return _hub_available(device_id)
+
+
+def turno_riservato(device_id: str) -> bool:
+    """Il prossimo turno del device e' gia' di qualcuno: enrollment dalla dashboard, risposta a
+    Hermes, conferma L3 del percorso senza giro."""
+    return bool(_active_enrollments() or device_id in _ai_agent_followup_triggered
+                or device_id in _l3_confirm_pending)
+
+
+def contesto_device(device_id: str) -> dict:
+    """Contesto di un turno senza una frase (nessuno da riconoscere): solo l'utente fisso di
+    telefono e orologio e' noto."""
+    cfg = get_device_speaker_config(device_id) or {}
+    location = _voice_device_location(cfg) if cfg else get_default_location_id()
+    ctx = {"source": cfg.get("device_type", "AtomS3R"), "device_id": device_id, "mic_id": device_id,
+           "room": _voice_device_room(cfg, location), "location": location, "device_config": cfg,
+           "speaker_id": None, "speaker_name": "Sconosciuto", "is_admin": False, "speaker_identified": False}
+    user = get_user_by_id(cfg["forced_user_id"]) if cfg.get("forced_user_id") else None
+    if user:
+        ctx.update(speaker_id=user.id, speaker_name=user.name, is_admin=user.is_admin,
+                   speaker_identified=True, identification_method="forced_device")
+    return ctx
 
 
 def _hub_session_count() -> int:
     """Sessioni hub aperte piu' le richieste in volo: l'hub ne regge VOICE_LIVE_HUB_MAX_SESSIONS."""
-    return sum(1 for s in _live_sessions.values() if s.backend == "hub") + len(_live_requests)
+    return len(_live_sessions) + len(_live_requests)
 
 
 def _active_enrollments() -> list:
@@ -2019,6 +1809,9 @@ def _drop_hub_session_silently(device_id: str, session: "LiveSession", reason: s
         _live_sessions.pop(device_id, None)
     logger.info(f"🎙️ Sessione hub {session.hub_call_id} ({session.origin}) di {device_id} tolta "
                 f"in silenzio: {reason}")
+    if session.preparata and not session.active:
+        # Se il peer non si e' mai presentato l'hub la tiene ancora aperta; altrimenti non fa niente
+        _spawn_live_bg(_hub_messaggio({"type": "prewarm_cancel", "call_id": session.hub_call_id}))
     if session.muted or device_id in _room_mute_tasks:
         _spawn_live_bg(_end_room_mute(device_id, reason))
 
@@ -2029,7 +1822,7 @@ async def end_hub_session_for_turn(device_id: str) -> None:
     Origine wake/tap: tolta in silenzio con lo smute in background, per non ritardare il
     ready del turno classico."""
     session = _live_sessions.get(device_id)
-    if not session or session.backend != "hub":
+    if not session:
         return
     if session.origin in _LIVE_REQUEST_TRIGGERS:
         _drop_hub_session_silently(device_id, session, "turn_during_hub")
@@ -2041,7 +1834,7 @@ def find_hub_session_by_call_id(call_id: Optional[str]) -> Optional["LiveSession
     if not call_id:
         return None
     for s in list(_live_sessions.values()):
-        if s.backend == "hub" and s.hub_call_id == call_id:
+        if s.hub_call_id == call_id:
             return s
     return None
 
@@ -2072,9 +1865,11 @@ async def handle_live_start(device_id: str, msg: dict) -> None:
     msg = msg if isinstance(msg, dict) else {}
     req_id = str(msg.get("req_id") or "").strip()[:64]
     trigger = str(msg.get("trigger") or "").strip().lower()
+    via = _live_via(msg.get("via"))
+    via_log = f", via={via}" if via else (", via=?" if "via" in msg else "")
 
     async def decline(reason: str) -> None:
-        logger.info(f"🎙️ live_start {device_id} ({trigger or '?'}, req={req_id}) rifiutato: {reason}")
+        logger.info(f"🎙️ live_start {device_id} ({trigger or '?'}{via_log}, req={req_id}) rifiutato: {reason}")
         await _send_live_message(device_id, {"type": "live_declined", "req_id": req_id, "reason": reason})
 
     if not req_id or trigger not in _LIVE_REQUEST_TRIGGERS:
@@ -2089,6 +1884,12 @@ async def handle_live_start(device_id: str, msg: dict) -> None:
     if not config.VOICE_LIVE_ON_WAKE or not cfg:
         await decline("disabled")
         return
+    import giro
+    caps = {str(c) for c in msg["caps"]} if isinstance(msg.get("caps"), list) else set()
+    col_giro = giro.attivo(device_id, caps)
+    if col_giro and giro.CAP_FRASE not in caps and cfg.get("device_type") in giro.TIPI_PERSONALI:
+        await decline("disabled")  # flag vecchio in cache: fa il turno classico, dove c'e' il giro
+        return
     if not _hub_eligible(device_id):
         await decline("hub_off")
         return
@@ -2101,7 +1902,7 @@ async def handle_live_start(device_id: str, msg: dict) -> None:
     if trigger == "wake" and not live_wake.claim_home(location, device_id):
         await decline("duplicate")
         return
-    if device_id in _live_sessions or device_id in _live_requests or device_id in _pending_live_sessions:
+    if device_id in _live_sessions or device_id in _live_requests:
         await decline("busy")
         return
     if _hub_session_count() >= config.VOICE_LIVE_HUB_MAX_SESSIONS:
@@ -2116,7 +1917,13 @@ async def handle_live_start(device_id: str, msg: dict) -> None:
 
     req = LiveRequest(device_id=device_id, req_id=req_id, trigger=trigger, started_at=t0)
     _live_requests[device_id] = req
+    g = pronta = preparo = None
     try:
+        if col_giro and giro.CAP_FRASE in caps:
+            # L'ascolto parte subito, il voice ID sul pre-roll gli gira accanto
+            g = await giro.apri_davanti(device_id, req_id, trigger, caps, live_wake.decode_pcm(msg.get("preroll")))
+            if g is None:
+                return
         room = _voice_device_room(cfg, location)
         speaker_id, speaker_name, strong = None, "Sconosciuto", False
         forced = cfg.get("forced_user_id")
@@ -2151,24 +1958,46 @@ async def handle_live_start(device_id: str, msg: dict) -> None:
         if _live_requests.get(device_id) is not req or req.cancelled:
             logger.info(f"🎙️ live_start {device_id} (req={req_id}) annullato dal peer durante il voice ID")
             return
+        passaggio = None
+        if g is not None:
+            pronta = LiveSession(
+                device_id=device_id, user_id=speaker_id, speaker_name=speaker_name, location_id=location, room=room,
+                hub_call_id=uuid.uuid4().hex[:8], origin=trigger, req_id=req_id,
+                identified=_speaker_known(speaker_id, speaker_name), via=via)
+            preparo = _hub_prepara(pronta)
+            passaggio = await giro.verdetto(g, (config.GIRO_FRASE_MAX_MS + 6000) / 1000)
+            if _live_requests.get(device_id) is not req or req.cancelled:
+                return
+            if passaggio == giro.RIPOSO:
+                await decline("voice_gate")
+                return
+            if not isinstance(passaggio, giro.Passaggio):
+                return  # comando per la casa: il giro lo porta avanti da se'
+            if passaggio.speaker and not forced:
+                # La voce sulla frase vale piu' di quella sul pre-roll
+                speaker_id, speaker_name = passaggio.speaker["speaker_id"], passaggio.speaker["speaker_name"]
         _live_requests.pop(device_id, None)
         if device_id in _live_sessions:
             await decline("busy")
             return
-        if strong and speaker_id is not None:
-            # Solo identita' forzata o match con soglia e distacco: un match sbagliato
-            # sposterebbe in un'altra casa i comandi del telefono di quella persona.
+        if strong and speaker_id is not None and not forced:
+            # Solo match con soglia e distacco: un match sbagliato sposterebbe in un'altra casa
+            # i comandi del telefono di quella persona. Non un device personale (identita'
+            # forzata: telefono, watch, occhiali): la sua casa E' quella dell'utente
+            # (_voice_device_location), riscriverla rinfrescherebbe solo updated_at e
+            # user_context la presenterebbe come appena confermata a voce (revisione 14/12).
             set_user_location(speaker_id, location, "voice")
 
-        use_internal = bool(cfg.get("use_internal_speaker", False))
         session = await start_live_session(
             device_id=device_id, speaker_id=speaker_id, speaker_name=speaker_name,
-            location_id=location, room=room,
-            media_player_id=None if use_internal else cfg.get("output_speaker"),
-            use_internal_speaker=use_internal, backend="hub", origin=trigger, req_id=req_id,
-            command=bool(msg.get("command")), requested_at=t0)
+            location_id=location, room=room, origin=trigger, req_id=req_id,
+            command=bool(msg.get("command")), requested_at=t0, via=via,
+            richiesta=passaggio.richiesta if passaggio else None,
+            replay=passaggio.replay if passaggio else None,
+            call_id=pronta.hub_call_id if pronta else None)
         if _live_sessions.get(device_id) is session:
-            logger.info(f"🎙️ live_start {device_id} ({trigger}, req={req_id}) -> live_session_start "
+            pronta = None  # la prende l'offer del peer
+            logger.info(f"🎙️ live_start {device_id} ({trigger}{via_log}, req={req_id}) -> live_session_start "
                         f"call_id={session.hub_call_id} speaker={speaker_name} "
                         f"identified={session.identified} in {int((time.monotonic() - t0) * 1000)}ms")
     except Exception as e:
@@ -2178,14 +2007,26 @@ async def handle_live_start(device_id: str, msg: dict) -> None:
     finally:
         if _live_requests.get(device_id) is req:
             _live_requests.pop(device_id, None)
+        if g is not None and g.davanti:
+            g.annulla("live_start chiuso")
+        if pronta is not None:
+            _spawn_live_bg(_hub_messaggio({"type": "prewarm_cancel", "call_id": pronta.hub_call_id}, preparo))
 
 
-async def handle_live_cancel(device_id: str, req_id: Optional[str]) -> None:
+async def handle_live_cancel(device_id: str, req_id: Optional[str]) -> bool:
     """live_cancel dal peer (timeout di 2,5 s, tap, doppio tap, pressione lunga): scarta la
-    richiesta in volo o toglie in silenzio la sessione nata da quel req_id."""
+    richiesta in volo o toglie in silenzio la sessione nata da quel req_id. True se c'era un
+    giro a turni su quella richiesta (l'ascolto va chiuso)."""
     req_id = str(req_id or "").strip()
     if not req_id:
-        return
+        return False
+    import giro
+    nel_giro = giro.annulla(device_id, "live_cancel", req_id)
+    await _scarta_live(device_id, req_id, nel_giro)
+    return nel_giro
+
+
+async def _scarta_live(device_id: str, req_id: str, nel_giro: bool) -> None:
     req = _live_requests.get(device_id)
     if req is not None and req.req_id == req_id:
         req.cancelled = True
@@ -2193,8 +2034,10 @@ async def handle_live_cancel(device_id: str, req_id: Optional[str]) -> None:
         logger.info(f"🎙️ live_cancel {device_id} (req={req_id}): richiesta scartata")
         return
     session = _live_sessions.get(device_id)
-    if session is not None and session.backend == "hub" and session.req_id == req_id:
+    if session is not None and session.req_id == req_id:
         _drop_hub_session_silently(device_id, session, "live_cancel")
+        return
+    if nel_giro:
         return
     _early_cancels[device_id] = (req_id[:64], time.monotonic())
     logger.info(f"🎙️ live_cancel {device_id} (req={req_id}) senza richiesta ne' sessione: ignorato")
@@ -2204,7 +2047,7 @@ async def handle_live_session_active(device_id: str, call_id: Optional[str]) -> 
     """L'hub ha accettato (accept tardivo: contesto e Gemini pronti). Per le origini wake e
     tap la stanza si muta da qui; chiude anche il circuit breaker."""
     session = _live_sessions.get(device_id)
-    if not session or session.backend != "hub":
+    if not session:
         logger.info(f"🎙️ live_session_active da {device_id} senza sessione hub: ignorato")
         return
     if call_id and call_id != session.hub_call_id:
@@ -2214,12 +2057,11 @@ async def handle_live_session_active(device_id: str, call_id: Optional[str]) -> 
     if session.active:
         return
     session.active = True
-    session.last_activity = time.time()
     live_wake.breaker.record_success()
     took = (f", {time.monotonic() - session.requested_at:.2f}s dal live_start"
             if session.requested_at else "")
     logger.info(f"🎙️ live_session_active {device_id} call_id={session.hub_call_id} "
-                f"origin={session.origin}{took}")
+                f"origin={session.origin}{f' via={session.via}' if session.via else ''}{took}")
     if session.origin in _LIVE_REQUEST_TRIGGERS and not session.muted:
         _start_room_mute(session)
 
@@ -2278,7 +2120,7 @@ async def handle_wake_preroll(device_id: str, msg: dict) -> None:
 def active_hub_session_for(device_id: Optional[str] = None, location_id: Optional[str] = None,
                            room: Optional[str] = None,
                            media_player_id: Optional[str] = None) -> Optional["LiveSession"]:
-    sessions = [s for s in list(_live_sessions.values()) if s.backend == "hub" and s.active]
+    sessions = [s for s in list(_live_sessions.values()) if s.active]
     if not sessions:
         return None
     norm = lambda d: (d or "").upper().strip()  # noqa: E731
@@ -2370,7 +2212,7 @@ async def handle_hub_device_disconnect(device_id: str, call_id: Optional[str]) -
     la si chiude qui, cosi' la stanza non resta muta fino al tetto di sicurezza."""
     await asyncio.sleep(config.VOICE_LIVE_HUB_DISCONNECT_GRACE_S)
     session = _live_sessions.get(device_id)
-    if not session or session.backend != "hub" or session.hub_call_id != call_id:
+    if not session or session.hub_call_id != call_id:
         return
     if device_id.upper().strip() in await get_connected_devices():
         return
@@ -2379,168 +2221,21 @@ async def handle_hub_device_disconnect(device_id: str, call_id: Optional[str]) -
     await end_live_session(device_id, reason="device_disconnect")
 
 
-async def handle_live_session_turn(device_id: str, audio_bytes: bytes):
-    """
-    Process one turn of a live session.
-    Simplified pipeline: audio normalize → STT → deactivation check → AI Agent → TTS → trigger_listen.
-    No speaker ID, no Qwen routing.
-    """
-    session = _live_sessions.get(device_id)
-    if not session:
-        # Finita fra la consegna dell'audio e adesso: il device aspetta comunque
-        from ws_audio_handler import notify_tts_done
-        await notify_tts_done(device_id)
-        return
-
-    session.last_activity = time.time()
-    session.turn_count += 1
-
-    logger.info(f"🎙️ Live session turn #{session.turn_count} from {device_id}")
-
-    # 1. Audio normalization (same as normal pipeline)
-    import numpy as _np_live
-    _raw = _np_live.frombuffer(audio_bytes, dtype=_np_live.int16).astype(_np_live.float32)
-    _peak = _np_live.max(_np_live.abs(_raw))
-    if _peak > 0:
-        _target_peak = 28000.0
-        _gain = min(_target_peak / _peak, 20.0)
-        _raw = (_raw * _gain).clip(-32768, 32767)
-    clean_audio = _raw.astype(_np_live.int16).tobytes()
-
-    # 2. STT only (no speaker ID, no Qwen normalize)
-    stt = await transcribe_audio(clean_audio)
-
-    if not stt.ok:
-        if stt.status == STT_UNAVAILABLE:
-            # Dirlo e riaprire: audiofront torna su in ~10 s e la sessione resta
-            # viva. Ma non all'infinito: dopo qualche guasto di fila la si chiude.
-            session.stt_failures += 1
-            logger.error(f"🎙️ Live session: STT non disponibile ({stt.detail}), "
-                         f"guasto {session.stt_failures}/{_LIVE_MAX_STT_FAILURES}")
-            if session.stt_failures >= _LIVE_MAX_STT_FAILURES:
-                await end_live_session(device_id, reason="stt_unavailable")
-            else:
-                await _live_session_say_and_listen(session, device_id, _VOICE_MSG_STT_UNAVAILABLE)
-            return
-        logger.info(f"🎙️ Live session: nessun parlato ({stt.status}), re-triggering listen")
-        # Re-trigger listen (user may have been silent or audio was noise)
-        await trigger_device_listen(device_id, silent=True)
-        return
-    session.stt_failures = 0
-    text = stt.text
-
-    logger.info(f"🎙️ Live session turn #{session.turn_count}: '{text[:120]}'")
-
-    # 3. Check deactivation
-    if _is_live_session_deactivation(text):
-        await end_live_session(device_id, reason="voice_command")
-        return
-
-    # 4. Save chat message (with locked speaker identity)
-    _device_cfg = get_device_speaker_config(device_id)
-    _device_type = _device_cfg.get("device_type", "AtomS3R") if _device_cfg else "AtomS3R"
-    save_chat_message("user", text, _device_type, session.user_id, session.speaker_name)
-
-    # 5. Forward to AI Agent (no routing, direct)
-    context = {
-        "source": _device_type,
-        "room": session.room,
-        "device_id": device_id,
-        "location": session.location_id,
-        "speaker_id": session.user_id,
-        "speaker_name": session.speaker_name,
-        "speaker_identified": session.user_id is not None,
-        "device_config": _device_cfg,
-    }
-
-    # Build streaming TTS callback
-    if session.use_internal_speaker:
-        from internal_tts import speak_to_device
-        async def _live_tts_chunk(chunk: str, is_first: bool):
-            logger.info(f"🎙️ Live TTS chunk internal ({len(chunk)} chars): {chunk[:80]}...")
-            try:
-                success, duration = await speak_to_device(chunk, device_id)
-            except Exception as e:
-                logger.error(f"Live TTS chunk error: {e}")
-    else:
-        async def _live_tts_chunk(chunk: str, is_first: bool):
-            logger.info(f"🎙️ Live TTS chunk ({len(chunk)} chars): {chunk[:80]}...")
-            try:
-                await speak(chunk, session.media_player_id, session.location_id)
-            except Exception as e:
-                logger.error(f"Live TTS chunk error: {e}")
-
-    # Use live session TTS instructions (ultra-concise)
-    # We call forward_to_ai_agent with the live session context
-    response, response_id = await forward_to_ai_agent(
-        text, context, hint="live_session",
-        stream_tts_callback=_live_tts_chunk,
-        session_user=session.ai_agent_session_user,
-    )
-
-    # 6. Save assistant response
-    save_chat_message("assistant", response, "JARVIS", None, "Jarvis")
-
-    # 7. Post-TTS: always trigger_listen (multi-turn always on in live session)
-    if response:
-        if session.use_internal_speaker:
-            # Internal speaker: small delay for audio flush, then re-trigger listen
-            await asyncio.sleep(0.15)
-            await trigger_device_listen(device_id, silent=True)
-            logger.info(f"🎙️ Live session: internal TTS done ({len(response)} chars), "
-                        f"triggered listen on {device_id}")
-        else:
-            await set_speaking_state(session.room, True, device_id)
-            schedule_post_tts(
-                media_player_id=session.media_player_id,
-                location_id=session.location_id,
-                room=session.room,
-                device_id=device_id,
-                is_multi_turn=True,  # Always re-trigger listen in live session
-                text_length=len(response),
-            )
-            logger.info(f"🎙️ Live session: TTS scheduled ({len(response)} chars), "
-                        f"will trigger_listen after completion")
-    else:
-        # Empty response — still re-trigger listen
-        await trigger_device_listen(device_id, silent=True)
-
-
 async def live_session_monitor():
-    """Background task: check live session and pending session timeouts every 10s."""
+    """Ogni 10 s: silenzio e durata li gestisce l'hub, qui solo le sessioni wake/tap mai
+    accettate e il tetto di sicurezza."""
     while True:
         await asyncio.sleep(10)
         now = time.time()
-
-        # Active live sessions
         for device_id, session in list(_live_sessions.items()):
-            # Sessioni hub: i turni non passano di qui (last_activity resta ferma),
-            # silenzio e durata li gestisce l'hub. Qui solo il tetto di sicurezza.
-            if session.backend == "hub":
-                if (session.origin in _LIVE_REQUEST_TRIGGERS and not session.active
-                        and now - session.started_at > config.LIVE_ACTIVE_TIMEOUT_S):
-                    logger.warning(f"🎙️ Sessione hub {session.hub_call_id} ({session.origin}) di "
-                                   f"{device_id} mai accettata dopo {now - session.started_at:.0f}s")
-                    _drop_hub_session_silently(device_id, session, "never_active")
-                    continue
-                if now - session.started_at > session.max_duration_s:
-                    logger.info(f"🎙️ Live session hub timeout (tetto di sicurezza): {device_id}")
-                    await end_live_session(device_id, reason="max_duration")
-                continue
-            if now - session.last_activity > session.max_inactivity_s:
-                logger.info(f"🎙️ Live session timeout (inactivity): {device_id}")
-                await end_live_session(device_id, reason="inactivity_timeout")
+            if (session.origin in _LIVE_REQUEST_TRIGGERS and not session.active
+                    and now - session.started_at > config.LIVE_ACTIVE_TIMEOUT_S):
+                logger.warning(f"🎙️ Sessione hub {session.hub_call_id} ({session.origin}) di "
+                               f"{device_id} mai accettata dopo {now - session.started_at:.0f}s")
+                _drop_hub_session_silently(device_id, session, "never_active")
             elif now - session.started_at > session.max_duration_s:
-                logger.info(f"🎙️ Live session timeout (max duration): {device_id}")
+                logger.info(f"🎙️ Live session hub timeout (tetto di sicurezza): {device_id}")
                 await end_live_session(device_id, reason="max_duration")
-
-        # Pending live sessions (speaker verification timeout)
-        for device_id, pending in list(_pending_live_sessions.items()):
-            if now - pending.created_at > pending.timeout_s:
-                logger.info(f"🎙️ Pending live session timeout: {device_id}")
-                _pending_live_sessions.pop(device_id, None)
-                from ws_audio_handler import notify_tts_done
-                await notify_tts_done(device_id)
 
 
 def get_live_session(device_id: str) -> Optional[LiveSession]:
@@ -3308,6 +3003,9 @@ class VoiceCommandRequest(_BaseModel):
     # The needs_confirmation the yes was given for: the orchestrator executes only that (A2).
     confirm_target: Optional[dict] = None
     timeout_s: float = 20.0
+    # Con call_id: il numero della voce che ha fatto la richiesta (live_voices.py). Chi e' lo decide
+    # l'orchestrator; -1 = non attribuibile. None = chi ha aperto la sessione.
+    voce: Optional[int] = None
 
 
 def _agent_hint_for_route(intent: Optional[str], conf: float, text: str,
@@ -3356,14 +3054,13 @@ async def tool_voice_command(req: VoiceCommandRequest, _: None = Depends(verify_
         if live is None:
             return {"handled": False, "not_handled": f"sessione live sconosciuta: {req.call_id}",
                     "agent_hint": None}
-        speaker_ctx = _live_session_speaker_ctx(live)
+        speaker_ctx = await _live_voice_speaker_ctx(live, req.voce)
         if req.speaker and speaker_ctx.get("speaker_identified") \
                 and req.speaker.strip().lower() != str(speaker_ctx.get("speaker_name", "")).lower():
             logger.warning(f"voice_command {req.call_id}: speaker {req.speaker!r} dall'hub, "
                            f"nella sessione {speaker_ctx.get('speaker_name')!r}: vale la sessione")
         location = live.location_id or get_default_location_id()
         room, mic_id = live.room or "Unknown", live.device_id
-        live.last_activity = time.time()
     else:
         speaker_ctx = build_speaker_context(None, "voice_live", explicit_speaker=req.speaker)
         if not speaker_ctx.get("speaker_identified"):
@@ -3426,6 +3123,88 @@ async def tool_voice_command(req: VoiceCommandRequest, _: None = Depends(verify_
     return result
 
 
+class CasaStatoRequest(_BaseModel):
+    cosa: str = "tutto"      # casa_stato.COSE
+    stanza: str = ""
+    nome: str = ""
+    speaker: Optional[str] = None
+    call_id: Optional[str] = None  # as in VoiceCommandRequest: the LiveSession is the authority
+    voce: Optional[int] = None     # as in VoiceCommandRequest
+
+
+CASA_STATO_TIMEOUT_S = 5.0
+
+
+@app.post("/api/tools/casa_stato")
+async def tool_casa_stato(req: CasaStatoRequest, _: None = Depends(verify_ai_agent_token)):
+    """What the home is like now, for the voice-live-hub (Gemini Live's leggi_casa): read only.
+
+    Same home and same speaker as voice_command. An unknown voice never reads security or
+    presence, and nobody reads where people are: the rules are in casa_stato.py.
+    """
+    import casa_stato
+    t0 = time.time()
+    if req.call_id:
+        live = find_hub_session_by_call_id(req.call_id)
+        if live is None:
+            return {"errore": "sessione live sconosciuta", "motivo": "sessione"}
+        speaker_ctx = await _live_voice_speaker_ctx(live, req.voce)
+        location = live.location_id or get_default_location_id()
+    else:
+        speaker_ctx = build_speaker_context(None, "voice_live", explicit_speaker=req.speaker)
+        if not speaker_ctx.get("speaker_identified"):
+            return {"errore": "utente sconosciuto", "motivo": "utente"}
+        user_loc = get_user_location(speaker_ctx["speaker_id"])
+        location = user_loc.location_id if user_loc else get_default_location_id()
+    case = get_all_locations()
+    altra = casa_stato.altra_casa(f"{req.stanza} {req.nome}", location, case)
+    try:
+        stati = {} if altra else await asyncio.wait_for(multi_ha.get_states_bulk(location), CASA_STATO_TIMEOUT_S)
+    except asyncio.TimeoutError:
+        stati = {}
+    if altra:
+        out = {"errore": f"qui si legge solo questa casa, non {altra.name}", "motivo": "altra_casa"}
+    elif stati:
+        out = casa_stato.leggi(stati, casa_stato.leggi_mappa(location), cosa=req.cosa, stanza=req.stanza,
+                               nome=req.nome, riconosciuto=bool(speaker_ctx.get("speaker_identified")))
+    else:
+        out = {"errore": "Home Assistant non risponde", "motivo": "offline"}
+    nome_casa = next((loc.name for loc in case if loc.id == location), location)
+    logger.info(f"casa_stato {speaker_ctx.get('speaker_name')} [{location}] {req.cosa[:20]!r}"
+                f" stanza={req.stanza[:40]!r} nome={req.nome[:40]!r} -> righe={len(out.get('righe', []))}"
+                f" {out.get('motivo') or 'ok'} {int((time.time() - t0) * 1000)}ms")
+    return {"casa": nome_casa, "location_id": location, **out}
+
+
+async def _live_voice(session: "LiveSession", voce: int):
+    """live_voices.Chi for a voice of this session."""
+    import live_voices
+    device = get_device_speaker_config(session.device_id) or {}
+    owner = device.get("forced_user_id")
+    opened_by = session.user_id if _speaker_known(session.user_id, session.speaker_name) else None
+
+    def name_of(uid):
+        user = get_user_by_id(uid)
+        return user.name if user else None
+    return live_voices.decidi(await live_voices.scheda(session.hub_call_id, voce),
+                              aperta_da=int(opened_by) if opened_by is not None else None,
+                              proprietario=int(owner) if owner else None, nome_di=name_of)
+
+
+async def _live_voice_speaker_ctx(session: "LiveSession", voce: Optional[int]) -> dict:
+    """Speaker context of a request made during a hub session: whoever's voice asked for it.
+    Without a voice number (service off, older hub): whoever opened the session."""
+    if voce is None or not config.VOCI_URL:
+        return _live_session_speaker_ctx(session)
+    chi = await _live_voice(session, voce)
+    user = get_user_by_id(chi.user_id) if chi.user_id is not None else None
+    if user:
+        return {"speaker_id": user.id, "speaker_name": user.name, "is_admin": user.is_admin,
+                "speaker_identified": True, "identification_method": "live_voice"}
+    return {"speaker_id": None, "speaker_name": "Sconosciuto", "is_admin": False,
+            "speaker_identified": False, "identification_method": "none"}
+
+
 def _live_session_speaker_ctx(session: "LiveSession") -> dict:
     """Speaker context of a hub session: the identified user, or anonymous like a voice
     turn whose speaker was not recognised (same security levels)."""
@@ -3463,6 +3242,7 @@ async def verify_live_identify_token(authorization: Optional[str] = Header(None)
 class LiveIdentifyRequest(_BaseModel):
     audio_b64: str  # pcm_s16le mono 16 kHz, the speaker's last phrase
     claimed_name: Optional[str] = None  # a hint, never a proof
+    voce: Optional[int] = None  # the voice of that phrase (live_voices.py): already known = no scoring
 
 
 @app.post("/api/live/{call_id}/identify")
@@ -3496,9 +3276,16 @@ async def live_identify(call_id: str, req: LiveIdentifyRequest,
         # An unknown claimed name cannot be confirmed by any voice
         claimed_uid = claimed_user.id if claimed_user else -1
 
-    verdict = await live_wake.score_clip(pcm, cap_s=5.0)
-    uid = live_wake.decide(verdict, config.LIVE_IDENTIFY_THRESHOLD, config.LIVE_IDENTIFY_MARGIN,
-                           claimed_uid=claimed_uid)
+    import live_voices
+    known = await live_voices.scheda(call_id, req.voce) if req.voce is not None else None
+    if known and known.get("uid"):  # a voice voci-live already recognised (0 is Jarvis's own)
+        verdict = live_wake.VoiceVerdict(status="ok", scores={int(k): float(v) for k, v in known["punteggi"].items()
+                                                              if int(k)}, clip_s=known.get("secondi") or 0.0)
+        uid = int(known["uid"]) if claimed_uid in (None, int(known["uid"])) else None
+    else:
+        verdict = await live_wake.score_clip(pcm, cap_s=5.0)
+        uid = live_wake.decide(verdict, config.LIVE_IDENTIFY_THRESHOLD, config.LIVE_IDENTIFY_MARGIN,
+                               claimed_uid=claimed_uid)
     user = get_user_by_id(uid) if uid is not None else None
     logger.info(f"🎯 live identify {call_id} ({session.device_id}) tentativo {session.identify_attempts}"
                 f"/{max_attempts}, nome dichiarato {claimed or '-'}: {verdict.summary()} -> "
@@ -3518,51 +3305,25 @@ async def live_identify(call_id: str, req: LiveIdentifyRequest,
     session.user_id = user.id
     session.speaker_name = user.name
     session.identified = True
-    session.ai_agent_session_user = user.name.lower()
-    session.last_activity = time.time()
     set_user_location(user.id, session.location_id, "voice")
     profile, name = _hub_identity(user.id, user.name)
     return {"identified": True, "user_id": user.id, "name": name, "profile": profile,
             "confidence": round(verdict.best, 4), "attempts_left": attempts_left}
 
 
-@app.post("/voice_command")
-async def voice_command(request: Request):
-    """Riceve audio raw dai voice devices, processa e risponde."""
-    data = await request.json()
-    audio_bytes = None
-    text = None
-
-    if "audio" in data:
-        audio_bytes = bytes.fromhex(data["audio"])
-        clean_audio = await denoise_audio(audio_bytes)
-        stt_start = time.time()
-        stt = await transcribe_audio(clean_audio)
-        admin_metrics.record_stt((time.time() - stt_start) * 1000)
-        if not stt.ok:
-            return {"status": _HTTP_STT_STATUS[stt.status], "detail": stt.detail}
-        text = await normalize_stt_text(stt.text)
-    else:
-        text = data.get("text")
-
-    if not text:
-        return {"status": "error", "message": "No text or audio provided"}
-
-    # Costruisci contesto con speaker identification
-    speaker_start = time.time()
-    speaker_ctx = build_speaker_context(audio_bytes, "AtomS3R")
-    if audio_bytes:
-        admin_metrics.record_speaker_id((time.time() - speaker_start) * 1000)
-
-    context = {
-        "source": "AtomS3R",
-        "room": data.get("room", "Unknown"),
-        "mic_id": data.get("mic_id", "unknown"),
-        **speaker_ctx
-    }
-
-    asyncio.create_task(process_jarvis_logic(text, context))
-    return {"status": "processing", "speaker": speaker_ctx.get("speaker_name")}
+@app.get("/api/live/{call_id}/voci/{voce}")
+async def live_voice(call_id: str, voce: int, _: None = Depends(verify_live_identify_token)):
+    """Who a voice of a hub session is, for the hub: the Hermes profile and name its requests run with
+    (`name`, `profile`, `identified`) and the name to tell the model (`etichetta`, "" = not recognised).
+    voce -1: someone who cannot be told apart. Same rules as voice_command (live_voices.py)."""
+    session = find_hub_session_by_call_id(call_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="unknown call_id")
+    chi = await _live_voice(session, voce)
+    user = get_user_by_id(chi.user_id) if chi.user_id is not None else None
+    profile, name = _hub_identity(user.id, user.name) if user else _hub_identity(None, "")
+    return {"identified": user is not None, "user_id": user.id if user else None, "name": name,
+            "profile": profile, "etichetta": chi.etichetta, "jarvis": chi.jarvis}
 
 
 @app.post("/camera_event")
@@ -4141,10 +3902,6 @@ _VOICE_MSG_ERROR = "Scusa, qualcosa è andato storto. Riprova."
 # chiude muto.
 _PUSH_TO_TALK_SOURCES = frozenset({"AndroidPhone", "AndroidWear"})
 
-# Sessione live con la STT giu': dopo tanti guasti di fila la sessione si chiude,
-# invece di ripetere l'avviso a ogni turno.
-_LIVE_MAX_STT_FAILURES = 3
-
 # Endpoint HTTP: "no_speech_detected" resta il valore storico.
 _HTTP_STT_STATUS = {
     STT_NO_SPEECH: "no_speech_detected",
@@ -4180,26 +3937,6 @@ async def _close_failed_voice_turn(stt: SttResult, ctx: dict) -> None:
         await notify_tts_done(device_id)
 
 
-async def _live_session_say_and_listen(session: "LiveSession", device_id: str, msg: str) -> None:
-    """Dice msg e riapre il microfono, come la fine di un turno live normale."""
-    if session.use_internal_speaker:
-        from internal_tts import speak_to_device
-        await speak_to_device(msg, device_id)
-        await asyncio.sleep(0.15)
-        await trigger_device_listen(device_id, silent=True)
-        return
-    try:
-        await speak(msg, session.media_player_id, session.location_id)
-    except Exception as e:
-        logger.error(f"🎙️ Live session: avviso non pronunciato ({e}), riapro comunque")
-        await trigger_device_listen(device_id, silent=True)
-        return
-    await set_speaking_state(session.room, True, device_id)
-    schedule_post_tts(media_player_id=session.media_player_id, location_id=session.location_id,
-                      room=session.room, device_id=device_id, is_multi_turn=True,
-                      text_length=len(msg))
-
-
 def _voice_reply_pending(device_id: str) -> bool:
     """Una risposta e' gia' in riproduzione su uno speaker esterno: il post-TTS
     chiudera' il turno da se' a fine audio."""
@@ -4224,12 +3961,23 @@ async def _process_ws_audio(device_id: str, audio_bytes: bytes):
     _process_ws_audio_turn; qui c'e' solo la garanzia che il turno si chiuda,
     qualunque ramo si prenda e anche se solleva un'eccezione.
     """
+    import giro
+    from ws_audio_handler import sessione_audio
+    g = giro.su_frase(device_id, sessione_audio(device_id))
+    if g is not None:
+        giro.lancia(g, _elabora_turno(device_id, audio_bytes, g))
+        return
+    await _elabora_turno(device_id, audio_bytes)
+
+
+async def _elabora_turno(device_id: str, audio_bytes: bytes, giro_in_corso=None) -> None:
     import voice_corpus
     corpus = voice_corpus.start_turn(device_id, audio_bytes)
     try:
-        await _process_ws_audio_turn(device_id, audio_bytes)
+        await _process_ws_audio_turn(device_id, audio_bytes, giro_in_corso)
     finally:
-        await _ensure_voice_turn_closed(device_id)
+        if giro_in_corso is None or not giro_in_corso.annullato:
+            await _ensure_voice_turn_closed(device_id)
         # Dopo la chiusura del turno: la risposta e' gia' partita
         await voice_corpus.finish_turn(corpus)
 
@@ -4263,7 +4011,7 @@ def _voice_device_location(device_config: dict) -> str:
     return fixed
 
 
-async def _process_ws_audio_turn(device_id: str, audio_bytes: bytes):
+async def _process_ws_audio_turn(device_id: str, audio_bytes: bytes, giro_in_corso=None):
     """
     Un turno vocale arrivato dal WebSocket.
     Stessa pipeline di /voice_stream: device config → denoise → STT →
@@ -4273,19 +4021,9 @@ async def _process_ws_audio_turn(device_id: str, audio_bytes: bytes):
     """
     logger.info(f"WS speech received from {device_id}: {len(audio_bytes)} bytes")
 
-    # ── PENDING LIVE SESSION (speaker verification) ──────────────────────
     import voice_corpus
-    if device_id in _pending_live_sessions:
-        voice_corpus.note(path="pending_live_session")
-        logger.info(f"🎙️ Pending live session for {device_id} — handling verification response")
-        await _handle_pending_live_session(device_id, audio_bytes)
-        return
-
-    # ── LIVE SESSION BYPASS ──────────────────────────────────────────────
-    # If device is in a live session, skip speaker ID, routing, normalize.
-    # Only do: audio normalize → STT → deactivation check → AI Agent
-    if device_id in _live_sessions and _live_sessions[device_id].backend == "hub":
-        # In una sessione hub l'audio va diretto all'hub: se un turno arriva qui il
+    if has_hub_live_session(device_id):
+        # In una sessione live l'audio va diretto all'hub: se un turno arriva qui il
         # device non e' piu' nella sessione (desync: fine persa, app o firmware che non
         # gestiscono il backend hub). Si chiude la sessione in silenzio, senza chiudere
         # il turno, e il turno prosegue sulla pipeline normale ("apri la porta del box").
@@ -4293,17 +4031,15 @@ async def _process_ws_audio_turn(device_id: str, audio_bytes: bytes):
                        f"il device ne e' uscito, chiudo la sessione e proseguo")
         await end_hub_session_for_turn(device_id)
 
-    if device_id in _live_sessions:
-        voice_corpus.note(path="live_session")
-        logger.info(f"🎙️ Live session active for {device_id} — using simplified pipeline")
-        await handle_live_session_turn(device_id, audio_bytes)
-        return
-
     # ── AI_AGENT FOLLOW-UP BYPASS ─────────────────────────────────────
     # Se AI Agent ha chiesto chiarimenti, il prossimo input bypassa routing
     # e va diretto a AI Agent. Speaker ID: se anonimo al turno 1, rifa
     # speaker ID; se già riconosciuto, usa identità bloccata.
     # SOLO se il mic è stato riattivato da trigger_device_listen (non bottone fisico).
+    if giro_in_corso is not None:
+        # Il giro parte solo da una wake o da un tap nuovi (turno_riservato): Hermes non aspetta piu'
+        _ai_agent_followup.pop(device_id, None)
+        _ai_agent_followup_triggered.discard(device_id)
     if device_id in _ai_agent_followup:
         followup = _ai_agent_followup[device_id]
         if device_id not in _ai_agent_followup_triggered:
@@ -4476,6 +4212,8 @@ async def _process_ws_audio_turn(device_id: str, audio_bytes: bytes):
                 # Enrollment attivo → audio catturato, skippa routing normale.
                 # Il device va comunque rimesso a riposo: il prossimo campione
                 # lo chiede la dashboard con un nuovo trigger_listen.
+                if giro_in_corso is not None:
+                    giro_in_corso.annulla("enrollment")
                 logger.info(f"🎤 Enrollment mode active — skipping normal voice routing for {device_id}")
                 from ws_audio_handler import notify_tts_done
                 await notify_tts_done(device_id)
@@ -4518,6 +4256,9 @@ async def _process_ws_audio_turn(device_id: str, audio_bytes: bytes):
         if not stt.ok:
             # Cancella speaker task se non serve
             speaker_task and speaker_task.cancel()
+            if giro_in_corso is not None:
+                await giro_in_corso.non_trascritta(stt, contesto_device(device_id))
+                return
             await _close_failed_voice_turn(stt, _voice_min_context(
                 device_id, _ws_device_type, room_value, location, device_config))
             return
@@ -4575,16 +4316,20 @@ async def _process_ws_audio_turn(device_id: str, audio_bytes: bytes):
             **speaker_ctx,
         }
 
-        # Aggiorna user location
-        if speaker_ctx.get("speaker_id"):
+        # Aggiorna user location, solo da un device fisso: per un device personale la casa
+        # e' gia' quella dell'utente (_voice_device_location), riscriverla ne rinfrescherebbe
+        # solo updated_at (revisione 14/12)
+        if speaker_ctx.get("speaker_id") and not _forced_uid:
             set_user_location(speaker_ctx["speaker_id"], location, "voice")
 
-        # ── LIVE SESSION ACTIVATION CHECK (fast-path keyword) ────────────
-        # Quick keyword check BEFORE Qwen to save ~100ms latency.
-        # Qwen also classifies SESSIONE_LIVE as fallback if keywords miss.
+        if giro_in_corso is not None:
+            await giro_in_corso.frase(text, context)
+            return
+
+        # "Avvia una sessione live": riconosciuta dalle parole, prima del routing
         if _is_live_session_activation(text):
             logger.info(f"🎙️ Live session activation (keyword match) from {device_id}: '{text}'")
-            await _activate_live_session(device_id, device_config, speaker_ctx, location, room_value)
+            await _activate_live_session(device_id, context)
             return
 
         if config.SKIP_PRE_ROUTE or _l3_confirm_key(context) in _l3_confirm_pending:
@@ -4606,6 +4351,8 @@ async def _process_ws_audio_turn(device_id: str, audio_bytes: bytes):
                 await _handle_ai_agent_voice(text, context, hint="")
 
     except Exception as e:
+        if giro_in_corso is not None:
+            raise  # lo chiude il giro
         logger.error(f"Error processing WS audio from {device_id}: {e}", exc_info=True)
         # Se una risposta e' gia' partita non se ne aggiunge una seconda; se
         # invece il turno e' ancora aperto l'utente deve sapere che e' fallito.
@@ -5297,6 +5044,146 @@ def _narrow_scope_by_device_type(location_id: str, scope_name: str, user_text: s
     logger.info(f"Entity resolution [tipo]: '{scope_name}' + tipo ambiguo → {names}")
     return {"mode": "clarify", "entity_ids": [e["entity_id"] for e in hit], "entity_names": names,
             "description": f"ambiguous in {scope_name}", "match_type": "ambiguous"}
+
+
+def _leggi_stanza(text: str, location_id: Optional[str], room: Optional[str]):
+    """stanze.leggi con le stanze vere della casa. Senza mappa non tocca niente."""
+    import stanze as st
+    try:
+        import router_model
+        case = {l.id: router_model.carica_bersagli(l.id) for l in get_all_locations(enabled_only=True)}
+        qui = case.pop(location_id, None)
+        if qui is None:
+            return st.Lettura(text)
+        return st.leggi(text, qui.stanze, room, [s for b in case.values() for s in b.stanze],
+                       [s for s in qui.scopes if s != "ovunque"])
+    except Exception as e:
+        logger.warning(f"stanze di {location_id} non leggibili: {e}")
+        return st.Lettura(text)
+
+
+def _entita_nel_luogo(location_id: str, nome: str, visible_only: bool = True) -> list:
+    """Tutto cio' che sta in una stanza (solo quella), o in una zona o piano se `nome` non e' una stanza."""
+    import router_model as rm
+    from database import discover_entities_for_voice
+    trovate = discover_entities_for_voice(location_id, nome, domain=None, visible_only=visible_only)
+    if nome in rm.carica_bersagli(location_id).stanze:
+        return [e for e in trovate if (e.get("room") or "").strip().lower() == nome.lower()]
+    return trovate
+
+
+def _bersaglio_fra_omonime(target: dict, luogo, location_id: str, domain: Optional[str], text: str) -> dict:
+    """Ultima parola sulle stanze che si somigliano (vedi stanze.py), per qualunque router."""
+    target = _stanza_giusta(target, luogo, location_id, domain, text)
+    if not luogo.eccezione or not target.get("entity_ids") or target["mode"] == "clarify":
+        return target
+    import router_model as rm
+    from database import get_entity_by_id
+    coda, via = luogo.eccezione.lower(), set()
+    for n in luogo.tranne:
+        li = [(e["entity_id"], (e["entity_name"], e["entity_id"].split(".")[0]))
+              for e in _entita_nel_luogo(location_id, n, visible_only=False)]
+        scelti = rm.apparecchi_del_tipo(coda, [c for _e, c in li], n)  # "tranne la lampada della camera"
+        via |= {e for e, c in li if scelti is None or c in scelti}
+    # "chiudi le tapparelle e lascia accesa la luce in camera": la tapparella della camera si chiude
+    tipo = rm.tipo_nel_testo(coda)
+    domini = set(tipo.domini) if tipo else {"light"} if re.search(r"\bluc[ei]\b", coda) else None
+    if domini:
+        via = {e for e in via if e.split(".")[0] in domini}
+    # "tranne la strip led": l'apparecchio per nome
+    for e in target["entity_ids"] if not luogo.tranne else ():
+        nome = str((get_entity_by_id(location_id, e) or {}).get("entity_name") or "").lower().strip()
+        if nome and re.search(rf"\b{re.escape(nome)}\b", coda):
+            via.add(e)
+    if not via & set(target["entity_ids"]):
+        return target
+    ids = [e for e in target["entity_ids"] if e not in via]
+    logger.info(f"Entity resolution [stanze]: tranne {luogo.tranne}, da {len(target['entity_ids'])} a {len(ids)}")
+    if not ids:
+        return {"mode": "clarify", "entity_ids": [], "description": target.get("description"),
+                "match_type": "ambiguous", "clarify_message": "Non ho capito cosa lasciare fuori. Puoi ripetere?"}
+    return {**target, "entity_ids": ids, "sostituito": True,
+            "description": re.sub(r"^\d+", str(len(ids)), str(target.get("description") or ""))}
+
+
+def _stanza_giusta(target: dict, luogo, location_id: str, domain: Optional[str], text: str) -> dict:
+    """Stanza sicura: il bersaglio deve starci dentro. Famiglia nominata senza dire quale: si tiene
+    solo se il comando ha senso in una stanza sola, altrimenti si chiede. Un dispositivo chiamato
+    per nome ("il boiler del bagno") resta quello che e', e un apparecchio che nella stanza non
+    c'e' non si sostituisce con un altro."""
+    if not (luogo.stanza or luogo.tutte or luogo.dubbie):
+        return target
+    import router_model as rm
+    import stanze as st
+    ids = list(target.get("entity_ids") or [])
+    tipo = rm.tipo_nel_testo(text)
+    if tipo:
+        domini = set(tipo.domini)
+    elif re.search(r"\bluc[ei]\b", text.lower()):
+        domini = {"light"}
+    elif domain:
+        domini = {domain}
+    elif ids:
+        domini = {e.split(".")[0] for e in ids}  # "spegni tutto": di tutto
+        if luogo.tutte and "light" in domini and not re.search(r"\btutto\b", text.lower()):
+            domini = {"light"}  # "spegni tutti i bagni": sono tutti i bagni, non tutto quello che c'e'
+    else:
+        return target
+    if luogo.con and not tipo and domain not in (None, "light", "cover", "climate", "fan"):
+        return target  # "la musica in cucina e in salotto": quale apparecchio lo sa il router, non la stanza
+
+    def dentro(nome) -> list:
+        tutte = _entita_nel_luogo(location_id, nome)
+        coppie = [(e["entity_name"], e["entity_id"].split(".")[0]) for e in tutte]
+        scelti = rm.apparecchi_del_tipo(text, coppie, nome)
+        if scelti is not None:
+            return [e for e, c in zip(tutte, coppie) if c in scelti]
+        return [e for e, c in zip(tutte, coppie) if c[1] in domini]
+
+    nomi = [luogo.stanza] if luogo.stanza else (luogo.tutte or luogo.dubbie)
+    per_stanza = {n: v for n in nomi for v in [dentro(n)] if v}
+    if not per_stanza:
+        # "la presa del balcone": non c'e' in nessun balcone, e l'interruttore della telecamera non e' una presa
+        if tipo and ids and target.get("mode") == "single" and rm.apparecchi_del_tipo(
+                text, [(str(target.get("description") or ""), ids[0].split(".")[0])]) == []:
+            return {"mode": "clarify", "entity_ids": [], "description": luogo.capo, "match_type": "type_not_in_scope",
+                    "clarify_message": f"In {luogo.stanza or luogo.capo} non trovo {tipo.nome}."}
+        return target
+    # Le parole che non dicono ne' la stanza ne' il tipo: "lo specchio", "il boiler", "la doccia"
+    # (non quelle di un altro discorso: "accendi la luce in bagno che faccio la doccia")
+    comuni = {w for s in rm.carica_bersagli(location_id).stanze for w in s.lower().split()} | {luogo.capo}
+    frase = re.split(r"\b(?:che|perch[eé]|mentre|quando|cos[iì]|se)\b", text.lower())[0]
+    proprie = {w for w in re.findall(r"[^\W\d_]{4,}", frase)
+               if w not in comuni and not rm.e_parola_di_tipo(w)}
+
+    def nominato(nome) -> bool:
+        return bool(proprie & set(re.findall(r"[^\W\d_]{4,}", str(nome or "").lower())))
+
+    fuori = not set(ids) & {e["entity_id"] for v in per_stanza.values() for e in v}
+    if ids and fuori and nominato(target.get("description")):
+        return target
+    chiamati = {n: [e for e in v if nominato(e["entity_name"])] for n, v in per_stanza.items()}
+    if any(chiamati.values()):
+        per_stanza = {n: v for n, v in chiamati.items() if v}
+    if luogo.stanza or luogo.tutte or len(per_stanza) == 1:
+        altre = {n: dentro(n) for n in luogo.con}
+        per_stanza.update({n: v for n, v in altre.items() if v})
+        scelte = list({e["entity_id"]: e for v in per_stanza.values() for e in v}.values())
+        if fuori and any(not v and set(n.lower().split()) & set(str(target.get("description") or "").lower().split())
+                         for n, v in altre.items()):
+            # "le luci della piscina e del bagno della piscina": "Luci Piscina" sta in giardino
+            scelte += [{"entity_id": e, "entity_name": target.get("description")} for e in ids]
+        if ids and set(ids) <= {e["entity_id"] for e in scelte} and not luogo.tutte and not luogo.con:
+            return target
+        logger.info(f"Entity resolution [stanze]: {ids} → {[e['entity_id'] for e in scelte]} in {list(per_stanza)}")
+        return {"mode": "single" if len(scelte) == 1 else "bulk", "entity_ids": [e["entity_id"] for e in scelte],
+                "description": scelte[0]["entity_name"] if len(scelte) == 1
+                else f"{len(scelte)} dispositivi in {', '.join(per_stanza)}", "match_type": "stanza",
+                "sostituito": True}
+    logger.info(f"Entity resolution [stanze]: {luogo.capo!r} senza dire quale, chiedo fra {list(per_stanza)}")
+    return {"mode": "clarify", "entity_ids": [], "entity_names": list(per_stanza), "description": luogo.capo,
+            "match_type": "ambiguous", "clarify_message": st.domanda(luogo.capo, list(per_stanza)),
+            "capo": luogo.capo}
 
 
 def _resolve_home_control_target(
@@ -6330,7 +6217,7 @@ def _map_action_for_domain(base_action: str, entity_domain: str) -> str:
 
 
 def _comando_deterministico(text: str) -> Optional[dict]:
-    """Antifurto e telecomando della TV: vocabolari chiusi, decisi da regole (funzioni_casa).
+    """Antifurto, telecomando della TV e "sei sicuro?": vocabolari chiusi, decisi da regole.
 
     L'antifurto non va lasciato a un modello: "allarme" e' anche il nome delle telecamere
     EZVIZ e della sveglia, e l'azione (inserire o disinserire) non si tira a indovinare.
@@ -6342,6 +6229,8 @@ def _comando_deterministico(text: str) -> Optional[dict]:
                             "entity": "antifurto", "device": "antifurto", "_antifurto": True},
                 "_via": "regola"}
     import router_model as _rm_det
+    if _rm_det.e_verifica(text):
+        return {"intent": "VERIFY_WITH_AI_AGENT", "confidence": 0.99, "payload": {}, "_via": "regola"}
     dominio = funzioni_casa.dominio_nominato(text)
     # robot e deumidificatore: serve un comando ("il roomba ha finito di pulire" non lo avvia);
     # le lame con i gradi espliciti bastano, purche' non sia una domanda
@@ -6458,12 +6347,107 @@ def _risolvi_coreferenza(text: str, speaker_id: Optional[int], location: str) ->
         return None
     payload = {"domain": ultima["dominio"], "action": azione,
                "entity": ultima["entity"], ultima["tipo"]: ultima["entity"]}
+    if ultima.get("descrizione") and ultima.get("location_id") == location:
+        # Il bersaglio non era quello del router (stanza corretta dopo): ricostruirlo dal nome sbaglierebbe
+        payload.update(_ids=ultima["entity_ids"], _descrizione=ultima["descrizione"])
     logger.info(
         f"Coreferenza risolta senza modello: {text!r} → {azione} su "
         f"{ultima['entity']!r} ({ultima['tipo']}, azione precedente {ultima['azione']})"
     )
     return {"intent": "HOME_CONTROL", "confidence": 0.95, "payload": payload,
             "interim_response": "", "_via": "coreferenza"}
+
+
+async def _scenario_sicurezza(scr: str, label: str, loc: str, text: str, context: dict) -> bool:
+    """Controllo di sicurezza di uno scenario deterministico, prima di eseguirlo.
+
+    True se il turno e' gia' chiuso qui (conferma chiesta, approvazione mandata, rifiuto),
+    False se lo scenario puo' partire. Stessi rami del comando diretto (HOME_CONTROL): un
+    canale con tetto L2 manda l'approvazione sul bot, un device voce chiede "confermi?",
+    voice_live riceve needs_confirmation; il si' vale solo per QUESTO script."""
+    source = context.get("source", "unknown")
+    speaker_id, speaker_name = context.get("speaker_id"), context.get("speaker_name", "Sconosciuto")
+    channel = "voice" if source in config.VOICE_SOURCES else source.lower()
+    allowed, reason, level, channel_max, _dom, l3_ids = _check_target_security(
+        [scr], "script", "turn_on", channel)
+    if not allowed:
+        if level == SecurityLevel.L3_PROTECTED and channel_max < SecurityLevel.L3_PROTECTED:
+            action_id = str(uuid.uuid4())[:8]
+            save_action(action_id, {"domain": "script", "action": "turn_on",
+                                    "data": {"entity_id": [scr]}, "location": loc}, speaker_id)
+            sent = await send_telegram_approval(f"Richiesta: scenario {label} ({loc}, {scr})", action_id)
+            log_event("APPROVAL", f"L3 scenario {action_id} proposto: {reason}", speaker_id, speaker_name)
+            msg = (f"Lo scenario {label} va approvato: ti ho mandato la richiesta sul bot."
+                   if sent else f"Lo scenario {label} va approvato, ma non riesco a mandare la richiesta.")
+            neg = "negative" if not sent else "neutral"
+        else:
+            log_event("SECURITY", f"BLOCKED: {reason}", speaker_id, speaker_name)
+            if context.get("_capture") is not None:
+                context["_capture"]["blocked"] = reason
+            msg, neg = f"Azione bloccata per sicurezza: lo scenario {label} non è consentito da {source}.", "negative"
+        save_chat_message("assistant", msg, "JARVIS", None, "Jarvis")
+        await deliver_final_response(msg, context, sound_type=neg)
+        return True
+    if level < SecurityLevel.L3_PROTECTED:
+        return False
+    want = context.get("_confirm_target") or {}
+    if (context.get("_confirmed") and want.get("action") == "turn_on"
+            and set(l3_ids) <= set(want.get("entity_ids") or [])):
+        log_event("APPROVAL", f"scenario {scr} confermato, eseguo", speaker_id, speaker_name)
+        return False
+    cap, ckey = context.get("_capture"), _l3_confirm_key(context)
+    if cap is None and not ckey:
+        if source in config.VOICE_SOURCES:
+            msg = "Per sicurezza questo comando va confermato da un dispositivo vocale configurato."
+            log_event("SECURITY", f"voce {source}: scenario L3 {scr} senza device, rifiutato",
+                      speaker_id, speaker_name)
+            save_chat_message("assistant", msg, "JARVIS", None, "Jarvis")
+            await deliver_final_response(msg, context, sound_type="negative")
+            return True
+        return False  # canale con tetto L3 e niente accessi (vedi CHANNELS_WITHOUT_CONFIRMATION)
+    needs = {"level": int(level), "domain": "script", "action": "turn_on",
+             "entity_ids": [scr], "l3_entity_ids": list(l3_ids),
+             "description": f"lo scenario {label}"}
+    if cap is not None:
+        cap["needs_confirmation"] = needs
+        log_event("APPROVAL", f"voice_command: scenario L3 {scr} in attesa di conferma vocale",
+                  speaker_id, speaker_name)
+        return True
+    _l3_confirm_pending[ckey] = {
+        "needs": needs, "text": context.get("_user_text") or text, "ts": time.time(),
+        "requested_by": speaker_id, "location": context.get("location"), "room": context.get("room"),
+        "who": {k: context.get(k) for k in ("speaker_id", "speaker_name", "speaker_identified",
+                                            "is_admin", "identification_method")},
+    }
+    _ai_agent_followup.pop(ckey, None)
+    log_event("APPROVAL", f"voce {source}: scenario L3 {scr} in attesa di conferma vocale",
+              speaker_id, speaker_name)
+    msg = _frase_conferma_l3("turn_on", needs["description"])
+    save_chat_message("assistant", msg, "JARVIS", None, "Jarvis")
+    await deliver_final_response(msg, {**context, "_expect_reply": True}, sound_type="neutral")
+    return True
+
+
+def _segna_esito(context: dict, esito: str, **altro) -> None:
+    """Giro a turni (giro.py): com'e' finito il comando, per decidere cosa dire. Senza `_capture`
+    non fa niente."""
+    cap = context.get("_capture")
+    if cap is not None:
+        cap["esito"] = esito
+        cap.update(altro)
+
+
+async def _giro_puo_agire(context: dict) -> bool:
+    """Da chiamare un istante prima di agire, dove il ramo non controlla gia' la `_capture`: il giro
+    a turni fa uscire il device dall'attesa del live, e se nel frattempo e' stato annullato non si
+    agisce. Fuori dal giro sempre True."""
+    cap = context.get("_capture")
+    if cap is None or not cap.get("giro"):
+        return True
+    if cap["closed"]:
+        return False
+    cap["executing"] = True
+    return await cap["giro"].via_libera()
 
 
 async def process_jarvis_logic(text: str, context: dict):
@@ -6552,7 +6536,15 @@ async def process_jarvis_logic(text: str, context: dict):
             logger.info(f"Scenario {_scr} assente in '{_scen_loc}' — non eseguo niente")
             _msg = f"Lo scenario {_label} non c'è in {_casa}."
             save_chat_message("assistant", _msg, "JARVIS", None, "Jarvis")
+            _segna_esito(context, "detto")
             await deliver_final_response(_msg, context, sound_type="negative")
+            return
+        # Livelli e conferma come per un comando diretto: Rientro a casa di Wagmi preme
+        # l'apriporta del Carrabile ed e' L3 (decisione di Marco del 14/12/2026). Prima questo
+        # percorso eseguiva senza controllo su ogni canale, voice_live compreso.
+        if await _scenario_sicurezza(_scr, _label, _scen_loc, text, context):
+            return
+        if not await _giro_puo_agire(context):
             return
         _resp = {"buonanotte": "Buonanotte! Avvio lo scenario.",
                  "buongiorno": "Buongiorno! Avvio lo scenario."}.get(_scen, f"Avvio lo scenario {_label}.")
@@ -6567,12 +6559,14 @@ async def process_jarvis_logic(text: str, context: dict):
 
         asyncio.create_task(_run_scenario())
         save_chat_message("assistant", _resp, "JARVIS", None, "Jarvis")
+        _segna_esito(context, "riuscito", annuncio=_resp)
         await deliver_final_response(_resp, context, sound_type="positive")
         return
 
     # 0c. CHECK CRITICAL SERVICES
     if not service_status.is_critical_online():
         logger.error("Router model offline - cannot process request")
+        _segna_esito(context, "non_domotica")
         await deliver_final_response(
             "Mi dispiace, il mio cervello è temporaneamente offline. Riprova tra qualche minuto.",
             context,
@@ -6607,6 +6601,7 @@ async def process_jarvis_logic(text: str, context: dict):
             _quick = f"Sei nella location {_loc}, ma non so in quale stanza."
     if _quick:
         logger.info(f"Quick contextual answer: '{_text_lower}'")
+        _segna_esito(context, "non_domotica")
         save_chat_message("assistant", _quick, "JARVIS", None, "Jarvis")
         await deliver_final_response(_quick, context, sound_type="neutral")
         return
@@ -6685,10 +6680,25 @@ async def process_jarvis_logic(text: str, context: dict):
     # rispondere — mandarla a un modello costa un secondo per riscoprire un
     # dato che ha in memoria, e con lo STT rovinato spesso non lo riscopre.
     router_data = _risolvi_coreferenza(text, speaker_id, location)
+    # "il bagno della cucina", "il bagno dei pannanzi": da qui in poi il testo ha il nome vero
+    if router_data is None:
+        text = _rm_scen.raddrizza_spegni(text)
+    _testo_detto = text
+    _luogo = _leggi_stanza(text, location if router_data is None else None, context.get("room"))
+    if _luogo.testo != text:
+        logger.info(f"Stanza: {text[:80]!r} → {_luogo.testo[:80]!r}")
+        text = _luogo.testo
     if router_data is None:
         router_data = _comando_deterministico(text)
     if router_data is None:
         router_data = await get_routing(text, router_context)
+        _p = router_data.get("payload") or {}
+        if _luogo.tranne and router_data.get("intent") == "HOME_CONTROL" and _p.get("domain") \
+                and not (_p.get("entity") or _p.get("scope") or _p.get("device")) \
+                and re.search(r"\btutt[eiao]\b|\bovunque\b", text, re.I):
+            # Qwen legge la frase intera nella cronologia e mette l'eccezione in un campo suo, senza
+            # bersaglio: l'eccezione la applica _bersaglio_fra_omonime, il bersaglio e' tutto
+            router_data["payload"] = {**{k: v for k, v in _p.items() if k != "parameters"}, "entity": "tutte"}
     admin_metrics.record_routing((time.time() - routing_start) * 1000)
 
     intent = router_data.get("intent")
@@ -6713,11 +6723,15 @@ async def process_jarvis_logic(text: str, context: dict):
     # Recupera soglie confidenza da DB
     conf_high, conf_low = get_confidence_thresholds()
 
+    if _luogo.tranne and not (intent == "HOME_CONTROL" and conf >= conf_high):
+        text = _testo_detto  # l'eccezione e' stata tolta per il router: a chi risponde serve intera
+
     # /api/tools/voice_command handles confident home commands only. Anything else (chat,
     # questions, AI_AGENT, low confidence) goes back to the caller, which asks Hermes: the later
     # branches would forward to the AI Agent, which the caller is already talking to.
     if context.get("_capture") is not None and not (intent == "HOME_CONTROL" and conf >= conf_high):
         context["_capture"]["not_handled"] = f"intent {intent} conf {conf:.2f}"
+        _segna_esito(context, "non_capito" if intent in ("HOME_CONTROL", "RETRY") else "non_domotica")
         # The hint the branches below would give Hermes, so the caller forwards with it
         context["_capture"]["agent_hint"] = _agent_hint_for_route(intent, conf, text, conf_low)
         return
@@ -6776,6 +6790,10 @@ async def process_jarvis_logic(text: str, context: dict):
                 _room_hint = str(ha_params["room"])
             elif context.get("room"):
                 _room_hint = str(context["room"])
+            if (context.get("_capture") or {}).get("giro"):
+                # Che musica mettere lo sceglie Gemini, che puo' chiedere e cercare
+                _segna_esito(context, "non_domotica", not_handled="musica")
+                return
             player, _room_label = _resolve_music_player(_mloc, _room_hint)
             if not player:
                 response = "Non ho un player musicale configurato per questa casa."
@@ -6833,6 +6851,11 @@ async def process_jarvis_logic(text: str, context: dict):
                 k in _hint_l or _hint_l in k
                 for k in _MUSIC_PLAYERS.get(_mloc, {}) if k)
             if not _tvish and _known:
+                if _t_action == "now_playing" and (context.get("_capture") or {}).get("giro"):
+                    _segna_esito(context, "non_domotica", not_handled="domanda")
+                    return
+                if not await _giro_puo_agire(context):
+                    return
                 player, _room_label = _resolve_music_player(_mloc, _room_hint)
                 if not player:
                     response = "Non ho un player musicale configurato per questa casa."
@@ -6892,6 +6915,7 @@ async def process_jarvis_logic(text: str, context: dict):
                         response = "Non ci sono riuscito."
                 # niente smart_cache: azioni, non risposte replayabili
                 save_chat_message("assistant", response, "JARVIS", None, "Jarvis")
+                _segna_esito(context, "detto" if response.startswith(("Non ", "A che")) else "riuscito")
                 await deliver_final_response(
                     response, context,
                     sound_type="negative" if response.startswith(("Non ", "A che")) else "positive")
@@ -6924,6 +6948,9 @@ async def process_jarvis_logic(text: str, context: dict):
         _text_lower = text.lower()
         _is_query = any(p in _text_lower for p in _query_patterns)
         if action not in _valid_ha_actions or _is_query:
+            if (context.get("_capture") or {}).get("giro"):
+                _segna_esito(context, "non_domotica" if _is_query else "non_capito", not_handled="domanda")
+                return
             logger.info(f"HOME_CONTROL redirected to entity_discover: action='{action}' is_query={_is_query}")
             _disc_params = {"domain": domain_raw} if domain_raw else {}
             if entity_raw and entity_raw != "unknown":
@@ -7054,6 +7081,7 @@ async def process_jarvis_logic(text: str, context: dict):
             else:
                 # Nessuna location configurata/disponibile
                 response = "Non ho case Home Assistant configurate. Vai nella dashboard per aggiungere una location."
+                _segna_esito(context, "detto")
                 save_chat_message("assistant", response, "JARVIS", None, "Jarvis")
                 await deliver_final_response(response, context, sound_type="negative")
                 return
@@ -7061,6 +7089,7 @@ async def process_jarvis_logic(text: str, context: dict):
         # Check se Home Assistant per questa location è disponibile
         if not service_status.can_do_home_control(target_location):
             response = service_status.get_offline_message("HOME_CONTROL", target_location)
+            _segna_esito(context, "detto")
             save_chat_message("assistant", response, "JARVIS", None, "Jarvis")
             await deliver_final_response(response, context, sound_type="negative")
             return
@@ -7088,14 +7117,28 @@ async def process_jarvis_logic(text: str, context: dict):
             if target["mode"] == "single" and target.get("entity_ids") \
                     and await _tv_spenta(target_location, target["entity_ids"][0], target.get("room")):
                 response = f"{target['description'][0].upper()}{target['description'][1:]} è spenta: prima accendila."
+                _segna_esito(context, "detto")
                 save_chat_message("assistant", response, "JARVIS", None, "Jarvis")
                 await deliver_final_response(response, context, sound_type="negative")
                 return
+        elif payload.get("_ids"):  # "riaccendile": proprio quelle di prima
+            target = {"mode": "single" if len(payload["_ids"]) == 1 else "bulk", "entity_ids": list(payload["_ids"]),
+                      "description": payload.get("_descrizione") or entity, "match_type": "coreferenza"}
         else:
             target = _resolve_home_control_target(
                 target_location, domain, entity, room_hint, user_text=text,
                 target_kind=_target_kind
             )
+
+        if target_location == location and not payload.get("_antifurto") and not payload.get("_tasti"):
+            if _luogo.dubbie and (context.get("_capture") or {}).get("giro") and not _rm_scen.sembra_comando(text):
+                # "devo andare in bagno" e' una frase, non un comando
+                _segna_esito(context, "non_domotica", not_handled="nessun comando")
+                return
+            target = _bersaglio_fra_omonime(target, _luogo, target_location, domain, text)
+        elif _luogo.tranne:  # tolta dal testo per il router, ma qui non si sa applicare: mai far finta di niente
+            target = {"mode": "clarify", "entity_ids": [], "description": "", "match_type": "ambiguous",
+                      "clarify_message": "Con le eccezioni qui non ci riesco. Dimmi le stanze una per una."}
 
         # ── CLARIFICATION: ambiguous entity → ask user to specify ──
         if target["mode"] == "clarify":
@@ -7107,10 +7150,15 @@ async def process_jarvis_logic(text: str, context: dict):
                     names_list += f" e altri {more}"
                 response = f"Non sono sicuro a quale ti riferisci. Ho trovato: {names_list}. Quale intendi?"
             logger.info(f"HOME_CONTROL clarification: {len(target['entity_ids'])} candidates → asking user")
+            _segna_esito(context, "non_capito", chiarimento=True)
+            if target.get("capo") and context.get("_capture") is not None:
+                context["_capture"]["capo"] = target["capo"]
             save_chat_message("assistant", response, "JARVIS", None, "Jarvis")
             await deliver_final_response(response, context)
-            # Multi-turn: override post-TTS handler with multi-turn=True for clarification
-            if source in config.VOICE_SOURCES:
+            # Multi-turn: override post-TTS handler with multi-turn=True for clarification.
+            # Non con la voce del device: li' il microfono l'ha gia' riaperto deliver_final_response
+            if source in config.VOICE_SOURCES and context.get("_capture") is None \
+                    and not (context.get("device_config") or {}).get("use_internal_speaker"):
                 cl_device_id = context.get("device_id")
                 cl_device_cfg = context.get("device_config")
                 if cl_device_id and cl_device_cfg:
@@ -7145,8 +7193,29 @@ async def process_jarvis_logic(text: str, context: dict):
         # Nessuna entità risolta → risposta onesta (mai chiamare HA con id sintetici)
         if not target.get("entity_ids"):
             response = f"Non ho trovato nessun dispositivo chiamato {target.get('description') or entity}."
+            _segna_esito(context, "non_capito")
             save_chat_message("assistant", response, "JARVIS", None, "Jarvis")
             await deliver_final_response(response, context, sound_type="negative")
+            return
+
+        # Uno scenario vuole l'ordine di avviarlo ("avvia ..."): il nome da solo, o una frase che il
+        # modello ha scambiato per uno scenario ("chiudi la sessione" → Esco), e' conversazione
+        import router_model as _rm_sc
+        if router_data.get("_via") != "coreferenza" and _rm_sc.scenario_senza_ordine(text, target["entity_ids"]):
+            logger.info(f"Scenario {target['entity_ids']} senza 'avvia' in {text[:60]!r}: non parte")
+            if (context.get("_capture") or {}).get("giro"):
+                _segna_esito(context, "non_domotica", not_handled="scenario senza avvia", agent_hint="")
+            elif context.get("_capture") is not None:
+                # Gemini: risposta data qui, altrimenti l'hub passa il comando a Hermes, che lo avvia
+                await deliver_final_response(
+                    "Non ho avviato niente: per uno scenario serve dire avvia e il nome.", context)
+            elif source in config.VOICE_SOURCES:
+                await _handle_ai_agent_voice(text, context, hint="")
+            else:
+                response, _ = await forward_to_ai_agent(text, context)
+                if response:
+                    save_chat_message("assistant", response, "JARVIS", None, "Jarvis")
+                    await deliver_final_response(response, context)
             return
 
         # Funzioni oltre on/off (funzioni_casa): azione e parametri definitivi dal testo e
@@ -7158,6 +7227,7 @@ async def process_jarvis_logic(text: str, context: dict):
             target = {**target, "entity_ids": _senza, "mode": "single" if len(_senza) == 1 else "bulk"}
             if not _senza:
                 response = "Non ho trovato niente da comandare."
+                _segna_esito(context, "non_capito")
                 save_chat_message("assistant", response, "JARVIS", None, "Jarvis")
                 await deliver_final_response(response, context, sound_type="negative")
                 return
@@ -7198,6 +7268,14 @@ async def process_jarvis_logic(text: str, context: dict):
         # yes is bound to what was described (A2): a re-route that reaches another L3 entity, or a
         # different action, asks again. No execution, no Telegram.
         _cap = context.get("_capture")
+        if _cap is not None and _cap.get("giro"):
+            _freno = _cap["giro"].controlla(
+                text, action, target, room_hint, l3_ids=_l3_ids, coreferenza=router_data.get("_via") == "coreferenza",
+                regola=bool(payload.get("_antifurto") or payload.get("_dominio") or payload.get("_tasti")))
+            if _freno:
+                _segna_esito(context, "non_capito", chiarimento=True)
+                await deliver_final_response(_freno, context)
+                return
         _ckey_l3 = _l3_confirm_key(context)
         if (_cap is None and not _ckey_l3 and source in config.VOICE_SOURCES and allowed
                 and domain_level >= SecurityLevel.L3_PROTECTED):
@@ -7255,10 +7333,19 @@ async def process_jarvis_logic(text: str, context: dict):
                     "data": {"entity_id": target["entity_ids"]},
                     "location": target_location
                 }, speaker_id)
-                await send_telegram_approval(f"Richiesta: {router_data.get('response', action)}", action_id)
+                _sent = await send_telegram_approval(f"Richiesta: {router_data.get('response', action)}", action_id)
                 log_event("APPROVAL", f"L3 azione {action_id} proposta: {sec_reason}", speaker_id, speaker_name)
+                # Chi ha chiesto lo deve sapere (dal 14/12 ci passano anche porte e antifurto
+                # chiesti dal bot diretto): prima il turno finiva senza risposta.
+                _segna_esito(context, "detto")
+                response = ("Per sicurezza va approvato: ti ho mandato la richiesta sul bot." if _sent
+                            else "Per sicurezza va approvato, ma non riesco a mandare la richiesta.")
+                save_chat_message("assistant", response, "JARVIS", None, "Jarvis")
+                await deliver_final_response(response, context,
+                                             sound_type="neutral" if _sent else "negative")
             else:
                 # L4 blocked or other denial
+                _segna_esito(context, "detto")
                 response = f"Azione bloccata per sicurezza: {sec_domain}.{action} non è consentito da {source}."
                 log_event("SECURITY", f"BLOCKED: {sec_reason}", speaker_id, speaker_name)
                 save_chat_message("assistant", response, "JARVIS", None, "Jarvis")
@@ -7271,6 +7358,10 @@ async def process_jarvis_logic(text: str, context: dict):
                     logger.info("voice_command: timed out before execution, nothing executed")
                     return
                 _cap["executing"] = True
+                if not await _giro_puo_agire(context):
+                    return
+                _cap["azione"] = {"action": action, "entity_ids": list(target["entity_ids"]),
+                                  "description": target.get("description") or entity}
             hass_start = time.time()
 
             # ── COVER "PREFERITO" (Cherubini): premi il button per-tapparella ──
@@ -7291,6 +7382,7 @@ async def process_jarvis_logic(text: str, context: dict):
                     target_location, "button", "press", {"entity_id": _preset_btns}
                 )
                 logger.info(f"Cover favourite: pressed {len(_preset_btns)} preset buttons ok={_ok}")
+                _segna_esito(context, "riuscito" if _ok else "incerto")
                 _n = len(_preset_btns)
                 response = (
                     f"Ho messo {'la tapparella' if _n == 1 else f'le {_n} tapparelle'} alla posizione preferita."
@@ -7413,6 +7505,11 @@ async def process_jarvis_logic(text: str, context: dict):
                         if _is_offline(_st):
                             offline_ids.append(eid)
                             offline_names.append(_ename(eid, _st))
+                    if _cap is not None and _cap.get("giro") and not offline_ids and not ha_params \
+                            and len(_gated) == len(target["entity_ids"]):
+                        import giro
+                        _cap["gia"] = giro.gia_cosi(_map_action_for_domain(action, _gated[0].split(".")[0]),
+                                                    {e: _states.get(e) for e in _gated}, target["description"])
                     if offline_ids:
                         logger.warning(
                             f"[{target_location}] pre-check: {len(offline_ids)} entità "
@@ -7520,6 +7617,9 @@ async def process_jarvis_logic(text: str, context: dict):
                         f"{mapped_action} NON inviato"
                     )
                 else:
+                    if _cap is not None and _cap.get("giro") and eid_domain in _STATEFUL_DOMAINS and not ha_params:
+                        import giro
+                        _cap["gia"] = giro.gia_cosi(mapped_action, {entity_id: _st}, target["description"])
                     _attrs_fc = ((_st or {}).get("attributes") or {}) if eid_domain in _STATEFUL_DOMAINS else {}
                     _calls = funzioni_casa.chiamate(eid_domain, mapped_action, entity_id, _attrs_fc, ha_params)
                     if _calls == []:
@@ -7580,14 +7680,18 @@ async def process_jarvis_logic(text: str, context: dict):
             # Riferimento per il turno dopo ("ora spegnila"). Si registra solo
             # l'esito riuscito: un comando fallito non deve diventare il
             # bersaglio a cui punta il pronome successivo.
-            if success and entity_raw and entity_raw != "unknown":
+            # Di un tipo solo: "riaccendile" dopo "spegni tutto" non deve alzare le tapparelle
+            _esatte = (target.get("sostituito") or target.get("match_type") == "coreferenza") \
+                and len({e.split(".")[0] for e in target["entity_ids"]}) == 1
+            if success and ((entity_raw and entity_raw != "unknown") or _esatte):
                 try:
                     _dom = (target["entity_ids"][0].split(".")[0]
                             if target.get("entity_ids") else (domain or "light"))
                     save_last_action(
-                        speaker_id, entity_raw,
+                        speaker_id, entity_raw or target.get("description"),
                         _target_kind or ("scope" if target["mode"] == "bulk" else "device"),
-                        _dom, action, target_location, target.get("entity_ids"))
+                        _dom, action, target_location, target.get("entity_ids"),
+                        descrizione=target.get("description") if _esatte else None)
                 except Exception as _e:
                     logger.debug(f"save_last_action failed: {_e}")
 
@@ -7608,6 +7712,22 @@ async def process_jarvis_logic(text: str, context: dict):
                     _executed, _reason = True, None
                 _cap["outcome"] = {"executed": _executed, "reason": _reason,
                                    "offline_entity_ids": list(offline_ids)}
+                if _executed:
+                    _segna_esito(context, "detto" if _reason else "riuscito")
+                elif _executed is None:
+                    _segna_esito(context, "incerto")
+                elif err == "unavailable":
+                    _segna_esito(context, "fallito")
+                elif "non supporta" in str(err) or "non supportato" in str(err):
+                    _segna_esito(context, "detto")
+                else:
+                    # Errore dopo aver chiamato HA: rifarlo e' innocuo solo dove due volte e' come
+                    # una (accendi, chiudi), mai su porte, cancelli e comandi relativi
+                    _ripetibile = not _l3_ids and domain_level < SecurityLevel.L3_PROTECTED and action in (
+                        "turn_on", "turn_off", "open_cover", "close_cover", "open", "close", "set_cover_position",
+                        "set_temperature", "set_hvac_mode", "volume_set", "set_percentage") \
+                        and "delta" not in (ha_params or {})
+                    _segna_esito(context, "fallito" if _ripetibile else "incerto")
 
             if success:
                 action_verb = {
@@ -7679,7 +7799,7 @@ async def process_jarvis_logic(text: str, context: dict):
             quick_feedback_enabled = get_global_preference("ha_quick_feedback", "True") == "True"
             device_cfg = context.get("device_config")
             use_internal_speaker = device_cfg.get("use_internal_speaker", False) if device_cfg else False
-            if source in config.VOICE_SOURCES and quick_feedback_enabled:
+            if source in config.VOICE_SOURCES and quick_feedback_enabled and _cap is None:
                 # VirtualMic: manda testo alla dashboard (no TTS)
                 if source == "VirtualMic":
                     vmic_req_id = context.get("vmic_request_id")
@@ -7798,7 +7918,7 @@ async def process_jarvis_logic(text: str, context: dict):
 
     # --- VERIFY_WITH_AI_AGENT (confronto risposta precedente) ---
     elif intent == "VERIFY_WITH_AI_AGENT":
-        last_exchange = _get_last_qa_from_memory(weighted_memory)
+        last_exchange = get_last_exchange(speaker_id, before_id=user_chat_id)
         if not last_exchange:
             response = "Non ricordo cosa ti ho detto. Puoi ripetere la domanda?"
             save_chat_message("assistant", response, "JARVIS", None, "Jarvis")
@@ -7954,7 +8074,10 @@ async def deliver_final_response(text: str, context: dict, sound_type: str = Non
     # answer (scenario watcher, background music task) after the endpoint returned is dropped:
     # it must never come out of a house speaker or Telegram behind the caller's back.
     _cap = context.get("_capture")
-    if _cap is not None:
+    if _cap is not None and _cap["closed"] and _cap.get("giro") and not _cap["giro"].annullato:
+        # Giro a turni gia' chiuso: l'avviso tardivo (scenario fallito) si dice, come un annuncio
+        context = {**context, "_capture": None, "_expect_reply": False}
+    elif _cap is not None:
         if _cap["closed"]:
             logger.info(f"voice_command: late answer dropped: {str(text)[:80]!r}")
         elif text:
@@ -7980,6 +8103,8 @@ async def deliver_final_response(text: str, context: dict, sound_type: str = Non
 
     # Helper: immediately notify device that response is done (no audio to wait for)
     async def _immediate_tts_done():
+        if context.get("_turno_aperto"):
+            return  # giro a turni: il turno continua (sta riprovando il comando)
         dev_id = context.get("device_id")
         if dev_id and dev_id != "unknown":
             try:
@@ -8035,8 +8160,14 @@ async def deliver_final_response(text: str, context: dict, sound_type: str = Non
                 if success:
                     logger.info(f"Audio delivered to internal speaker: {dev_id} ({duration:.1f}s)")
                     await asyncio.sleep(0.15)  # flush DMA buffer
-                    # Multi-turn: se la risposta finisce con ?, riapri ascolto
-                    if _needs_followup(text) and source in config.VOICE_SOURCES and source != "VirtualMic":
+                    if context.get("_turno_aperto"):
+                        return  # giro a turni: il turno continua (sta riprovando il comando)
+                    # Multi-turn: riapre l'ascolto se lo dice il chiamante, altrimenti se la
+                    # risposta finisce con ?
+                    _riapri = context.get("_expect_reply")
+                    if _riapri is None:
+                        _riapri = _needs_followup(text)
+                    if _riapri and source in config.VOICE_SOURCES and source != "VirtualMic":
                         await trigger_device_listen(dev_id, silent=True)
                         logger.info(f"🔄 Multi-turn (internal speaker fallback): triggered listen on {dev_id}")
                     else:
@@ -8099,6 +8230,8 @@ async def deliver_final_response(text: str, context: dict, sound_type: str = Non
     if target_player and not target_player.startswith("telegram:") and not use_local_speaker:
         device_id = context.get("device_id", "unknown")
         await set_speaking_state(room, True, device_id)
+        if context.get("_turno_aperto"):
+            return
 
         # Schedule post-TTS handler (estimate-based, future-proofed for polling).
         # Multi-turn solo se la risposta aspetta un si' (conferma L3): il device riascolta.
@@ -8127,8 +8260,7 @@ async def deliver_final_response(text: str, context: dict, sound_type: str = Non
             if success:
                 logger.info(f"Fallback to local speaker for {dev_id} ({duration:.1f}s)")
                 await asyncio.sleep(0.1)
-                from ws_audio_handler import notify_tts_done
-                await notify_tts_done(dev_id)
+                await _immediate_tts_done()
             else:
                 logger.error(f"Local speaker fallback also failed for {dev_id}")
                 # Nessuna uscita audio ha funzionato: il turno si chiude lo stesso
@@ -8212,34 +8344,6 @@ def _find_exec_approval_by_slug(slug: str) -> Optional[str]:
     for full_id in pending_exec_approvals:
         if full_id.startswith(slug) or full_id[:8] == slug:
             return full_id
-    return None
-
-
-def _get_last_qa_from_memory(weighted_memory: dict) -> Optional[dict]:
-    """
-    Estrae l'ultima coppia domanda-risposta dalla memoria.
-    Usato per VERIFY_WITH_GEMINI.
-    """
-    high_priority = weighted_memory.get("high_priority", [])
-
-    last_user_msg = None
-    last_assistant_msg = None
-
-    # Cerca dall'ultimo messaggio indietro
-    for msg in reversed(high_priority):
-        if msg["role"] == "assistant" and not last_assistant_msg:
-            last_assistant_msg = msg["content"]
-        elif msg["role"] == "user" and not last_user_msg:
-            last_user_msg = msg["content"]
-
-        if last_user_msg and last_assistant_msg:
-            break
-
-    if last_user_msg and last_assistant_msg:
-        return {
-            "question": last_user_msg,
-            "answer": last_assistant_msg
-        }
     return None
 
 

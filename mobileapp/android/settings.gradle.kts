@@ -25,3 +25,5 @@ rootProject.name = "jarvis-mobile"
 include(":shared")
 include(":mobile")
 include(":wear")
+// Occhiali Meta (DAT): libreria usata solo dal flavor "glasses" di :mobile
+include(":glasses")

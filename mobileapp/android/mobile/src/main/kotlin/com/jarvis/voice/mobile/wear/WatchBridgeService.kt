@@ -5,6 +5,7 @@ import com.google.android.gms.wearable.ChannelClient
 import com.google.android.gms.wearable.MessageEvent
 import com.google.android.gms.wearable.WearableListenerService
 import com.jarvis.voice.mobile.core.JarvisRuntime
+import com.jarvis.voice.mobile.glasses.GlassesBridgeProvider
 import com.jarvis.voice.shared.wear.DataLayer
 
 /**
@@ -24,6 +25,8 @@ class WatchBridgeService : WearableListenerService() {
         when (event.path) {
             DataLayer.PATH_TAP -> WatchRelay.onTap(event.sourceNodeId)
             DataLayer.PATH_STOP -> WatchRelay.onStop(String(event.data))
+            // Fase 4: pulsante "Jarvis occhiali" dell'orologio (standard: no_glasses_app)
+            DataLayer.PATH_GLASSES -> GlassesBridgeProvider.bridge.onWatchCommand(this, event.sourceNodeId, event.data)
         }
     }
 

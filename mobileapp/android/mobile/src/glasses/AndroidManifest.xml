@@ -1,0 +1,179 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Build "glasses": occhiali Meta Ray-Ban Display via DAT. Si fonde con src/main/AndroidManifest.xml.
+     BLUETOOTH e BLUETOOTH_CONNECT e le <queries> per Meta AI arrivano dal manifest di mwdat-core. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- Telecomando degli occhiali (TELECOMANDO.md, sezione 11): il foreground service è anche
+         connectedDevice (sessione con gli occhiali); approvazione dell'abbinamento con
+         l'impronta; "Mostra sopra altre app" per aprire WakeActivity da un messaggio FCM (l'avvio
+         di un'activity da background è permesso solo così). ACCESS_NETWORK_STATE, WAKE_LOCK e
+         POST_NOTIFICATIONS arrivano anche da firebase-messaging. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <!-- "Posizione del telefono per Jarvis" (14/12): `geo` nell'offer della live e durante la live.
+         Si chiede la precisa, basta l'approssimativa. Il foreground service prende anche il tipo
+         location (solo con il permesso concesso e l'opzione accesa, vedi
+         DatGlassesBridge.fgsTypeAttempts), così la posizione si legge anche a telefono bloccato e
+         negli avvii con "Hey Meta". Niente posizione in background: solo mentre il service c'è. -->
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
+    <!-- Impostazioni degli occhiali, riga "Ottimizzazione batteria" (fase 4): richiesta di esclusione -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+
+    <!-- Navigation SDK 7.9.1 (DESIGN-navigazione.md, 1.2): il suo manifest aggiunge da solo
+         ACCESS_BACKGROUND_LOCATION, WRITE_EXTERNAL_STORAGE, RECEIVE_BOOT_COMPLETED, READ_GSERVICES,
+         BLUETOOTH e BLUETOOTH_ADMIN (sdk-23), le <queries> per Google Maps, il suo
+         NavigationService (foregroundServiceType location) e android:largeHeap="true".
+         - WRITE_EXTERNAL_STORAGE: tolto. Con minSdk 29 e scoped storage non serve a nulla.
+         - ACCESS_BACKGROUND_LOCATION: resta dichiarato ma non si chiede mai da solo: lo propone
+           solo le impostazioni della navigazione, spiegando che serve per partire a telefono
+           bloccato (misura M8). Dichiararlo non lo concede. Senza "Consenti sempre" la
+           regola del 14/12 resta: posizione solo mentre il service c'è.
+         - largeHeap: resta, lo chiede l'SDK (motore di guida nativo più cache dei tile nostra).
+         - gli altri: innocui, restano come li vuole l'SDK. -->
+    <uses-permission
+        android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        tools:node="remove" />
+
+    <!-- Preferenze degli occhiali (token del telecomando) escluse da backup e trasferimento -->
+    <application
+        android:dataExtractionRules="@xml/glasses_data_extraction_rules"
+        android:fullBackupContent="@xml/glasses_backup_rules">
+        <!-- Firebase: solo Messaging. Analytics spento anche se una libreria lo tirasse dentro. -->
+        <meta-data
+            android:name="firebase_analytics_collection_deactivated"
+            android:value="true" />
+        <!-- DAT: in Developer Mode entrambi "0"; valori veri solo da local.properties
+             (mwdat_application_id, mwdat_client_token), mai nel repo pubblico. -->
+        <meta-data
+            android:name="com.meta.wearable.mwdat.APPLICATION_ID"
+            android:value="${mwdat_application_id}" />
+        <meta-data
+            android:name="com.meta.wearable.mwdat.CLIENT_TOKEN"
+            android:value="${mwdat_client_token}" />
+        <!-- Telemetria DAT spenta (telemetry doc) -->
+        <meta-data
+            android:name="com.meta.wearable.mwdat.ANALYTICS_OPT_OUT"
+            android:value="true" />
+
+        <!-- Firebase Cloud Messaging (telecomando). Niente google-services.json: l'app Firebase
+             la crea FcmInitProvider con i valori di local.properties (fcm_*), quindi il
+             FirebaseInitProvider di Firebase non serve. Registrazione con il Firebase
+             Installation ID (onRegistered, firebase-messaging 25.1.0+); auto-init spento finché
+             "Telecomando attivo" non lo accende. -->
+        <provider
+            android:name="com.google.firebase.provider.FirebaseInitProvider"
+            android:authorities="${applicationId}.firebaseinitprovider"
+            tools:node="remove" />
+        <provider
+            android:name=".glasses.remote.FcmInitProvider"
+            android:authorities="${applicationId}.jarvisfcminit"
+            android:exported="false"
+            android:initOrder="100" />
+        <meta-data
+            android:name="firebase_messaging_installation_id_enabled"
+            android:value="true" />
+        <meta-data
+            android:name="firebase_messaging_auto_init_enabled"
+            android:value="false" />
+        <service
+            android:name=".glasses.remote.JarvisMessagingService"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.google.firebase.MESSAGING_EVENT" />
+            </intent-filter>
+        </service>
+
+        <!-- Configurazione guidata e impostazioni degli occhiali. Riceve il ritorno da Meta AI
+             dopo la registrazione (schema jarvisglasses) e le registrazioni avviate da Meta AI. -->
+        <activity
+            android:name=".glasses.GlassesActivity"
+            android:exported="true"
+            android:label="Occhiali Jarvis"
+            android:launchMode="singleTop"
+            android:windowSoftInputMode="adjustResize"
+            android:theme="@style/Theme.JarvisVoice">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="jarvisglasses" />
+            </intent-filter>
+        </activity>
+
+        <!-- Tile "Jarvis occhiali" nelle Impostazioni rapide -->
+        <service
+            android:name=".glasses.GlassesTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_glasses"
+            android:label="Jarvis occhiali"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.service.quicksettings.ACTIVE_TILE"
+                android:value="false" />
+        </service>
+
+        <!-- Foreground service: in questa build anche connectedDevice e location (vedi
+             DatGlassesBridge.fgsTypeAttempts). Il manifest della standard resta solo microphone.
+             Lo avvia anche il telecomando, solo per un turno o una live più la finestra calda, e lo
+             avviano le azioni "Occhiali: parla" e "Occhiali: live" della notifica
+             (PendingIntent.getForegroundService, il solo che dà il microfono dalla schermata di
+             blocco, fase 0 T6b; vedi GlassesActions). -->
+        <service
+            android:name="com.jarvis.voice.mobile.service.JarvisForegroundService"
+            android:foregroundServiceType="microphone|connectedDevice|location"
+            tools:replace="android:foregroundServiceType" />
+
+        <!-- Navigazione (DESIGN-navigazione.md, compito 4): riceve i NavInfo turn-by-turn dal
+             Navigation SDK, che lo lega con registerServiceForNavUpdates (stesso processo, nessun
+             altro lo deve poter legare). Non è in primo piano e non ha notifiche: in primo piano ci
+             sono già il NavigationService dell'SDK e il nostro JarvisForegroundService. -->
+        <service
+            android:name=".glasses.nav.NavUpdatesService"
+            android:exported="false" />
+
+        <!-- Navigazione: avvio dal primo piano dalle notifiche "tocca per partire" (DESIGN-nav-voce.md
+             3.4.8) e "Navigazione interrotta", finestra trasparente che avvia e si chiude -->
+        <activity
+            android:name=".glasses.nav.NavStartActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:taskAffinity="com.jarvis.voice.nav.start"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+        <!-- Navigazione: azioni "Ferma", "Solo voce", "Riprendi lente" della notifica del service -->
+        <receiver
+            android:name=".glasses.NavNotificationReceiver"
+            android:exported="false" />
+
+        <!-- Telecomando: approvazione dell'abbinamento (dalla notifica o dalle impostazioni) -->
+        <activity
+            android:name=".glasses.remote.PairApproveActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:launchMode="singleTop"
+            android:theme="@style/Theme.JarvisVoice" />
+
+        <!-- Telecomando: finestra nera che rende l'app visibile per un attimo, così il foreground
+             service prende il microfono (Android 14+). Sopra la schermata di blocco, fuori dai
+             recenti, con un task suo. -->
+        <activity
+            android:name=".glasses.remote.WakeActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:taskAffinity="com.jarvis.voice.remote.wake"
+            android:showWhenLocked="true"
+            android:turnScreenOn="true"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|density"
+            android:theme="@style/Theme.JarvisWake" />
+
+    </application>
+</manifest>

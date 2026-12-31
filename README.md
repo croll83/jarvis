@@ -60,9 +60,9 @@
 
      +--------------------------------------------+
      |    GX10 DGX Spark (via Tailscale)           |
-     |  Parakeet STT :9000  | CosyVoice3 :9880    |
-     |  (0.6B, auto-LID +   | (0.5B, zero-shot     |
-     |   enhance+diarize)   |  voice cloning, IT)  |
+     |  CosyVoice3 :9880                          |
+     |  (0.5B, zero-shot voice cloning, IT)        |
+     |  STT runs in the orchestrator (TinyASR)     |
      |  Brave Search (web tool)                    |
      +--------------------------------------------+
 
@@ -102,7 +102,7 @@
 | **GLiNER 2.5 multi-v1** | Primary router | Local encoder classifier (287M, mDeBERTa-v3) running as its own service (`gliner-router` :11436, ~1.65 GiB VRAM). Decides over **closed vocabularies** built from `router_model` + the live HA entity map, plus Italian-language rules in code. Measured on a 426-case bench: intent 90.8%, target 84.0%, action 88.6%, payload 74.5%, **p50 68ms**. Active when `GLINER_URL` is set |
 | **Jev** (TypeSafe System One) | Optional router stage | Cloud, non-generative: one call returns typed+calibrated answers for 12 questions evaluated in parallel. p50 ~470ms. Same bench: intent 89.2%, target 73.2%, payload 66.4%. Active when `JEV_API_KEY` is set — sits between GLiNER and Qwen |
 | **Qwen 3.5 4B Q6_K** | Last stage, never removed + Tool calling | llama-server :30000. Takes over whenever the stages above pass (free-text slot, whole-house command, low confidence) or are unreachable. Also does TTS preprocessing, habit summarisation and tool calling. Keeps the house working with no WAN. Replaced Qwen 2.5 7B: measured better on the same bench (payload 71.4% vs 68.3%) while freeing 2.2 GB of VRAM. **It is a reasoning model** — see `ROUTER_CHAT_TEMPLATE_KWARGS` |
-| **Parakeet STT** | Speech-to-Text | nvidia/parakeet-tdt-0.6b-v3 on GX10 DGX Spark (:9000), auto-LID + Cyrillic guard (swapped from Canary back on 2026-09-12). Extended 2026-09-25 with DeepFilterNet3 enhance + Nemotron 3 Diarization upstream — see wiki `audiofront-service` |
+| **TinyASR STT** | Speech-to-Text | INT4 en/es/it/pt model on CPU, inside the orchestrator container (`tiny_stt.py`), language forced to Italian. Also serves Hermes and Companion voice notes on `:5000/v1/audio/transcriptions` (OpenAI format). Replaced Parakeet on GX10 on 2026-12-30 |
 | **CosyVoice3** | Text-to-Speech | Fun-CosyVoice3-0.5B on GX10, zero-shot voice cloning, Italian text normalization via num2words |
 | **Resemblyzer** | Speaker ID | Voice biometric identification (embedded in orchestrator) |
 | **Ontology Server** | Knowledge Graph | Entity/relation graph with speaker-based ACL, SQLite + FastAPI |
@@ -132,7 +132,7 @@
 | `mongo` | mongo:7 | 27017 | No | Document database (side projects) |
 
 > **Note**: AI Agent runs on a dedicated host (`100.116.99.9`), not in this Docker stack.
-> **Note**: STT (Canary `:9000`, systemd unit `parakeet-stt` — historical name) and TTS (CosyVoice3 `:9880`) run on GX10 DGX Spark (`100.98.187.12`) as systemd services, reachable via Tailscale. Port `:7865` hosts ACE-Step 1.5 (music generation, lazy pipeline) — not part of the voice pipeline. STT has always listened on `:9000` and ACE-Step on `:7865`: no port swap ever happened (only the STT backend model changed inside the same wrapper).
+> **Note**: TTS (CosyVoice3 `:9880`) runs on GX10 DGX Spark (`100.98.187.12`) as a systemd service, reachable via Tailscale. STT runs inside the orchestrator container; Parakeet (`:9000`, systemd unit `parakeet-stt`) is stopped and disabled on GX10 but still installed for rollback. Port `:7865` hosts ACE-Step 1.5 (music generation, lazy pipeline), not part of the voice pipeline.
 
 ---
 
@@ -347,7 +347,7 @@ what GLiNER passes, a different and harder subset, on which the comparison has
   2. **L2 Short-term — Redis context bus** (`ctx:{user_id}:events`, TTL 30 min, capped 20, source-filtered) shared between orchestrator, `ha_memory_service`, and Hermes.
   3. **L3 Long-term — mem0-stack** (external, repo `croll83/mem0-stack`, accessed via `MEM0_BASE_URL`). Populated by the nightly `habit_extraction` job, which uses a **hybrid SQL + LLM** pipeline: deterministic SQL aggregation over `chat_memory.meta` for domotics habits (entity + action + time window + value), Qwen LLM only for preferences/topics on non-HOME_CONTROL messages. Records are tagged `agent_id=jarvis-habit-extractor` for filtering in the Hermes mem0 dashboard.
 - **Redis context bus**: Shared between orchestrator, HA memory service, and Hermes. Each system writes events tagged with its source and reads only events from other sources, preventing self-duplication. Per-user event lists (`ctx:{user_id}:events`), capped at 20, TTL 30 minutes.
-- **Parakeet STT on GX10**: nvidia/parakeet-tdt-0.6b-v3 on GX10 DGX Spark (128 GB unified memory). Swapped to Canary in jul 2026 (Parakeet's transcribe() exposes no language kwarg and its auto-LID misdetected short Italian audio as Russian; Canary offered native source_lang/target_lang forcing), then swapped back to Parakeet on 2026-09-12 (VRAM 8.42->4.14 GiB) with a Cyrillic guard in the orchestrator instead of native language forcing (discards residual misdetections, asks the user to repeat; optional Groq whisper rescue if GROQ_API_KEY is set). Extended 2026-09-25 with DeepFilterNet3 speech enhancement + Nemotron 3 Diarization upstream of transcription — see wiki `audiofront-service`.
+- **TinyASR STT on CPU** (since 2026-12-30): about 110 MB of RAM and 45 ms per voice command, no network hop and no GPU. On contested phrases from the real household recordings it was right twice as often as Parakeet; on long voice notes full of technical terms Parakeet is slightly better. History: Parakeet, then Canary (Jul 2026, native language forcing), then Parakeet again (2026-09-12, with a Cyrillic guard), extended on 2026-09-25 with DeepFilterNet3 + Nemotron 3 Diarization. Rollback: `sudo systemctl enable --now parakeet-stt` on GX10, `STT_ENGINE=parakeet` in `.env`, recreate the orchestrator, then point Hermes and Companion back to `http://100.98.187.12:9000/v1`.
 - **CosyVoice3 on GX10**: Fun-CosyVoice3-0.5B with zero-shot voice cloning from reference audio. Server-side Italian text normalization (num2words) for correct number/unit pronunciation. Replaces Qwen3-TTS (deprecated). OpenAI-compatible API, ~0.6x RTF, ~3.6 GiB VRAM.
 - **Nginx + Cloudflare Tunnel**: Public endpoints (Telegram webhook, health) served via Cloudflare Tunnel with no port forwarding. Internal services accessible only through Tailscale mesh.
 - **Speaker biometrics**: Resemblyzer runs inside the orchestrator process -- no separate container needed.

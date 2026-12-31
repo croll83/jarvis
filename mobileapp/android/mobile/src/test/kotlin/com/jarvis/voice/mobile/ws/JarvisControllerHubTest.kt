@@ -392,6 +392,20 @@ class JarvisControllerHubTest {
         awaitState(HeadState.IDLE)
     }
 
+    // ── occhiali: pausa (mic muto) ─────────────────────────────────────────
+
+    @Test fun mutedMic_sendsSilenceOfTheSameLength_resetBySessionStart() {
+        val hub = openActiveSession()
+        c.liveMicMuted = true
+        c.feedMicFrame(ByteArray(640) { 7 })
+        val muted = hub.read() as HubIpc.Frame.Audio
+        assertEquals(640, muted.pcm.size)
+        assertTrue(muted.pcm.all { it == 0.toByte() })
+        c.liveMicMuted = false
+        c.feedMicFrame(ByteArray(640) { 7 })
+        assertTrue((hub.read() as HubIpc.Frame.Audio).pcm.all { it == 7.toByte() })
+    }
+
     private companion object {
         const val CALL = "ab12cd34"
     }

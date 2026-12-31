@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Permessi e componenti DAT arrivano dai manifest delle librerie mwdat-*; meta-data e
+     callback di registrazione stanno nel manifest del flavor "glasses" di :mobile. -->
+<manifest />
