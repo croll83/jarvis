@@ -48,6 +48,7 @@ class LensFrames(
         lastTurn: Any?,
         lastAnswer: String?,
         lineTag: String = "",
+        cancels: Boolean = false,
     ): Frame {
         val busy = live || (state != HeadState.IDLE && state != HeadState.ERROR)
         if (busy && !wasBusy) {
@@ -66,7 +67,7 @@ class LensFrames(
         val idleError = !busy && state == HeadState.ERROR
         val errorOfTurn = activityAt?.let { clock() - it < errorWindowMs() } == true
         val card = if (idleError && !errorOfTurn) null
-        else LensStatus.content(state, live, line, lineFromUser, error, answer, if (live && !lineFromUser) lineTag else "")
+        else LensStatus.content(state, live, line, lineFromUser, error, answer, if (live && !lineFromUser) lineTag else "", cancels)
         val key: Any? = if (live) Triple("live", line, lineFromUser) else card
         return Frame(card, busy, key)
     }

@@ -33,8 +33,8 @@ class ConfirmFocusTest {
         assertTrue(ConfirmFocus.tooEarly(ConfirmFocus.ARM_MS - 1))
         assertFalse(ConfirmFocus.tooEarly(ConfirmFocus.ARM_MS))
         assertFalse(ConfirmFocus.tooEarly(5_000))
-        // orologio all'indietro: non blocca
-        assertFalse(ConfirmFocus.tooEarly(-1))
+        // arrivato prima della card (tocco del touchpad riconosciuto dopo): era per quella di prima
+        assertTrue(ConfirmFocus.tooEarly(-1))
     }
 
     @Test fun confirm_singleTapOnlyOnTheCardOnTheLens() {

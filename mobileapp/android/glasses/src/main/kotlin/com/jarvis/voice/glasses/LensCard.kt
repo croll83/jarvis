@@ -20,7 +20,7 @@ data class LensCard(
     val icon: LensIcon = LensIcon.NONE,
     val closeLabel: String = "Chiudi",
     /**
-     * Tasto dell'azione non distruttiva (tocco singolo): "Ho finito", "Interrompi", "Muto",
+     * Tasto dell'azione non distruttiva (tocco singolo): "Ho finito", "Annulla", "Interrompi", "Muto",
      * "Riattiva". Vuoto = solo [closeLabel]. Senza Inputs è l'unico modo di farla dalla lente
      * (l'onClick arriva solo senza Inputs attiva, T8).
      */
@@ -109,6 +109,7 @@ object LensStatus {
      */
     /** Tasti della card: azione del tocco singolo. */
     const val ACTION_DONE = "Ho finito"
+    const val ACTION_CANCEL = "Annulla"
     const val ACTION_STOP = "Interrompi"
     const val ACTION_MUTE = "Muto"
     const val ACTION_UNMUTE = "Riattiva"
@@ -121,6 +122,8 @@ object LensStatus {
         lineFromUser: Boolean = false,
         error: String? = null,
         tag: String = "",
+        /** Ascolto di un comando veloce: il tocco annulla la richiesta. */
+        cancels: Boolean = false,
     ): LensCard {
         if (live) {
             val meta = when (state) {
@@ -140,7 +143,8 @@ object LensStatus {
         return when (state) {
             HeadState.IDLE -> LensCard("Jarvis", "Pronto", "Avvia dal telefono, dalla notifica o dal tile", LensIcon.READY)
             HeadState.CONNECTING -> LensCard("Jarvis", "Mi collego...", icon = LensIcon.THINKING)
-            HeadState.LISTENING -> LensCard("Jarvis", "Ti ascolto", "Parla pure", LensIcon.LISTENING, actionLabel = ACTION_DONE)
+            HeadState.LISTENING -> LensCard("Jarvis", "Ti ascolto", "Parla pure", LensIcon.LISTENING,
+                actionLabel = if (cancels) ACTION_CANCEL else ACTION_DONE)
             HeadState.THINKING -> LensCard("Jarvis", "Sto pensando", icon = LensIcon.THINKING, actionLabel = ACTION_STOP)
             HeadState.SPEAKING -> LensCard("Jarvis", "Rispondo", icon = LensIcon.SPEAKING, actionLabel = ACTION_STOP)
             HeadState.ERROR -> {
@@ -163,12 +167,13 @@ object LensStatus {
         error: String? = null,
         answer: String? = null,
         tag: String = "",
+        cancels: Boolean = false,
     ): LensCard? {
         if (!live && state == HeadState.IDLE) {
             val a = answer?.trim()?.takeIf { it.isNotEmpty() } ?: return null
             return LensCard("Jarvis", clip(a), icon = LensIcon.CHECK, full = fullOf(a))
         }
-        return card(state, live, line, lineFromUser, error, tag)
+        return card(state, live, line, lineFromUser, error, tag, cancels)
     }
 
     /**
